@@ -20,14 +20,13 @@ func mustURL(t *testing.T, raw string) *url.URL {
 
 // ----- ValidateIdentityCSR -----
 //
-// Identity CSRs must carry the versioned ANS name as a URI SAN. The
-// CN is ignored for identity binding — Go's x509 enforces nothing
-// here, so URI-SAN matching is the only proof of the ANS name.
+// Identity CSRs bind the versioned URI SAN and the agent-host DNS SAN.
+// A Common Name is optional, but must match the agent host when present.
 
 func TestValidateIdentityCSR_OK(t *testing.T) {
 	t.Parallel()
 	ans := "ans://v1.0.0.example.com"
-	csrPEM := issueCSR(t, "ecdsa-p256", "ignored-cn", nil, mustURL(t, ans))
+	csrPEM := issueCSR(t, "ecdsa-p256", "example.com", []string{"example.com"}, mustURL(t, ans))
 
 	csr, err := anscrypto.ValidateIdentityCSR(csrPEM, ans)
 	if err != nil {
