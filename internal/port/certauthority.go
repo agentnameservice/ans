@@ -69,8 +69,8 @@ type CertificateValidator interface {
 	) (*ValidatedCert, error)
 
 	// ValidateIdentityCSR verifies an identity CSR before it is signed.
-	// It checks PEM parsing, signature, key strength, and that the URI SAN
-	// matches the expected ANS name.
+	// It checks PEM parsing, signature, key strength, exactly one matching
+	// URI and DNS SAN, and the agent-host Common Name when present.
 	ValidateIdentityCSR(
 		ctx context.Context,
 		csrPEM string,
@@ -90,8 +90,8 @@ type CertificateValidator interface {
 
 // IdentityCertificateAuthority issues identity certificates from a
 // PRIVATE trust root — identity certs are never publicly issued. The
-// CA binds the versioned ANS name as a URI SAN, creating the
-// verifiable link between an agent and its declared version.
+// CA binds the versioned ANS name as a URI SAN and the agent host as
+// a DNS SAN, creating the link between an agent and its declared version.
 //
 // Because the trust root is private, no domain-control challenge
 // lifecycle exists on this port: domain ownership is proven by the
@@ -113,8 +113,8 @@ type CertificateValidator interface {
 //   - The URI SAN is the load-bearing field. The ansName parameter is
 //     passed alongside the CSR so adapters can either verify the
 //     CSR's URI SAN (the SelfCA approach) or stamp it API-side. The
-//     provider must be configured to permit URI SANs and a
-//     ClientAuth EKU (PCA: a CSR/API-passthrough template; CAS: pool
+//     provider must preserve exactly one matching URI and DNS SAN, the
+//     optional matching host CN, and a ClientAuth EKU (PCA: a CSR/API-passthrough template; CAS: pool
 //     issuance policy; Vault: role allowed_uri_sans).
 //   - Issuance should be idempotent under retry: derive the
 //     provider's idempotency token (PCA IdempotencyToken, CAS
