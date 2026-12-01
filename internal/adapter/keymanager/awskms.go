@@ -184,7 +184,8 @@ func (m *AWSKMSKeyManager) CreateKey(_ context.Context, _ string) (string, error
 }
 
 // Sign signs a SHA-256 digest with the KMS key mapped to keyID and
-// returns an ASN.1 DER ECDSA signature.
+// returns an ASN.1 DER ECDSA signature, after checking it against the
+// key's public key.
 func (m *AWSKMSKeyManager) Sign(ctx context.Context, keyID string, data []byte) ([]byte, error) {
 	if len(data) != sha256.Size {
 		return nil, fmt.Errorf("keymanager: sign expects a %d-byte SHA-256 digest, got %d bytes", sha256.Size, len(data))
@@ -202,6 +203,16 @@ func (m *AWSKMSKeyManager) Sign(ctx context.Context, keyID string, data []byte) 
 		})
 	})
 	if err != nil {
+		return nil, err
+	}
+	pub, err := m.publicKey(ctx, keyID)
+	if err != nil {
+		return nil, err
+	}
+	if !ecdsa.VerifyASN1(pub, data, out.Signature) {
+		err := fmt.Errorf("keymanager: %s: kms signature does not verify with the key's public key", keyID)
+		m.logger.Error().Err(err).Str("keyId", keyID).Str("kmsKey", ref).Str("op", "sign").
+			Str("fingerprint", KeyFingerprint(pub)).Msg("KMS signature does not verify with the key's public key")
 		return nil, err
 	}
 	return out.Signature, nil

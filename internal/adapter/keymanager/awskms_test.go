@@ -48,7 +48,8 @@ type stubKMS struct {
 	keys map[string]*stubKey
 
 	describeErr, publicErr, signErr error
-	publicDER                       []byte // overrides the key's SPKI when set
+	publicDER                       []byte            // overrides the key's SPKI when set
+	signWith                        *ecdsa.PrivateKey // signs with this key instead of the requested one when set
 
 	describeCalls, publicCalls, signCalls int
 	lastSign                              *kms.SignInput
@@ -191,7 +192,11 @@ func (s *stubKMS) Sign(ctx context.Context, in *kms.SignInput, _ ...func(*kms.Op
 	if in.MessageType != types.MessageTypeDigest || in.SigningAlgorithm != types.SigningAlgorithmSpecEcdsaSha256 {
 		return nil, errors.New("stub: unexpected message type or signing algorithm")
 	}
-	sig, err := ecdsa.SignASN1(rand.Reader, k.priv, in.Message)
+	priv := k.priv
+	if s.signWith != nil {
+		priv = s.signWith
+	}
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, in.Message)
 	if err != nil {
 		return nil, err
 	}
@@ -793,6 +798,48 @@ func TestAWSKMS_CanceledCallsLogAtDebug(t *testing.T) {
 				t.Fatalf("logs = %s, want %s", logs.String(), tc.wantLevel)
 			}
 		})
+	}
+}
+
+func TestAWSKMS_SignRejectsSignatureFromAnotherKey(t *testing.T) {
+	ctx := context.Background()
+	var logs bytes.Buffer
+	stub := newStub(t, tlRef, raRef)
+	km := newAWSKMS(t, stub, WithAWSKMSLogger(zerolog.New(&logs)))
+	if _, err := km.EnsureKey(ctx, tlKeyID, port.AlgorithmECDSAP256); err != nil {
+		t.Fatal(err)
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub.signWith = other
+	digest := sha256.Sum256([]byte("checkpoint"))
+
+	sig, err := km.Sign(ctx, tlKeyID, digest[:])
+	if sig != nil {
+		t.Fatal("Sign returned a signature that does not verify")
+	}
+	want := "keymanager: ans-tl-attestation: kms signature does not verify with the key's public key"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Sign error = %v, want %q", err, want)
+	}
+	for _, field := range []string{`"level":"error"`, `"keyId":"ans-tl-attestation"`, `"op":"sign"`, `"error":"` + want + `"`} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("logs = %s, want %s", logs.String(), field)
+		}
+	}
+}
+
+func TestAWSKMS_SignFailsWhenPublicKeyIsUnavailable(t *testing.T) {
+	stub := newStub(t, tlRef, raRef)
+	stub.publicErr = accessDenied("kms:GetPublicKey")
+	km := newAWSKMS(t, stub)
+	digest := sha256.Sum256([]byte("x"))
+
+	sig, err := km.Sign(context.Background(), tlKeyID, digest[:])
+	if sig != nil || err == nil || !strings.Contains(err.Error(), "kms get public key") {
+		t.Fatalf("Sign = %x, %v, want no signature and a get public key error", sig, err)
 	}
 }
 
