@@ -273,7 +273,7 @@ func run(cfgPath string) error {
 	h := handler.NewHandlers(
 		logSvc, badgeSvc, identityBadgeSvc, receiptSvc, statusTokenSvc,
 		checkpointSvc, schemaSvc, rootKeysBody,
-	)
+	).WithLogger(logger)
 	h.Mount(r, lg.DataDir())
 
 	// /docs — Swagger UI + embedded OpenAPI spec. Always anonymous
@@ -286,7 +286,7 @@ func run(cfgPath string) error {
 	// ingest paths continue to run under their configured auth rules
 	// (static key or OIDC). Mounting after the public handlers is
 	// fine because chi dispatches on the most specific match.
-	adminH := handler.NewAdminHandlers(pkStore)
+	adminH := handler.NewAdminHandlers(pkStore).WithLogger(logger)
 	r.Group(func(ar chi.Router) {
 		ar.Use(auth.RequireAdmin())
 		adminH.Mount(ar)
