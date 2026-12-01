@@ -323,6 +323,12 @@ keys:
 - Changing the KMS key behind a key ID, by editing the map or by
   re-pointing an alias, takes effect on the next restart: the service
   resolves an alias to its key ARN at startup.
+- Do not change the TL signing key, and never re-point its alias.
+  `/root-keys` publishes only the key the TL loaded at startup, so
+  after a restart on a different key every receipt, checkpoint, and
+  event attestation signed with the old key stops verifying. AWS
+  manual rotation (a new key behind the same alias) is not supported
+  for the TL key.
 - Rotate the RA key under a new key ID. The TL seeds `producerKeys`
   only for key IDs it does not already store, so a new public key under
   an existing ID is skipped and the TL rejects events signed with it.
@@ -335,6 +341,12 @@ keys:
      it signed with the old key. The outbox replays those events with
      their original signatures.
   4. Revoke the old key with `DELETE /internal/v1/producer-keys/{key_id}`.
+- Each `GET /v1/agents/{agentId}/status-token` for a live agent sends one
+  billed `kms:Sign` request. ECC signing shares one request quota (1,000
+  requests per second by default) across every ECC key and caller in the AWS
+  account and Region, including the TL's checkpoint and event signatures.
+  Rate-limit the public TL routes in front of the service, and keep the TL
+  and RA keys in separate accounts or raise the quota. See #168.
 
 ## Development
 
