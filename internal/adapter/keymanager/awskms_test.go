@@ -9,6 +9,8 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,10 +28,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/rs/zerolog"
+	tlog "github.com/transparency-dev/formats/log"
+	fnote "github.com/transparency-dev/formats/note"
+	"golang.org/x/mod/sumdb/note"
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/lognote"
 	"github.com/agentnameservice/ans/internal/port"
+	"github.com/agentnameservice/ans/internal/tl/logstore"
 	"github.com/agentnameservice/ans/internal/tl/receipt"
 )
 
@@ -377,6 +385,93 @@ func TestAWSKMS_SignaturesVerifyDownstream(t *testing.T) {
 	}
 	if aws.ToString(stub.lastSign.KeyId) != raRef {
 		t.Fatalf("RA signature used KMS key %q, want %q", aws.ToString(stub.lastSign.KeyId), raRef)
+	}
+}
+
+const checkpointOrigin = "ans-test"
+
+// signCheckpoint signs a checkpoint of size 42 through the adapter with
+// the signers and order ans-tl uses, and returns it with the root hash
+// and the TL public key.
+func signCheckpoint(t *testing.T) (signed, root []byte, pub *ecdsa.PublicKey) {
+	t.Helper()
+	ctx := context.Background()
+	km := newAWSKMS(t, newStub(t, tlRef, raRef))
+	if _, err := km.EnsureKey(ctx, tlKeyID, port.AlgorithmECDSAP256); err != nil {
+		t.Fatal(err)
+	}
+	c2sp, err := logstore.NewC2SPECDSASigner(ctx, km, tlKeyID, checkpointOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := logstore.NewJWSCheckpointSigner(ctx, km, tlKeyID, checkpointOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("root"))
+	body := tlog.Checkpoint{Origin: checkpointOrigin, Size: 42, Hash: sum[:]}.Marshal()
+	signed, err = note.Sign(&note.Note{Text: string(body)}, c2sp, jws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed, sum[:], c2sp.PublicKey()
+}
+
+// The C2SP line verifies with the standard C2SP verifier against the
+// TL's /root-keys line.
+func TestAWSKMS_CheckpointC2SPLine(t *testing.T) {
+	signed, root, pub := signCheckpoint(t)
+	line, err := anscrypto.PublicKeyToVerificationLine(checkpointOrigin, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := fnote.NewVerifier(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cp, _, _, err := tlog.ParseCheckpoint(signed, checkpointOrigin, verifier)
+	if err != nil {
+		t.Fatalf("checkpoint signed through KMS does not verify with the C2SP verifier: %v", err)
+	}
+	if cp.Size != 42 || !bytes.Equal(cp.Hash, root) {
+		t.Fatalf("checkpoint = size %d, hash %x", cp.Size, cp.Hash)
+	}
+	tampered := bytes.Replace(signed, []byte("\n42\n"), []byte("\n43\n"), 1)
+	if _, _, _, err := tlog.ParseCheckpoint(tampered, checkpointOrigin, verifier); err == nil {
+		t.Fatal("tampered checkpoint verified")
+	}
+}
+
+// The JWS line verifies as a standard ES256 JWS with the same key.
+func TestAWSKMS_CheckpointJWSLine(t *testing.T) {
+	signed, root, pub := signCheckpoint(t)
+	_, sigs, ok := lognote.SplitNote(signed)
+	if !ok || len(sigs) != 2 || sigs[1].Classify() != lognote.SigTypeJWS {
+		t.Fatalf("signature lines = %d, want the C2SP line then the JWS line", len(sigs))
+	}
+	if sigs[1].KeyHashHex() != sigs[0].KeyHashHex() {
+		t.Fatalf("JWS line key hash %s, want the C2SP line's %s", sigs[1].KeyHashHex(), sigs[0].KeyHashHex())
+	}
+
+	jws, err := jose.ParseSignedCompact(string(sigs[1].Body()), []jose.SignatureAlgorithm{jose.ES256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := jws.Verify(pub)
+	if err != nil {
+		t.Fatalf("JWS checkpoint line signed through KMS does not verify: %v", err)
+	}
+	var claims struct {
+		Origin   string `json:"origin"`
+		TreeSize uint64 `json:"treesize"`
+		RootHash string `json:"rootHash"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims.Origin != checkpointOrigin || claims.TreeSize != 42 || claims.RootHash != base64.StdEncoding.EncodeToString(root) {
+		t.Fatalf("JWS checkpoint claims = %+v", claims)
 	}
 }
 
