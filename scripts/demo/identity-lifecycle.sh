@@ -36,6 +36,19 @@
 #   19. POST   /v2/ans/identities/{id}/revoke              revoke the did:web → IDENTITY_REVOKED (one event)
 #   20. TL     did:web badge REVOKED — agent-2's join shows it at the next read; agent-1's did:key
 #              stays VERIFIED with no keys quoted; both agents stay ACTIVE (the whats survive the who)
+#   21. POST   /v2/ans/identities + .../verify-control     ens: register a .eth name, sign the challenge
+#                                                          with an Ethereum key (eth-sign) → VERIFIED;
+#                                                          the seal carries the owner as a CAIP-10
+#                                                          blockchainAccountId + the eip191 signature
+#   22. POST   .../links + TL                              link the ens identity to agent-2; the badge
+#                                                          shows it beside the (revoked) did:web
+#
+# The ens leg follows the RA's ens.type (start.sh: ANS_ENS_TYPE). Under
+# the default "noop" an ephemeral key signs and is taken as the owner (no
+# chain, no wallet). Under "rpc" the owner is resolved on-chain, so set
+# ANS_ENS_NAME to a name you own and ANS_ENS_PRIVATE_KEY to its owner's
+# hex key (read from the environment, never written to disk); without
+# them the leg is skipped.
 #
 # Every sealing operation above is SEAL-BEFORE-SUCCESS (§5.6.1): the
 # RA reports success only after the TL acknowledges the seal, so the
@@ -389,12 +402,69 @@ DK_STATUS_1=$(curl_tl GET "/v1/agents/$AGENT_1" | \
 [ "$DK_STATUS_1" = "VERIFIED" ] || fail "agent-1's did:key should stay VERIFIED, got $DK_STATUS_1"
 ok "ONE IDENTITY_REVOKED propagated to agent-2's join at read time; agent-1's did:key untouched; agents ACTIVE"
 
+# ----- 21-22. ens — a .eth name proven by an Ethereum account signature -----
+ENS_ID=""
+ENS_MODE="${ANS_ENS_TYPE:-noop}"
+ENS_CHAIN="${ANS_ENS_CHAIN_ID:-11155111}"
+if [ "$ENS_MODE" = "rpc" ] && { [ -z "${ANS_ENS_NAME:-}" ] || [ -z "${ANS_ENS_PRIVATE_KEY:-}" ]; }; then
+  warn "ens.type=rpc: set ANS_ENS_NAME and ANS_ENS_PRIVATE_KEY (the name's owner key) to run the ens leg — skipping"
+elif [ "$ENS_MODE" = "off" ]; then
+  warn "ens.type=off: the ens kind is disabled — skipping the ens leg"
+else
+  if [ "$ENS_MODE" = "rpc" ]; then
+    ENS_NAME="$ANS_ENS_NAME"
+    ENS_KEY="env:ANS_ENS_PRIVATE_KEY"
+  else
+    ENS_NAME="identity-demo-$(openssl rand -hex 3).eth"
+    ENS_KEY="$KEY_DIR/ens-owner.hex"
+    signproof eth-keygen -out "$ENS_KEY" >/dev/null
+  fi
+
+  header "21. POST /v2/ans/identities  (register $ENS_NAME — ens.type=$ENS_MODE) → sign → verify-control"
+  ENS_RESP=$(curl_json POST /v2/ans/identities "$(jq -n --arg v "$ENS_NAME" '{value: $v}')")
+  assert_2xx "register ens"
+  ENS_ID=$(printf '%s' "$ENS_RESP" | jq -r '.identityId // empty')
+  ENS_INPUT=$(printf '%s' "$ENS_RESP" | jq -r '.challenges[0].signingInput')
+  ENS_KID=$(printf '%s' "$ENS_RESP" | jq -r '.challenges[0].kid // empty')
+  [ -n "$ENS_ID" ] || fail "ens registration returned no identityId"
+  if [ -n "$ENS_KID" ]; then
+    ok "challenge names the on-chain owner: $ENS_KID"
+  else
+    ok "unkeyed challenge (noop: no chain to resolve the owner from)"
+  fi
+  ENS_SIG=$(signproof eth-sign -key "$ENS_KEY" -input "$ENS_INPUT" -chain-id "$ENS_CHAIN" 2>"$KEY_DIR/ens-signer.txt")
+  ENS_SIGNER=$(awk '/^signer /{print $2}' "$KEY_DIR/ens-signer.txt")
+  curl_json POST "/v2/ans/identities/$ENS_ID/verify-control" \
+    "$(jq -n --arg s "$ENS_SIG" '{ethSignature: {encoding: "eip191", signature: $s}}')" >/dev/null
+  assert_2xx "ens verify-control"
+  assert_tl_identity_audit "$ENS_ID" 1
+  ENS_BADGE=$(curl_tl GET "/v1/identities/$ENS_ID")
+  ENS_ACCOUNT=$(printf '%s' "$ENS_BADGE" | jq -r '.keys[0].blockchainAccountId // empty')
+  ENS_ENCODING=$(printf '%s' "$ENS_BADGE" | jq -r '.payload.producer.event.keys[0].proofEncoding // empty')
+  [ "$ENS_ACCOUNT" = "eip155:$ENS_CHAIN:$ENS_SIGNER" ] || \
+    fail "sealed account $ENS_ACCOUNT, want eip155:$ENS_CHAIN:$ENS_SIGNER"
+  [ "$ENS_ENCODING" = "eip191" ] || fail "sealed proofEncoding=$ENS_ENCODING, want eip191"
+  ok "IDENTITY_VERIFIED sealed: owner $ENS_ACCOUNT, proofEncoding eip191"
+
+  header "22. POST /v2/ans/identities/$ENS_ID/links  (ens → agent-2) + TL badge"
+  curl_json POST "/v2/ans/identities/$ENS_ID/links" "$(jq -n --arg a "$AGENT_2" '{agentIds: [$a]}')" >/dev/null
+  assert_2xx "link ens"
+  assert_tl_identity_audit "$ENS_ID" 2
+  ENS_ON_2=$(curl_tl GET "/v1/agents/$AGENT_2" | \
+    jq -r '.identities[] | select(.kind == "ens") | .identityStatus // empty')
+  [ "$ENS_ON_2" = "VERIFIED" ] || fail "agent-2 badge should carry the VERIFIED ens identity, got '$ENS_ON_2'"
+  ok "agent-2's badge now carries the ens identity (VERIFIED) beside the revoked did:web"
+fi
+
 # ----- summary -----
 header "Identity lifecycle complete"
 printf "  did:web      %s  (VERIFIED w/ 2 keys → rotated to 1 → REVOKED)\n" "$IDENTITY_ID" >&2
 printf "  did:key      %s  (Ed25519 — VERIFIED, linked to agent-1 throughout)\n" "$DK_ID" >&2
 printf "  agent-1      %s (carried BOTH whos; kept the did:key after the did:web unlink)\n" "$AGENT_1" >&2
 printf "  agent-2      %s (did:web-linked throughout; saw rotation + revocation at read time)\n" "$AGENT_2" >&2
+if [ -n "$ENS_ID" ]; then
+  printf "  ens          %s  (%s — VERIFIED by %s, linked to agent-2)\n" "$ENS_ID" "$ENS_NAME" "$ENS_SIGNER" >&2
+fi
 printf "  receipt      %s\n" "$IDENTITY_RECEIPT" >&2
 printf "\n" >&2
 printf "  sealed: did:web stream — IDENTITY_VERIFIED (multi-key), IDENTITY_LINKED (ansIds[2]),\n" >&2

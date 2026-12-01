@@ -128,13 +128,15 @@ type Event struct {
 	// VerifiedIdentity aggregate. Required on every identity event.
 	IdentityID string `json:"identityId"`
 
-	// Kind is the identifier kind ("did:web" | "did:key" | "lei").
+	// Kind is the identifier kind ("did:web" | "did:key" | "lei" | "ens").
 	Kind string `json:"kind"`
 
 	// Keys is the proven key set — one entry per key the registrant
 	// proved possession of. Required (non-empty) on the proof events;
-	// self-verifying: each entry quotes the DID document's
-	// verification method VERBATIM alongside the registrant's proof.
+	// self-verifying: each entry carries the verification method —
+	// quoted VERBATIM from the DID document for the JWS kinds, built from
+	// the resolved owner account for ens — alongside the registrant's
+	// proof.
 	Keys []ProvenKey `json:"keys,omitempty"`
 
 	// PreviousValue records the pre-rotation identifier value on
@@ -142,7 +144,7 @@ type Event struct {
 	PreviousValue string `json:"previousValue,omitempty"`
 
 	// ProofMethod names the control-proof mechanism
-	// ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc").
+	// ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc" | "ens-account-sig").
 	ProofMethod string `json:"proofMethod,omitempty"`
 
 	// ProviderID is the owning principal — the WHO's owner, parallel
@@ -188,9 +190,18 @@ type ProvenKey struct {
 	// object, verbatim.
 	VerificationMethod json.RawMessage `json:"verificationMethod"`
 
-	// SignedProof is the compact JWS the registrant submitted over
-	// the served IdentityProofInput.
+	// SignedProof is the registrant's proof over the served
+	// IdentityProofInput: a compact JWS for the JWS-scheme kinds, or —
+	// for account-based kinds (ens) — the raw Ethereum account
+	// signature (0x-prefixed hex: 65 bytes for an EOA owner,
+	// ERC-1271-defined for a contract-account owner).
 	SignedProof string `json:"signedProof"`
+
+	// ProofEncoding names the framing of a non-JWS SignedProof so a
+	// third party can re-verify it offline. Set for account-based kinds
+	// (ens: "eip191" | "eip712"); omitted for the JWS kinds, whose
+	// compact JWS is self-describing via its protected header.
+	ProofEncoding string `json:"proofEncoding,omitempty"`
 }
 
 // ID extracts the verification-method id from the sealed verbatim

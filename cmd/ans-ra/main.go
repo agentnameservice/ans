@@ -31,6 +31,7 @@ import (
 	"github.com/agentnameservice/ans/internal/adapter/didresolver"
 	"github.com/agentnameservice/ans/internal/adapter/dns"
 	"github.com/agentnameservice/ans/internal/adapter/docsui"
+	"github.com/agentnameservice/ans/internal/adapter/ensverifier"
 	"github.com/agentnameservice/ans/internal/adapter/eventbus"
 	"github.com/agentnameservice/ans/internal/adapter/keymanager"
 	"github.com/agentnameservice/ans/internal/adapter/leiverifier"
@@ -51,6 +52,14 @@ var (
 	commit  = "unknown"
 	date    = "unknown"
 )
+
+// verifierTypeNoop is the config value selecting a kind's zero-infra
+// quickstart verifier (waives an external binding — NOT for production).
+const verifierTypeNoop = "noop"
+
+// ensStartupCheckTimeout bounds the startup eth_chainId probe of the ens
+// rpc endpoint.
+const ensStartupCheckTimeout = 10 * time.Second
 
 func main() {
 	cfgPath := flag.String("config", "config/ra-local.yaml", "path to config file")
@@ -161,14 +170,26 @@ func run(cfgPath string) error {
 	// the lei kind's analog of
 	// the did:web resolver selection.
 	leiVerifier := selectLEIVerifier(cfg, logger)
+	// ens control verifier — off (kind unregistered), noop (quickstart:
+	// real signature, waived owner binding), or rpc (real: on-chain owner
+	// via UniversalHelper.findExactOwner + signature), the ens kind's
+	// analog of the vLEI verifier selection.
+	ensVerifier, err := selectENSVerifier(cfg, logger)
+	if err != nil {
+		return fmt.Errorf("init ens verifier: %w", err)
+	}
 	logger.Info().
 		Str("resolver", cfg.Identity.Resolver.Type).
 		Str("vleiVerifier", cfg.VLEI.Type).
+		Str("ensVerifier", cfg.ENS.Type).
 		Dur("challengeTTL", cfg.Identity.ChallengeTTL).
 		Msg("verified-identity surface configured")
 
-	if cfg.VLEI.Type == "noop" {
+	if cfg.VLEI.Type == verifierTypeNoop {
 		logger.Warn().Msg("vlei.type=noop — signature & authorization checks waived, NOT for production")
+	}
+	if cfg.ENS.Type == verifierTypeNoop {
+		logger.Warn().Msg("ens.type=noop — on-chain owner binding waived, NOT for production")
 	}
 
 	logger.Info().
@@ -248,7 +269,7 @@ func run(cfgPath string) error {
 		identitySealer = tlSealer
 	}
 	identitySvc := service.NewIdentityService(
-		identityStore, identityLinks, agents, didResolver, identitySealer, leiVerifier, db,
+		identityStore, identityLinks, agents, didResolver, identitySealer, leiVerifier, ensVerifier, db,
 	).WithSigner(service.EventSigner{
 		KeyManager: km,
 		KeyID:      signerKeyID,
@@ -680,9 +701,51 @@ func selectLEIVerifier(cfg *config.RAConfig, logger zerolog.Logger) port.LEICont
 			opts = append(opts, leiverifier.WithTimeout(cfg.VLEI.PresentTimeout))
 		}
 		return leiverifier.NewVerifier(cfg.VLEI.BaseURL, opts...)
-	case "noop":
+	case verifierTypeNoop:
 		return leiverifier.NewNoop()
 	default: // "off"
 		return nil
+	}
+}
+
+// selectENSVerifier returns the configured ens control verifier — the
+// ens kind's analog of selectLEIVerifier. "rpc" is the real adapter
+// (UniversalHelper.findExactOwner over a pinned JSON-RPC endpoint, no
+// CCIP-Read, ERC-1271 for contract-account owners); "noop" verifies the
+// account signature but waives the on-chain owner binding; the default
+// "off" returns a nil interface, leaving the ens kind unregistered
+// (recognized values then fail IDENTIFIER_KIND_UNSUPPORTED).
+//
+// For "rpc" the endpoint's chain id is checked at startup: a mismatch
+// with ens.chain-id is a fatal misconfiguration, while an unreachable
+// endpoint only warns — the check is retried before the first read.
+func selectENSVerifier(cfg *config.RAConfig, logger zerolog.Logger) (port.ENSControlVerifier, error) {
+	switch cfg.ENS.Type {
+	case "rpc":
+		helper := cfg.ENS.EffectiveUniversalHelper()
+		v, err := ensverifier.NewRPC(cfg.ENS.RPCURL, cfg.ENS.ChainID, helper, ensverifier.WithLogger(logger))
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), ensStartupCheckTimeout)
+		defer cancel()
+		if err := v.CheckChain(ctx); err != nil {
+			if errors.Is(err, ensverifier.ErrChainIDMismatch) {
+				return nil, err
+			}
+			logger.Warn().Err(err).Msg("ens rpc endpoint unreachable at startup; chain id check deferred to first use")
+		}
+		logger.Info().Uint64("chainId", cfg.ENS.ChainID).Str("universalHelper", helper).
+			Msg("ens rpc verifier configured")
+		return v, nil
+	case verifierTypeNoop:
+		return ensverifier.NewNoop(cfg.ENS.ChainID), nil
+	default: // "off" or empty — kind disabled
+		// A nil verifier with no error is the intended "not configured"
+		// signal: newControlVerifiers leaves the kind unregistered, so a
+		// recognized .eth value returns IDENTIFIER_KIND_UNSUPPORTED. This
+		// mirrors selectLEIVerifier's nil return for the off case.
+		//nolint:nilnil // nil verifier + nil error is the deliberate "kind disabled" signal
+		return nil, nil
 	}
 }

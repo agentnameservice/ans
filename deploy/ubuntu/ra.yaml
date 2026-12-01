@@ -31,6 +31,8 @@ identity:
   challenge-ttl: 5m
 vlei:
   type: "off"
+ens:
+  type: "off"
 keys:
   type: file
   file:

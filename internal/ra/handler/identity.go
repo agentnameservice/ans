@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentnameservice/ans/internal/adapter/auth"
 	"github.com/agentnameservice/ans/internal/domain"
+	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
 )
 
@@ -67,9 +68,9 @@ type identityChallengeResponse struct {
 // verifyControlRequest is the POST .../verify-control body. Members
 // are additive per identifier kind — exactly one family is set per
 // kind: the JWS schemes (did:web, did:key, and the future did:plc /
-// did:ion) submit signedProofs; future kinds add their own optional
-// members (lei: cesrSignature; did:ethr: ethSignature) without
-// touching existing ones.
+// did:ion) submit signedProofs; other kinds add their own optional
+// members (lei: cesrSignature; ens: ethSignature) without touching
+// existing ones.
 type verifyControlRequest struct {
 	// SignedProofs — one compact JWS per proven key, every payload
 	// equal to the served signingInput verbatim.
@@ -78,6 +79,22 @@ type verifyControlRequest struct {
 	// served signingInput by the subject AID's current key. Set only
 	// for lei.
 	CESRSignature string `json:"cesrSignature"`
+	// EthSignature — the ens proof: one Ethereum account signature over
+	// the served signingInput by the name's current owner. Set only for
+	// ens.
+	EthSignature *ethSignatureDTO `json:"ethSignature,omitempty"`
+}
+
+// ethSignatureDTO is the ens proof body: a message framing plus the
+// signature bytes.
+type ethSignatureDTO struct {
+	// Encoding — the framing the signature was produced under, exactly
+	// "eip191" (personal_sign) or "eip712" (typed data).
+	Encoding string `json:"encoding"`
+	// Signature — the 0x-prefixed hex signature: 65 bytes
+	// ([R || S || v], v ∈ {27, 28}, low-S) from an EOA owner, or the
+	// owner contract's ERC-1271 signature (at most 8 KiB).
+	Signature string `json:"signature"`
 }
 
 // identityDetailResponse is the identity object echoed by
@@ -182,8 +199,14 @@ func (h *IdentityHandler) VerifyControl(w http.ResponseWriter, r *http.Request) 
 		WriteError(w, domain.NewValidationError("INVALID_REQUEST_BODY", "request body is not valid JSON"))
 		return
 	}
-	identity, err := h.svc.VerifyControl(r.Context(), providerID, chi.URLParam(r, "identityId"),
-		service.ProofSubmission{SignedProofs: req.SignedProofs, CESRSignature: req.CESRSignature})
+	sub := service.ProofSubmission{SignedProofs: req.SignedProofs, CESRSignature: req.CESRSignature}
+	if req.EthSignature != nil {
+		sub.EthSignature = &port.EthSignature{
+			Encoding:  req.EthSignature.Encoding,
+			Signature: req.EthSignature.Signature,
+		}
+	}
+	identity, err := h.svc.VerifyControl(r.Context(), providerID, chi.URLParam(r, "identityId"), sub)
 	if err != nil {
 		WriteError(w, err)
 		return
