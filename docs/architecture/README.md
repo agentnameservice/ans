@@ -15,7 +15,6 @@ database, key store, or cloud.
 | Component | [Transparency Log](#transparency-log) | What makes a registration publicly checkable? |
 | Component | [ARD Discovery](#ard-discovery) | How does a client find an agent? |
 | Component | [Agent Trust Discovery](#agent-trust-discovery) | Which agents fit, and how far should each be trusted? |
-| Component | [Verifier](#verifier) | How does someone check a registration themselves? |
 | Sequence | [Registering an agent](#registering-an-agent) | What happens, in order, when an owner registers? |
 | Sequence | [Finding and trusting an agent](#finding-and-trusting-an-agent) | What happens, in order, before a client calls an agent? |
 
@@ -98,15 +97,6 @@ Evidence comes from separate collector processes. They read what the
 log sealed for an agent, check the agent's live DNS records and TLS
 certificate, and report whether the two still match.
 
-### Verifier
-
-![Inside the Verifier](verifier.svg)
-
-The Verifier (`ans-verify`) is a command-line tool. Given an agent ID or
-a domain name, it fetches the agent's receipt, recomputes the Merkle
-proof, and checks the log's signature. It trusts the log's public key
-and nothing else, and it can run offline from a saved receipt.
-
 ## Sequences
 
 ### Registering an agent
@@ -125,28 +115,30 @@ the registration event.
 
 The three questions are separate. Either discovery service says which
 agents exist. Agent Trust Discovery says how far to trust one. The log
-lets the client check the registration for itself, with the same checks
-the Verifier runs. A client that already knows which agent it wants can
-skip the first two and go straight to verifying.
+lets the client check the registration for itself: it fetches the
+agent's receipt, recomputes the Merkle proof, and checks the log's
+signature. A client that already knows which agent it wants can skip
+the first two and go straight to verifying.
 
 ## Where the code is
 
-The Registration Authority, Transparency Log, and Verifier are built
-from this repository as `ans-ra`, `ans-tl`, and `ans-verify`. Agent
-Trust Discovery lives in
+The Registration Authority and Transparency Log are built from this
+repository as `ans-ra` and `ans-tl`. Agent Trust Discovery lives in
 [agentnameservice/agent-trust-discovery](https://github.com/agentnameservice/agent-trust-discovery).
 
 ## What is left out
 
 These diagrams describe roles, not deployments. They leave out storage
-engines, key management, authentication providers, and the
-local-development tooling (`ans-dns` and `scripts/demo/`). The defaults
-and the extension points for each are listed in the
+engines, key management, and authentication providers. The defaults and
+the extension points for each are listed in the
 [project README](../../README.md#pluggable-architecture).
+
+They also leave out the testing and local-development tooling:
+`ans-verify`, `ans-dns`, and `scripts/demo/`.
 
 ## Editing the diagrams
 
-All eight diagrams are pages of one file,
+All seven diagrams are pages of one file,
 [`architecture.drawio`](architecture.drawio), which opens in
 [draw.io](https://www.drawio.com/). The SVGs are exports of its pages.
 After editing, re-export every page with the draw.io desktop CLI:
@@ -155,8 +147,7 @@ After editing, re-export every page with the draw.io desktop CLI:
 cd docs/architecture
 page=1
 for name in overview registration-authority transparency-log ard-discovery \
-            agent-trust-discovery verifier register-an-agent \
-            find-and-trust-an-agent; do
+            agent-trust-discovery register-an-agent find-and-trust-an-agent; do
   drawio -x -f svg -p "$page" --embed-svg-fonts false --theme light \
     --border 12 -o "$name.svg" architecture.drawio
   printf '\n' >> "$name.svg"
