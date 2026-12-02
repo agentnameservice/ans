@@ -3060,7 +3060,9 @@ components:
           type: object
           description: |
             The ens proof: a single Ethereum account signature over the
-            served signingInput by the name's current owner. Set only
+            served signingInput by the name's current owner. The signed
+            message is the signingInput string exactly as served (its
+            ASCII bytes, not the base64url-decoded JCS bytes). Set only
             for the `ens` kind. The RA resolves the name's owner
             on-chain (ENSv2 UniversalHelper findExactOwner) and checks
             the signature against that owner (EIP-191/EIP-712 for EOAs;
@@ -3077,13 +3079,14 @@ components:
                 id). Sealed verbatim as `proofEncoding`.
             signature:
               type: string
-              pattern: '^0x([0-9a-fA-F]{2})+$'
+              pattern: '^0x([0-9a-fA-F]{2})*$'
               description: |
                 The 0x-prefixed hex signature: 65 bytes ([R || S || v],
                 v ∈ {27, 28}, low-S) for an EOA owner; for a
                 contract-account owner, whatever the account's ERC-1271
                 isValidSignature accepts over the framed digest (at most
-                8 KiB). Sealed as lowercase hex of the submitted bytes.
+                8 KiB), which MAY be empty (`0x`). Sealed as lowercase
+                hex of the submitted bytes.
           required:
             - encoding
             - signature

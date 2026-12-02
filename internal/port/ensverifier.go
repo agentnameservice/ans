@@ -21,7 +21,7 @@ type EthSignature struct {
 	// Signature is the 0x-prefixed hex signature: 65 bytes
 	// ([R || S || v], v ∈ {27, 28}, low-S) from an EOA owner, or
 	// whatever a contract-account owner's ERC-1271 isValidSignature
-	// accepts (bounded by the verifier).
+	// accepts (bounded by the verifier; may be empty, "0x").
 	Signature string
 }
 

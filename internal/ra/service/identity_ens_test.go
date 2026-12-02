@@ -114,6 +114,9 @@ func TestIdentityLifecycle_ENSHappy(t *testing.T) {
 	if key.SignedProof != sig || key.ProofEncoding != port.EthEncodingEIP191 {
 		t.Fatalf("sealed proof = (%q, %q), want canonical (%q, eip191)", key.SignedProof, key.ProofEncoding, sig)
 	}
+	if key.SigningInput == "" || key.SigningInput != res.Challenges[0].SigningInput {
+		t.Fatalf("sealed signingInput = %q, want the served one (%q)", key.SigningInput, res.Challenges[0].SigningInput)
+	}
 	var vm map[string]string
 	if err := json.Unmarshal(key.VerificationMethod, &vm); err != nil {
 		t.Fatalf("verification method: %v", err)

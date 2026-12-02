@@ -93,7 +93,8 @@ type ethSignatureDTO struct {
 	Encoding string `json:"encoding"`
 	// Signature — the 0x-prefixed hex signature: 65 bytes
 	// ([R || S || v], v ∈ {27, 28}, low-S) from an EOA owner, or the
-	// owner contract's ERC-1271 signature (at most 8 KiB).
+	// owner contract's ERC-1271 signature (at most 8 KiB; may be empty,
+	// "0x").
 	Signature string `json:"signature"`
 }
 

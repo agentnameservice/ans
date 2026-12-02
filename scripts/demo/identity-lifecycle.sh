@@ -444,6 +444,8 @@ else
   [ "$ENS_ACCOUNT" = "eip155:$ENS_CHAIN:$ENS_SIGNER" ] || \
     fail "sealed account $ENS_ACCOUNT, want eip155:$ENS_CHAIN:$ENS_SIGNER"
   [ "$ENS_ENCODING" = "eip191" ] || fail "sealed proofEncoding=$ENS_ENCODING, want eip191"
+  ENS_SEALED_INPUT=$(printf '%s' "$ENS_BADGE" | jq -r '.payload.producer.event.keys[0].signingInput // empty')
+  [ "$ENS_SEALED_INPUT" = "$ENS_INPUT" ] || fail "sealed signingInput differs from the served one"
   ok "IDENTITY_VERIFIED sealed: owner $ENS_ACCOUNT, proofEncoding eip191"
 
   header "22. POST /v2/ans/identities/$ENS_ID/links  (ens → agent-2) + TL badge"

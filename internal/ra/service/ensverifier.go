@@ -58,7 +58,7 @@ func (ev *ensVerifier) Challenges(
 // on-chain and checks that the submitted Ethereum signature over the
 // served signingInput was produced by that owner. Seals one ProvenKey =
 // a blockchainAccountId verification method (built from the resolved
-// owner) + the signature + its framing.
+// owner) + the signature + its framing + the served signingInput.
 //
 // The envelope is validated and canonicalized here, before any chain
 // read, so a malformed request is IDENTIFIER_PROOF_INVALID (profile §2
@@ -95,15 +95,19 @@ func (ev *ensVerifier) VerifyProofs(
 		VerificationMethod: vm,
 		SignedProof:        sig.Signature,
 		ProofEncoding:      sig.Encoding,
+		SigningInput:       signingInput,
 	}}, nil
 }
 
 // canonicalEthSignature validates the ethSignature envelope and returns
 // its canonical form. The encoding must be exactly "eip191" or "eip712"
 // (the wire enum — no case folding), and the signature a 0x-prefixed,
-// non-empty, even-length hex string, lowercased for the seal. Anything
-// else is a malformed envelope, IDENTIFIER_PROOF_INVALID; whether the
-// bytes are a valid signature is the verifier's ENS_SIGNATURE_INVALID.
+// even-length hex string, lowercased for the seal. A bare "0x" (zero
+// bytes) is well-formed: a contract-account owner may accept an empty
+// ERC-1271 signature (e.g. a Safe message pre-approved on-chain).
+// Anything else is a malformed envelope, IDENTIFIER_PROOF_INVALID;
+// whether the bytes are a valid signature is the verifier's
+// ENS_SIGNATURE_INVALID.
 func canonicalEthSignature(in *port.EthSignature) (port.EthSignature, error) {
 	if in == nil || in.Signature == "" {
 		return port.EthSignature{}, domain.NewValidationError("IDENTIFIER_PROOF_INVALID", "ethSignature is required")
@@ -113,7 +117,7 @@ func canonicalEthSignature(in *port.EthSignature) (port.EthSignature, error) {
 			fmt.Sprintf("ethSignature.encoding must be %q or %q", port.EthEncodingEIP191, port.EthEncodingEIP712))
 	}
 	body, ok := strings.CutPrefix(in.Signature, "0x")
-	if !ok || body == "" {
+	if !ok {
 		return port.EthSignature{}, domain.NewValidationError("IDENTIFIER_PROOF_INVALID",
 			"ethSignature.signature must be 0x-prefixed hex")
 	}

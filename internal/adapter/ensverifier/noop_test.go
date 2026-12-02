@@ -64,6 +64,7 @@ func TestNoopVerifyControlRejectsBadSignatures(t *testing.T) {
 	for _, tc := range []struct{ name, encoding, sig string }{
 		{"not hex", "eip191", "0xzz"},
 		{"wrong length", "eip191", "0x1234"},
+		{"empty (an EOA signature is 65 bytes)", "eip191", "0x"},
 		{"unknown encoding", "eip155", vecEIP191Sig},
 		{"encoding is case-sensitive", "EIP712", vecEIP712Sig},
 		{"missing 0x prefix", "eip191", strings.TrimPrefix(vecEIP191Sig, "0x")},

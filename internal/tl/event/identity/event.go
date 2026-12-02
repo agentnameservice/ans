@@ -194,7 +194,8 @@ type ProvenKey struct {
 	// IdentityProofInput: a compact JWS for the JWS-scheme kinds, or —
 	// for account-based kinds (ens) — the raw Ethereum account
 	// signature (0x-prefixed hex: 65 bytes for an EOA owner,
-	// ERC-1271-defined for a contract-account owner).
+	// ERC-1271-defined — possibly empty, "0x" — for a contract-account
+	// owner).
 	SignedProof string `json:"signedProof"`
 
 	// ProofEncoding names the framing of a non-JWS SignedProof so a
@@ -202,7 +203,18 @@ type ProvenKey struct {
 	// (ens: "eip191" | "eip712"); omitted for the JWS kinds, whose
 	// compact JWS is self-describing via its protected header.
 	ProofEncoding string `json:"proofEncoding,omitempty"`
+
+	// SigningInput is the served signingInput (base64url, unpadded),
+	// verbatim — the string an account-based proof signed. Sealed for
+	// ens so a third party can rebuild the signed message (the RA's
+	// nonce is not otherwise recoverable); omitted for the JWS kinds,
+	// whose compact JWS carries its payload.
+	SigningInput string `json:"signingInput,omitempty"`
 }
+
+// kindENS is the account-based identifier kind, whose proof events seal
+// exactly one key carrying proofEncoding and signingInput.
+const kindENS = "ens"
 
 // ID extracts the verification-method id from the sealed verbatim
 // object — the read-side accessor index/joins use.
@@ -301,7 +313,9 @@ func (ev *Event) Validate() error {
 // validateProofFields enforces the proof-event requirements: a
 // non-empty sealed key set (each entry a verbatim verification
 // method carrying an id, plus the registrant's proof), verifiedAt,
-// and the owning providerId.
+// and the owning providerId. The key shape follows the kind: ens seals
+// exactly one account-based key carrying proofEncoding and
+// signingInput; every other kind carries neither.
 func (ev *Event) validateProofFields() error {
 	if len(ev.Keys) == 0 {
 		return fmt.Errorf("identityevent: %s requires non-empty keys", ev.EventType)
@@ -316,12 +330,38 @@ func (ev *Event) validateProofFields() error {
 		if k.SignedProof == "" {
 			return fmt.Errorf("identityevent: keys[%d].signedProof required", i)
 		}
+		if err := ev.validateKeyShape(i, k); err != nil {
+			return err
+		}
+	}
+	if ev.Kind == kindENS && len(ev.Keys) != 1 {
+		return fmt.Errorf("identityevent: an ens %s seals exactly one key, got %d", ev.EventType, len(ev.Keys))
 	}
 	if ev.VerifiedAt == "" {
 		return fmt.Errorf("identityevent: %s requires verifiedAt", ev.EventType)
 	}
 	if ev.ProviderID == "" {
 		return fmt.Errorf("identityevent: %s requires providerId", ev.EventType)
+	}
+	return nil
+}
+
+// validateKeyShape enforces the kind-to-shape rule on one sealed key.
+func (ev *Event) validateKeyShape(i int, k ProvenKey) error {
+	if ev.Kind == kindENS {
+		if k.ProofEncoding == "" {
+			return fmt.Errorf("identityevent: keys[%d].proofEncoding required for ens", i)
+		}
+		if k.SigningInput == "" {
+			return fmt.Errorf("identityevent: keys[%d].signingInput required for ens", i)
+		}
+		return nil
+	}
+	if k.ProofEncoding != "" {
+		return fmt.Errorf("identityevent: keys[%d].proofEncoding is only sealed for ens", i)
+	}
+	if k.SigningInput != "" {
+		return fmt.Errorf("identityevent: keys[%d].signingInput is only sealed for ens", i)
 	}
 	return nil
 }

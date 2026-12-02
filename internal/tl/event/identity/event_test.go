@@ -106,6 +106,61 @@ func TestEventValidate_RequiredFieldMatrix(t *testing.T) {
 	}
 }
 
+// ensEvent returns a minimal valid ens proof event: exactly one
+// account-based key carrying proofEncoding and signingInput.
+func ensEvent() *Event {
+	ev := validEvent(TypeIdentityVerified)
+	ev.Kind = "ens"
+	ev.Value = "acme-corp.eth"
+	ev.ProofMethod = "ens-account-sig"
+	ev.Keys = []ProvenKey{{
+		VerificationMethod: json.RawMessage(`{"id":"ens:acme-corp.eth#owner","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"ens:acme-corp.eth","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`),
+		SignedProof:        "0xabcd",
+		ProofEncoding:      "eip191",
+		SigningInput:       "eyJpZGVudGlmaWVyIjoiYWNtZS1jb3JwLmV0aCJ9",
+	}}
+	return ev
+}
+
+func TestEventValidate_KeyShapeFollowsKind(t *testing.T) {
+	if err := ensEvent().Validate(); err != nil {
+		t.Fatalf("valid ens event: %v", err)
+	}
+	// An empty contract-account signature seals as "0x".
+	empty := ensEvent()
+	empty.Keys[0].SignedProof = "0x"
+	if err := empty.Validate(); err != nil {
+		t.Fatalf("ens event with an empty (0x) signature: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		ev      func() *Event
+		wantSub string
+	}{
+		{"ens without proofEncoding", func() *Event { e := ensEvent(); e.Keys[0].ProofEncoding = ""; return e }, "proofEncoding required for ens"},
+		{"ens without signingInput", func() *Event { e := ensEvent(); e.Keys[0].SigningInput = ""; return e }, "signingInput required for ens"},
+		{"ens with two keys", func() *Event { e := ensEvent(); e.Keys = append(e.Keys, e.Keys[0]); return e }, "seals exactly one key"},
+		{"did:web with proofEncoding", func() *Event {
+			e := validEvent(TypeIdentityVerified)
+			e.Keys[0].ProofEncoding = "eip191"
+			return e
+		}, "proofEncoding is only sealed for ens"},
+		{"did:web with signingInput", func() *Event {
+			e := validEvent(TypeIdentityUpdated)
+			e.Keys[0].SigningInput = "abc"
+			return e
+		}, "signingInput is only sealed for ens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.ev().Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
 func TestEnvelopeValidate(t *testing.T) {
 	mk := func() *Envelope {
 		return BuildEnvelope("log-1", validEvent(TypeIdentityVerified), "key-1", "sig-1")

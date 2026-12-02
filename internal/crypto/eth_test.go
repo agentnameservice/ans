@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -70,6 +71,18 @@ func TestRecoverEIP191Signer(t *testing.T) {
 	other := ethSign(t, priv, EIP191Digest([]byte("a different message")))
 	if wrong, _ := RecoverEIP191Signer(msg, other); wrong == want {
 		t.Error("a signature over a different message must not recover the signer")
+	}
+
+	// The signed message is the served string itself, not the JCS bytes
+	// it encodes: a signature over the base64url-decoded bytes must not
+	// recover the signer.
+	decoded, err := base64.RawURLEncoding.DecodeString(string(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	overDecoded := ethSign(t, priv, EIP191Digest(decoded))
+	if wrong, _ := RecoverEIP191Signer(msg, overDecoded); wrong == want {
+		t.Error("a signature over the decoded JCS bytes must not recover the signer")
 	}
 }
 

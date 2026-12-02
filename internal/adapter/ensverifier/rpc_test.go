@@ -321,6 +321,35 @@ func TestRPCVerifyControlERC1271(t *testing.T) {
 		}
 	})
 
+	t.Run("empty signature", func(t *testing.T) {
+		// A contract account may accept an empty signature (e.g. a Safe
+		// message pre-approved on-chain): the RA must still ask the
+		// owner, passing a zero-length bytes argument.
+		f := &fakeNode{owner: result(ownerWord(testContractOwner)), code: contractCode, erc1271: result(magicWord())}
+		owner, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput,
+			port.EthSignature{Encoding: "eip191", Signature: "0x"})
+		if err != nil || owner != "eip155:11155111:"+testContractOwner {
+			t.Fatalf("VerifyControl = (%q, %v)", owner, err)
+		}
+		// isValidSignature(digest, ""): digest, offset 0x40, length 0.
+		want := "0x" + isValidSignatureSelector +
+			hex.EncodeToString(anscrypto.EIP191Digest([]byte(vecSigningInput))) +
+			strings.Repeat("0", 62) + "40" +
+			strings.Repeat("0", 64)
+		if got := f.lastCall(isValidSignatureSelector).callData(); got != want {
+			t.Fatalf("ERC-1271 calldata = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("empty signature not affirmed", func(t *testing.T) {
+		f := &fakeNode{owner: result(ownerWord(testContractOwner)), code: contractCode, erc1271: result(zeroWord())}
+		_, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput,
+			port.EthSignature{Encoding: "eip191", Signature: "0x"})
+		if got := errCode(t, err); got != "ENS_SIGNATURE_INVALID" {
+			t.Fatalf("got %s, want ENS_SIGNATURE_INVALID (%v)", got, err)
+		}
+	})
+
 	t.Run("multisig-length signature", func(t *testing.T) {
 		long := "0x" + strings.Repeat("ab", 130) // two concatenated 65-byte signatures
 		f := &fakeNode{owner: result(ownerWord(testContractOwner)), code: contractCode, erc1271: result(magicWord())}
@@ -365,7 +394,7 @@ func TestRPCVerifyControlFailures(t *testing.T) {
 			"testmon.eth", eip191(), "ENS_SIGNATURE_INVALID"},
 		{"malformed signature hex", owned(), "testmon.eth",
 			port.EthSignature{Encoding: "eip191", Signature: "0xzz"}, "ENS_SIGNATURE_INVALID"},
-		{"empty signature", owned(), "testmon.eth",
+		{"empty signature, EOA owner (no code)", owned(), "testmon.eth",
 			port.EthSignature{Encoding: "eip191", Signature: "0x"}, "ENS_SIGNATURE_INVALID"},
 		{"oversized signature", owned(), "testmon.eth",
 			port.EthSignature{Encoding: "eip191", Signature: "0x" + strings.Repeat("00", maxSignatureBytes+1)}, "ENS_SIGNATURE_INVALID"},

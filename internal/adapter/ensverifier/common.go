@@ -87,9 +87,9 @@ func unsupportedEncoding(encoding string) error {
 		fmt.Sprintf("unsupported eth signature encoding %q (want eip191 or eip712)", encoding))
 }
 
-// decodeSignature parses a 0x-prefixed hex signature of 1..8 KiB. The
+// decodeSignature parses a 0x-prefixed hex signature of 0..8 KiB. The
 // 65-byte EOA length is enforced by recovery, not here, because an
-// ERC-1271 signature may be any length.
+// ERC-1271 signature may be any length, including empty ("0x").
 func decodeSignature(s string) ([]byte, error) {
 	body, ok := strings.CutPrefix(s, "0x")
 	if !ok {
@@ -99,9 +99,9 @@ func decodeSignature(s string) ([]byte, error) {
 	if err != nil {
 		return nil, domain.NewValidationError("ENS_SIGNATURE_INVALID", "signature is not valid hex")
 	}
-	if len(raw) == 0 || len(raw) > maxSignatureBytes {
+	if len(raw) > maxSignatureBytes {
 		return nil, domain.NewValidationError("ENS_SIGNATURE_INVALID",
-			fmt.Sprintf("signature must be 1..%d bytes, got %d", maxSignatureBytes, len(raw)))
+			fmt.Sprintf("signature must be at most %d bytes, got %d", maxSignatureBytes, len(raw)))
 	}
 	return raw, nil
 }

@@ -91,7 +91,7 @@ func TestENSVerifierVerifyProofs(t *testing.T) {
 		if len(keys) != 1 {
 			t.Fatalf("want 1 proven key, got %d", len(keys))
 		}
-		if keys[0].SignedProof != "0xabcd" || keys[0].ProofEncoding != "eip712" {
+		if keys[0].SignedProof != "0xabcd" || keys[0].ProofEncoding != "eip712" || keys[0].SigningInput != "SIGIN" {
 			t.Fatalf("proof = %+v", keys[0])
 		}
 		var vm map[string]string
@@ -122,6 +122,21 @@ func TestENSVerifierVerifyProofs(t *testing.T) {
 		}
 	})
 
+	t.Run("an empty signature (bare 0x) is well-formed and reaches the verifier", func(t *testing.T) {
+		// A contract-account owner may accept an empty ERC-1271
+		// signature (e.g. a Safe message pre-approved on-chain), so the
+		// envelope check must not reject it; the verifier decides.
+		f := &fakeENS{verifyOwner: "eip155:11155111:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}
+		keys, err := (&ensVerifier{v: f}).VerifyProofs(context.Background(), id,
+			ProofSubmission{EthSignature: &port.EthSignature{Encoding: "eip191", Signature: "0x"}}, "SIGIN")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys[0].SignedProof != "0x" || f.gotSig.Signature != "0x" {
+			t.Fatalf("sealed %q, port got %q; want 0x for both", keys[0].SignedProof, f.gotSig.Signature)
+		}
+	})
+
 	t.Run("malformed envelopes are IDENTIFIER_PROOF_INVALID before any chain read", func(t *testing.T) {
 		for name, sub := range map[string]ProofSubmission{
 			"absent":                {},
@@ -130,7 +145,6 @@ func TestENSVerifierVerifyProofs(t *testing.T) {
 			"unknown encoding":      {EthSignature: &port.EthSignature{Encoding: "eip155", Signature: "0xabcd"}},
 			"encoding not verbatim": {EthSignature: &port.EthSignature{Encoding: "EIP712", Signature: "0xabcd"}},
 			"no 0x prefix":          {EthSignature: &port.EthSignature{Encoding: "eip191", Signature: "abcd"}},
-			"bare 0x":               {EthSignature: &port.EthSignature{Encoding: "eip191", Signature: "0x"}},
 			"odd-length hex":        {EthSignature: &port.EthSignature{Encoding: "eip191", Signature: "0xabc"}},
 			"non-hex":               {EthSignature: &port.EthSignature{Encoding: "eip191", Signature: "0xzz"}},
 		} {
