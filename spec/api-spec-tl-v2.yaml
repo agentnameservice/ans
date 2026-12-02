@@ -473,7 +473,7 @@ paths:
         sealed proof event, with `keysLogId` pointing at that seal
         (omitted when REVOKED — the keys are no longer attested).
 
-        Third-party verification is byte-recompute, not
+        For JWS schemes, third-party verification is byte-recompute, not
         parse-and-inspect: verify the sealed `signedProof` JWS
         against the key inside the sealed `verificationMethod`; take
         the nonce from the decoded payload; reconstruct the
@@ -482,6 +482,10 @@ paths:
         those bytes verbatim. Verifiers MUST reject a JWS bearing
         unrecognized `crit` headers (RFC 7515 §4.1.11). All offline,
         without trusting the RA.
+
+        For `ens`, verify the sealed proof event per the ENS profile
+        (§4). If the latest event's `logId` differs from `keysLogId`,
+        retrieve that proof event from the identity audit.
       operationId: getIdentityBadge
       parameters:
         - $ref: '#/components/parameters/IdentityIdPath'
@@ -1317,18 +1321,13 @@ components:
           enum: [IDENTITY_VERIFIED, IDENTITY_UPDATED, IDENTITY_REVOKED, IDENTITY_LINKED, IDENTITY_UNLINKED]
         keys:
           type: array
+          items: {}
           description: |
-            The proven key set — sealed self-verifyingly: each entry
-            quotes the DID document's verification method VERBATIM
-            alongside the registrant's signed proof. `ens` entries
-            carry exactly one AccountProvenKey and every other kind
-            carries ProvenKey; the JSON Schema
-            (`identity-event-schema-v2.json`) enforces the
-            kind-to-shape rule.
-          items:
-            anyOf:
-              - $ref: '#/components/schemas/ProvenKey'
-              - $ref: '#/components/schemas/AccountProvenKey'
+            The proven key set — sealed self-verifyingly for JWS
+            schemes: each entry quotes the DID document's verification
+            method VERBATIM alongside the registrant's signed proof.
+            When present, `ens` carries exactly one AccountProvenKey
+            and every other kind carries ProvenKey entries.
         ansIds:
           type: array
           description: Linked agents' ids (IDENTITY_LINKED / IDENTITY_UNLINKED only)
@@ -1338,6 +1337,21 @@ components:
         revokedAt:     { type: string, format: date-time }
         raId:          { type: string, example: "ans-ra-local" }
         timestamp:     { type: string, format: date-time }
+      oneOf:
+        - properties:
+            kind: { enum: ['ens'] }
+            proofMethod: { enum: [ens-account-sig] }
+            keys:
+              minItems: 1
+              maxItems: 1
+              items:
+                $ref: '#/components/schemas/AccountProvenKey'
+        - properties:
+            kind:
+              not: { enum: ['ens'] }
+            keys:
+              items:
+                $ref: '#/components/schemas/ProvenKey'
 
     ProvenKey:
       type: object
@@ -1389,8 +1403,8 @@ components:
           type: string
           description: |
             The proof over the served IdentityProofInput — a compact
-            JWS for the JWS kinds, or the CESR signature by the subject
-            AID's current key for `lei`.
+            JWS for the JWS kinds, or the CESR signature by the
+            subject AID's current key for `lei`.
 
     AccountProvenKey:
       type: object
@@ -1401,11 +1415,12 @@ components:
         signed. A third party decodes `signingInput`, checks that it
         binds this identityId + identifier + purpose, and re-verifies
         `signedProof` over the `signingInput` string under
-        `proofEncoding`. An `ens` seal, like `lei`, is not fully
-        offline re-verifiable from the seal alone: the current-owner
-        binding lives on-chain (the ENSv2 registry hierarchy), the
-        documented ens trust boundary.
+        `proofEncoding`. An `ens` seal is not fully offline
+        re-verifiable from the seal alone: the current-owner binding
+        lives on-chain (the ENSv2 registry hierarchy), the documented
+        ens trust boundary.
       required: [verificationMethod, signedProof, proofEncoding, signingInput]
+      additionalProperties: false
       properties:
         verificationMethod:
           type: object
@@ -1414,11 +1429,18 @@ components:
             owner (`id`, `type: EcdsaSecp256k1RecoveryMethod2020`,
             `controller`, `blockchainAccountId` — a CAIP-10 eip155
             account in EIP-55 checksummed form).
+          required: [id, type, controller, blockchainAccountId]
+          additionalProperties: false
+          properties:
+            id: { type: string, minLength: 1 }
+            type: { type: string, enum: [EcdsaSecp256k1RecoveryMethod2020] }
+            controller: { type: string, minLength: 1 }
+            blockchainAccountId: { type: string, pattern: '^eip155:[1-9][0-9]*:0x[0-9a-fA-F]{40}$' }
           example:
             id: ens:acme-corp.eth#owner
             type: EcdsaSecp256k1RecoveryMethod2020
             controller: ens:acme-corp.eth
-            blockchainAccountId: eip155:1:0x1234…abcd
+            blockchainAccountId: eip155:1:0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
         signedProof:
           type: string
           pattern: '^0x([0-9a-f]{2})*$'

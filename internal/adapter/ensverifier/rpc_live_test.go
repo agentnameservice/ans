@@ -11,7 +11,7 @@
 // resolve to an owner on the selected chain. On Sepolia, VerifyControl is
 // also exercised against two real recorded proofs (an EOA owner and a
 // Safe owner via ERC-1271). No keys or transactions are involved: every
-// call is a read (eth_chainId / eth_blockNumber / eth_call / eth_getCode).
+// call is a read (eth_chainId / eth_getBlockByNumber / eth_call / eth_getCode).
 
 package ensverifier
 

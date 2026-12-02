@@ -58,10 +58,17 @@ const (
 	maxRevertUnwrapDepth = 4
 	defaultRPCTimeout    = 10 * time.Second
 	abiWord              = 32
+	// rpcCodeExecutionReverted is the JSON-RPC error code of an eth_call
+	// that executed and reverted.
+	rpcCodeExecutionReverted = 3
 	// maxLoggedRPCMessage caps a node-supplied error message in logs.
 	maxLoggedRPCMessage = 256
-	// blockLatest is the default block tag for advisory reads.
+	// blockLatest is the block tag the advisory read uses, and the tag
+	// the binding check selects its pinned block with.
 	blockLatest = "latest"
+	// defaultPinRetryDelay is the pause before the single retry of a
+	// pinned read whose block the answering backend did not serve.
+	defaultPinRetryDelay = 500 * time.Millisecond
 )
 
 // ErrChainIDMismatch reports that the JSON-RPC endpoint serves a
@@ -85,6 +92,10 @@ type RPC struct {
 	helper  string
 	client  *http.Client
 	log     zerolog.Logger
+
+	// pinRetryDelay is the pause before the single retry of a pinned
+	// read (see stateRead).
+	pinRetryDelay time.Duration
 
 	// chainVerified latches once eth_chainId has matched chainID. The
 	// probe runs outside any lock: concurrent first probes are
@@ -135,7 +146,8 @@ func NewRPC(rpcURL string, chainID uint64, helper string, opts ...RPCOption) (*R
 			// send the control-path read somewhere unconfigured.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		log: zerolog.Nop(),
+		log:           zerolog.Nop(),
+		pinRetryDelay: defaultPinRetryDelay,
 	}
 	for _, o := range opts {
 		o(r)
@@ -167,7 +179,7 @@ func (r *RPC) CheckChain(ctx context.Context) error {
 }
 
 // quantity performs a parameterless JSON-RPC call returning a hex
-// quantity (eth_chainId, eth_blockNumber) and decodes it.
+// quantity (eth_chainId) and decodes it.
 func (r *RPC) quantity(ctx context.Context, method string) (uint64, error) {
 	raw, rerr, err := r.call(ctx, method, []any{})
 	if err != nil {
@@ -187,6 +199,102 @@ func (r *RPC) quantity(ctx context.Context, method string) (uint64, error) {
 	return n, nil
 }
 
+// blockPin fixes the reads of one binding check to a single canonical
+// block, named by hash. A nil pin reads the latest block: the advisory
+// lookup, which makes one read and binds nothing.
+type blockPin struct {
+	hash   string // 0x-prefixed 32-byte block hash
+	number string // the node's hex quantity, logged only; reads are selected by hash
+	// retried records that this check has spent its single retry of a
+	// read the answering backend could not serve at the pinned block.
+	retried bool
+}
+
+// param renders the block parameter of a state read: an EIP-1898 block
+// object for a pin, the latest tag otherwise. requireCanonical makes
+// the node refuse a block that has been reorged out instead of
+// answering from a stale fork.
+func (p *blockPin) param() any {
+	if p == nil {
+		return blockLatest
+	}
+	return map[string]any{"blockHash": p.hash, "requireCanonical": true}
+}
+
+// latestBlock selects the block a binding check is pinned to: the
+// endpoint's current head, identified by hash.
+func (r *RPC) latestBlock(ctx context.Context) (*blockPin, error) {
+	const method = "eth_getBlockByNumber"
+	raw, rerr, err := r.call(ctx, method, []any{blockLatest, false})
+	if err != nil {
+		return nil, err
+	}
+	if rerr != nil {
+		return nil, r.nodeError(method, rerr)
+	}
+	// A null result (no head yet) decodes to the zero header and fails
+	// the hash check below.
+	var header struct {
+		Hash   string `json:"hash"`
+		Number string `json:"number"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return nil, r.unavailable("decode "+method, err)
+	}
+	if !isBlockHash(header.Hash) {
+		return nil, r.unavailable("decode "+method+": no block hash", nil)
+	}
+	return &blockPin{hash: header.Hash, number: header.Number}, nil
+}
+
+// stateRead performs one state read (eth_call, eth_getCode) of subject
+// at the given pin.
+//
+// A node may answer a pinned read with a JSON-RPC error that is not an
+// execution revert, or with a null result: the block is unknown to the
+// answering backend (a load-balanced endpoint whose backends are not all
+// at the head yet), is no longer canonical, or the node failed. None of
+// these says anything about the owner or the signature, so the read is
+// retried once per binding check after a short pause, at the same pin,
+// and whatever the retry returns is handed to the caller, which maps a
+// remaining node error or null result to ENS_CHAIN_UNAVAILABLE. Reads
+// are never moved to another block: the checks of one proof all
+// describe the same chain state or the proof is not judged at all.
+func (r *RPC) stateRead(ctx context.Context, method string, subject any, at *blockPin) (json.RawMessage, *rpcError, error) {
+	params := []any{subject, at.param()}
+	raw, rerr, err := r.call(ctx, method, params)
+	if err != nil || at == nil || at.retried || !blockNotServed(raw, rerr) {
+		return raw, rerr, err
+	}
+	at.retried = true
+	r.log.Debug().Str("method", method).Str("blockHash", at.hash).Msg("pinned ens read not served; retrying once")
+	timer := time.NewTimer(r.pinRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, nil, r.unavailable(method+" retry wait", ctx.Err())
+	case <-timer.C:
+	}
+	return r.call(ctx, method, params)
+}
+
+// blockNotServed reports whether a pinned read's answer is neither a
+// result nor an execution revert, i.e. the node did not evaluate the
+// read at the pinned block.
+func blockNotServed(raw json.RawMessage, rerr *rpcError) bool {
+	if rerr != nil {
+		_, isRevert := rerr.revertData()
+		return !isRevert
+	}
+	return isNullResult(raw)
+}
+
+// isNullResult reports a missing or JSON-null result member.
+func isNullResult(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
 // ensureChain runs CheckChain before the first control-path read and
 // maps a mismatch to the generic retryable chain error (the real cause
 // is logged by CheckChain; nothing about the endpoint is echoed).
@@ -204,7 +312,7 @@ func (r *RPC) ResolveOwner(ctx context.Context, name string) (string, error) {
 	if err := r.ensureChain(ctx); err != nil {
 		return "", err
 	}
-	owner, err := r.findExactOwner(ctx, name, blockLatest)
+	owner, err := r.findExactOwner(ctx, name, nil)
 	if err != nil {
 		return "", err
 	}
@@ -220,26 +328,27 @@ func (r *RPC) ResolveOwner(ctx context.Context, name string) (string, error) {
 // 65-byte signature that recovers to the owner is accepted (an EOA, or
 // an EIP-7702-delegated EOA signing with its own key); otherwise, if
 // the owner has code, the signature is checked with ERC-1271
-// isValidSignature against the framing's digest. Every read is pinned
-// to one block, so the owner, its code, and its ERC-1271 answer all
-// describe the same chain state even behind a load-balanced endpoint.
-// The pin is one block behind the reported head: a load-balanced
-// provider may answer eth_blockNumber from a backend that is a block
-// ahead of the one serving the reads, and a one-block (~12 s) lag is
-// immaterial to an ownership check.
+// isValidSignature against the framing's digest.
+//
+// Every read is pinned to one canonical block: the endpoint's latest
+// block, selected once (eth_getBlockByNumber) and then named by hash in
+// an EIP-1898 block object with requireCanonical on the owner lookup,
+// the code read, and the ERC-1271 call. The owner, its code, and its
+// ERC-1271 answer therefore describe the same chain state, at the head
+// the endpoint reported, even behind a load-balanced endpoint and
+// across a reorg. A block the answering backend does not have yet, or
+// one that is no longer canonical, is ENS_CHAIN_UNAVAILABLE (retryable)
+// after one bounded retry (see stateRead), never a verdict on the owner
+// or the signature.
 // It returns the owner CAIP-10 account to seal.
 func (r *RPC) VerifyControl(ctx context.Context, name, signingInput string, sig port.EthSignature) (string, error) {
 	if err := r.ensureChain(ctx); err != nil {
 		return "", err
 	}
-	height, err := r.quantity(ctx, "eth_blockNumber")
+	block, err := r.latestBlock(ctx)
 	if err != nil {
 		return "", err
 	}
-	if height > 0 {
-		height-- // tolerate a backend one block behind the head
-	}
-	block := "0x" + strconv.FormatUint(height, 16)
 	owner, err := r.findExactOwner(ctx, name, block)
 	if err != nil {
 		return "", err
@@ -253,14 +362,15 @@ func (r *RPC) VerifyControl(ctx context.Context, name, signingInput string, sig 
 		r.log.Warn().Str("name", name).Str("owner", owner).Err(err).Msg("ens control proof rejected")
 		return "", err
 	}
-	r.log.Info().Str("name", name).Str("owner", owner).Str("path", path).Uint64("block", height).
+	r.log.Info().Str("name", name).Str("owner", owner).Str("path", path).
+		Str("block", block.number).Str("blockHash", block.hash).
 		Msg("ens control proof verified")
 	return caip10(r.chainID, owner), nil
 }
 
 // verifyOwnerSignature checks sig against owner and reports which path
 // accepted it ("eoa" or "erc1271").
-func (r *RPC) verifyOwnerSignature(ctx context.Context, owner, signingInput string, sig port.EthSignature, block string) (string, error) {
+func (r *RPC) verifyOwnerSignature(ctx context.Context, owner, signingInput string, sig port.EthSignature, block *blockPin) (string, error) {
 	raw, err := decodeSignature(sig.Signature)
 	if err != nil {
 		return "", err
@@ -289,10 +399,11 @@ func (r *RPC) verifyOwnerSignature(ctx context.Context, owner, signingInput stri
 }
 
 // findExactOwner performs the UniversalHelper.findExactOwner(bytes)
-// eth_call at block and returns the owner as an EIP-55 address, or ""
-// when the name has no current owner: a zero result, or a registry on
-// the walk reverting (the canonical walk cannot produce an owner).
-func (r *RPC) findExactOwner(ctx context.Context, name, block string) (string, error) {
+// eth_call at block (nil reads latest) and returns the owner as an
+// EIP-55 address, or "" when the name has no current owner: a zero
+// result, or a registry on the walk reverting (the canonical walk
+// cannot produce an owner).
+func (r *RPC) findExactOwner(ctx context.Context, name string, block *blockPin) (string, error) {
 	dns, err := dnsEncode(name)
 	if err != nil {
 		return "", domain.NewValidationError("ENS_BAD_FORMAT", err.Error())
@@ -334,8 +445,8 @@ func (r *RPC) findExactOwner(ctx context.Context, name, block string) (string, e
 
 // hasCode reports whether account has contract code at block
 // (eth_getCode).
-func (r *RPC) hasCode(ctx context.Context, account, block string) (bool, error) {
-	raw, rerr, err := r.call(ctx, "eth_getCode", []any{account, block})
+func (r *RPC) hasCode(ctx context.Context, account string, block *blockPin) (bool, error) {
+	raw, rerr, err := r.stateRead(ctx, "eth_getCode", account, block)
 	if err != nil {
 		return false, err
 	}
@@ -352,7 +463,7 @@ func (r *RPC) hasCode(ctx context.Context, account, block string) (bool, error) 
 // isValidSignature runs ERC-1271 isValidSignature(digest, sig) against
 // the owner contract. Only the exact magic word affirms; a revert or any
 // other return value is ENS_SIGNATURE_INVALID (profile §8).
-func (r *RPC) isValidSignature(ctx context.Context, owner string, digest, sig []byte, block string) error {
+func (r *RPC) isValidSignature(ctx context.Context, owner string, digest, sig []byte, block *blockPin) error {
 	var buf bytes.Buffer
 	buf.Write(digest)
 	buf.Write(uint256(2 * abiWord)) // offset of the dynamic bytes argument
@@ -385,11 +496,12 @@ type revertError struct {
 
 // ethCall issues one eth_call to `to` at block. It returns the decoded return
 // data, or a revertError when the call reverted. Transport and node
-// failures map to a retryable ENS_CHAIN_UNAVAILABLE with no endpoint
-// detail echoed; an ERC-3668 OffchainLookup anywhere in the revert data
-// maps to the non-retryable ENS_OFFCHAIN_LOOKUP_BLOCKED.
-func (r *RPC) ethCall(ctx context.Context, to, data, block string) ([]byte, *revertError, error) {
-	raw, rerr, err := r.call(ctx, "eth_call", []any{map[string]string{"to": to, "data": data}, block})
+// failures, including a pinned block the node does not serve, map to a
+// retryable ENS_CHAIN_UNAVAILABLE with no endpoint detail echoed; an
+// ERC-3668 OffchainLookup anywhere in the revert data maps to the
+// non-retryable ENS_OFFCHAIN_LOOKUP_BLOCKED.
+func (r *RPC) ethCall(ctx context.Context, to, data string, block *blockPin) ([]byte, *revertError, error) {
+	raw, rerr, err := r.stateRead(ctx, "eth_call", map[string]string{"to": to, "data": data}, block)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -423,12 +535,18 @@ type rpcError struct {
 
 // revertData extracts revert bytes from the error and reports whether
 // the error is an execution revert (as opposed to a node failure such as
-// a rate limit). Providers carry revert data either as a hex string or
-// nested in an object's "data" member; geth signals a revert with code 3
-// (with data) or an "execution reverted" message (without).
+// a rate limit or a block the node does not serve). Providers carry
+// revert data either as a hex string or nested in an object's "data"
+// member; a revert is signalled by code 3 or by an "execution reverted"
+// message.
+//
+// Hex data alone does not make an error a revert: a node may attach
+// diagnostics (a block hash, say) to a "block not found" error, and a
+// revert is a verdict on the owner or the signature. An error that is
+// not recognizably a revert is a node failure, which is retryable.
 func (e *rpcError) revertData() ([]byte, bool) {
 	data := extractRevertHex(e.Data, 0)
-	isRevert := e.Code == 3 || len(data) > 0 || strings.Contains(strings.ToLower(e.Message), "revert")
+	isRevert := e.Code == rpcCodeExecutionReverted || strings.Contains(strings.ToLower(e.Message), "revert")
 	return data, isRevert
 }
 
@@ -459,8 +577,8 @@ func extractRevertHex(raw json.RawMessage, depth int) []byte {
 func (r *RPC) call(ctx context.Context, method string, params []any) (json.RawMessage, *rpcError, error) {
 	reqBody, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	if err != nil {
-		// SAFETY: params are fixed strings/maps of strings and always
-		// marshal; handled defensively.
+		// SAFETY: params are fixed strings, bools, and maps of them, and
+		// always marshal; handled defensively.
 		return nil, nil, r.unavailable("marshal "+method, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.rpcURL, bytes.NewReader(reqBody))
@@ -635,7 +753,16 @@ func isZero(b []byte) bool {
 }
 
 func isHexAddress(s string) bool {
-	if len(s) != 42 || !strings.HasPrefix(s, "0x") {
+	return isHexOfLen(s, 20)
+}
+
+// isBlockHash reports whether s is a 0x-prefixed 32-byte hash.
+func isBlockHash(s string) bool {
+	return isHexOfLen(s, 32)
+}
+
+func isHexOfLen(s string, n int) bool {
+	if len(s) != 2+2*n || !strings.HasPrefix(s, "0x") {
 		return false
 	}
 	_, err := hex.DecodeString(s[2:])

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/rs/zerolog"
@@ -27,6 +28,19 @@ const testHelper = "0xd453e5bdb62cc3bea84341b1e306319c8ffd7dfe"
 const testContractOwner = "0x000000000000000000000000000000000000dEaD"
 
 const sepoliaChainIDHex = "0xaa36a7" // 11155111
+
+// testBlockHash is the hash of the fake node's default latest block.
+const testBlockHash = "0x5b1f7a2c9d3e4f60718293a4b5c6d7e8f9011223344556677889900aabbccdde"
+
+// headBlock renders an eth_getBlockByNumber result member.
+func headBlock(hash, number string) string {
+	return `"result":{"hash":"` + hash + `","number":"` + number + `","parentHash":"0x00"}`
+}
+
+// pinnedTo is the EIP-1898 block parameter a read pinned to hash carries.
+func pinnedTo(hash string) string {
+	return `{"blockHash":"` + hash + `","requireCanonical":true}`
+}
 
 // rpcReq is a decoded JSON-RPC request as the fake node sees it.
 type rpcReq struct {
@@ -60,12 +74,59 @@ func (q rpcReq) callData() string { return q.call().Data }
 type fakeNode struct {
 	mu        sync.Mutex
 	chainID   string // eth_chainId member; default Sepolia
-	block     string // eth_blockNumber member; default 0x10
+	block     string // eth_getBlockByNumber member; default testBlockHash at 0x10
 	owner     string // findExactOwner member
 	code      string // eth_getCode member; default "no code"
 	erc1271   string // isValidSignature member
 	reqs      []rpcReq
 	statusFor func(method string) int
+	// first, when set, may replace the member of a read: it receives the
+	// read's kind ("owner", "code", "erc1271") and how many reads of that
+	// kind came before, and returns "" to keep the scripted member.
+	first func(kind string, seen int) string
+	seen  map[string]int
+}
+
+// syncBuffer is a log sink safe to read while the verifier writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// scripted applies the first hook to one read of the given kind.
+func (f *fakeNode) scripted(kind, member string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seen == nil {
+		f.seen = map[string]int{}
+	}
+	n := f.seen[kind]
+	f.seen[kind]++
+	if f.first != nil {
+		if m := f.first(kind, n); m != "" {
+			return m
+		}
+	}
+	return member
+}
+
+// reads reports how many reads of the given kind the node received.
+func (f *fakeNode) reads(kind string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seen[kind]
 }
 
 func result(hexValue string) string { return `"result":"` + hexValue + `"` }
@@ -101,16 +162,16 @@ func (f *fakeNode) handler(t *testing.T) http.HandlerFunc {
 		switch q.Method {
 		case "eth_chainId":
 			member = orDefault(f.chainID, result(sepoliaChainIDHex))
-		case "eth_blockNumber":
-			member = orDefault(f.block, result("0x10"))
+		case "eth_getBlockByNumber":
+			member = orDefault(f.block, headBlock(testBlockHash, "0x10"))
 		case "eth_getCode":
-			member = orDefault(f.code, result("0x"))
+			member = f.scripted("code", orDefault(f.code, result("0x")))
 		case "eth_call":
 			switch {
 			case strings.HasPrefix(q.callData(), "0x"+findExactOwnerSelector):
-				member = orDefault(f.owner, result(zeroWord()))
+				member = f.scripted("owner", orDefault(f.owner, result(zeroWord())))
 			case strings.HasPrefix(q.callData(), "0x"+isValidSignatureSelector):
-				member = orDefault(f.erc1271, result(zeroWord()))
+				member = f.scripted("erc1271", orDefault(f.erc1271, result(zeroWord())))
 			default:
 				t.Errorf("fake node: unexpected eth_call data %s", q.callData())
 			}
@@ -132,16 +193,15 @@ func (f *fakeNode) methods() []string {
 	return out
 }
 
-// blockTags returns the block parameter of every eth_call/eth_getCode.
-func (f *fakeNode) blockTags() []string {
+// blockParams returns the block parameter of every eth_call/eth_getCode
+// as the raw JSON the node received.
+func (f *fakeNode) blockParams() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, q := range f.reqs {
 		if (q.Method == "eth_call" || q.Method == "eth_getCode") && len(q.Params) > 1 {
-			var tag string
-			_ = json.Unmarshal(q.Params[1], &tag)
-			out = append(out, tag)
+			out = append(out, string(q.Params[1]))
 		}
 	}
 	return out
@@ -174,6 +234,7 @@ func serve(t *testing.T, f *fakeNode, opts ...RPCOption) *RPC {
 	if err != nil {
 		t.Fatalf("NewRPC: %v", err)
 	}
+	r.pinRetryDelay = time.Millisecond // keep the pinned-read retry fast
 	return r
 }
 
@@ -720,45 +781,270 @@ func TestRPCRegistryRevertIsNoOwner(t *testing.T) {
 }
 
 func TestRPCVerifyControlPinsOneBlock(t *testing.T) {
-	// The node reports head 0x2b; reads pin one block behind it.
-	f := &fakeNode{block: result("0x2b"), owner: result(ownerWord(testContractOwner)), code: result("0x60"),
+	// The node reports its latest block; every read names it by hash.
+	const head = "0x00000000000000000000000000000000000000000000000000000000000000aa"
+	f := &fakeNode{block: headBlock(head, "0x2b"), owner: result(ownerWord(testContractOwner)), code: result("0x60"),
 		erc1271: result(magicWord())}
-	if _, err := serve(t, f).VerifyControl(context.Background(), "safe.eth", vecSigningInput, eip191()); err != nil {
+	var logs bytes.Buffer
+	if _, err := serve(t, f, WithLogger(zerolog.New(&logs))).
+		VerifyControl(context.Background(), "safe.eth", vecSigningInput, eip191()); err != nil {
 		t.Fatal(err)
 	}
-	tags := f.blockTags()
-	if len(tags) != 3 {
-		t.Fatalf("want owner lookup + getCode + isValidSignature, got %d reads", len(tags))
+	if got := strings.Join(f.methods(), ","); got != "eth_chainId,eth_getBlockByNumber,eth_call,eth_getCode,eth_call" {
+		t.Fatalf("methods = %s; the block is selected once, before the reads", got)
 	}
-	for _, tag := range tags {
-		if tag != "0x2a" {
-			t.Fatalf("read at %q; every read must be pinned to block 0x2a (%v)", tag, tags)
+	f.mu.Lock()
+	selection := f.reqs[1].Params
+	f.mu.Unlock()
+	if len(selection) != 2 || string(selection[0]) != `"latest"` || string(selection[1]) != "false" {
+		t.Fatalf("block selection params = %s, want [\"latest\", false]", selection)
+	}
+	params := f.blockParams()
+	if len(params) != 3 {
+		t.Fatalf("want owner lookup + getCode + isValidSignature, got %d reads", len(params))
+	}
+	for _, p := range params {
+		if p != pinnedTo(head) {
+			t.Fatalf("read at %s; every read must be pinned to %s (%v)", p, pinnedTo(head), params)
 		}
 	}
+	if !strings.Contains(logs.String(), `"block":"0x2b"`) || !strings.Contains(logs.String(), head) {
+		t.Fatalf("the verified log line must name the pinned block: %s", logs.String())
+	}
 
-	// The advisory lookup reads latest.
+	// The advisory lookup makes one read, at latest, and selects no block.
 	g := &fakeNode{owner: result(ownerWord(vecSigner))}
 	if _, err := serve(t, g).ResolveOwner(context.Background(), "testmon.eth"); err != nil {
 		t.Fatal(err)
 	}
-	if tags := g.blockTags(); len(tags) != 1 || tags[0] != "latest" {
-		t.Fatalf("advisory lookup tags = %v", tags)
+	if params := g.blockParams(); len(params) != 1 || params[0] != `"latest"` {
+		t.Fatalf("advisory lookup block params = %v", params)
+	}
+	if got := strings.Join(g.methods(), ","); got != "eth_chainId,eth_call" {
+		t.Fatalf("advisory methods = %s", got)
 	}
 }
 
-func TestRPCBlockNumberFailure(t *testing.T) {
+func TestRPCLatestBlockFailure(t *testing.T) {
 	for name, member := range map[string]string{
-		"rpc error":   rpcErr(-32000, "boom", ""),
-		"bad payload": result("0xzz"),
+		"rpc error":     rpcErr(-32000, "boom", ""),
+		"null block":    `"result":null`,
+		"not an object": result("0x10"),
+		"missing hash":  `"result":{"number":"0x10"}`,
+		"short hash":    headBlock("0xabcd", "0x10"),
+		"non-hex hash":  headBlock("0x"+strings.Repeat("zz", 32), "0x10"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &fakeNode{block: member}
+			f := &fakeNode{block: member, owner: result(ownerWord(vecSigner))}
 			_, err := serve(t, f).VerifyControl(context.Background(), "testmon.eth", vecSigningInput, eip191())
 			if errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
 				t.Fatalf("got %v", err)
 			}
+			if n := len(f.blockParams()); n != 0 {
+				t.Fatalf("no state may be read without a pinned block, got %d reads", n)
+			}
 		})
 	}
+}
+
+func TestRPCLatestBlockTransportFailure(t *testing.T) {
+	f := &fakeNode{owner: result(ownerWord(vecSigner)), statusFor: func(m string) int {
+		if m == "eth_getBlockByNumber" {
+			return http.StatusBadGateway
+		}
+		return http.StatusOK
+	}}
+	_, err := serve(t, f).VerifyControl(context.Background(), "testmon.eth", vecSigningInput, eip191())
+	if errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
+		t.Fatalf("got %v", err)
+	}
+	if n := len(f.blockParams()); n != 0 {
+		t.Fatalf("no state may be read without a pinned block, got %d reads", n)
+	}
+}
+
+// blockNotServedAnswers are the ways a node answers a pinned read whose
+// block it cannot evaluate: unknown to the answering backend, no longer
+// canonical, or state not available.
+var blockNotServedAnswers = map[string]string{
+	"block not found (-32001)": rpcErr(-32001, "block not found: hash 0x5b1f", ""),
+	"header not found":         rpcErr(-32000, "header for hash not found", ""),
+	"not canonical":            rpcErr(-32000, "hash is not currently canonical", ""),
+	"null result":              `"result":null`,
+	// Hex diagnostics on a block error do not make it a revert.
+	"block not found with a hash in data": rpcErr(-32001, "block not found",
+		`"0x5b1f7a2c9d3e4f60718293a4b5c6d7e8f9011223344556677889900aabbccdde"`),
+	"not canonical with nested hex data": rpcErr(-32000, "hash is not currently canonical", `{"data":"0x5b1f7a2c"}`),
+}
+
+// contractOwnerNode is a fake node whose name is owned by a contract
+// account that affirms the signature.
+func contractOwnerNode() *fakeNode {
+	return &fakeNode{owner: result(ownerWord(testContractOwner)), code: result("0x60"), erc1271: result(magicWord())}
+}
+
+// TestRPCPinnedBlockNotServed covers the error mapping of the binding
+// reads: a block the node does not serve is retryable chain
+// unavailability on every read, never an ownership or signature verdict.
+func TestRPCPinnedBlockNotServed(t *testing.T) {
+	ctx := context.Background()
+	contract := contractOwnerNode
+	for name, answer := range blockNotServedAnswers {
+		for _, kind := range []string{"owner", "code", "erc1271"} {
+			t.Run(name+"/"+kind+"/persistent", func(t *testing.T) {
+				f := contract()
+				f.first = func(k string, _ int) string {
+					if k == kind {
+						return answer
+					}
+					return ""
+				}
+				_, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput, eip191())
+				if errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
+					t.Fatalf("got %v, want the retryable chain error", err)
+				}
+				if !errors.Is(err, domain.ErrUnavailable) {
+					t.Fatalf("got %v, want an unavailable (retryable) error", err)
+				}
+				if n := f.reads(kind); n != 2 {
+					t.Fatalf("%s read attempted %d times, want exactly one retry", kind, n)
+				}
+			})
+			t.Run(name+"/"+kind+"/served on retry", func(t *testing.T) {
+				f := contract()
+				f.first = func(k string, seen int) string {
+					if k == kind && seen == 0 {
+						return answer
+					}
+					return ""
+				}
+				account, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput, eip191())
+				if err != nil {
+					t.Fatalf("a read served on its retry must verify: %v", err)
+				}
+				if !strings.HasSuffix(account, testContractOwner) {
+					t.Fatalf("account = %q", account)
+				}
+				params := f.blockParams()
+				if len(params) != 4 {
+					t.Fatalf("want three reads plus one retry, got %d", len(params))
+				}
+				for _, p := range params {
+					if p != pinnedTo(testBlockHash) {
+						t.Fatalf("the retry must stay on the pinned block, got %s", p)
+					}
+				}
+				if got := strings.Count(strings.Join(f.methods(), ","), "eth_getBlockByNumber"); got != 1 {
+					t.Fatalf("the block is selected once per check, got %d selections", got)
+				}
+			})
+		}
+	}
+}
+
+// TestRPCPinnedReadRetryBudget covers what the single retry is spent on.
+func TestRPCPinnedReadRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	contract := contractOwnerNode
+
+	t.Run("one retry per check, not per read", func(t *testing.T) {
+		f := contract()
+		f.first = func(_ string, seen int) string {
+			if seen == 0 {
+				return blockNotServedAnswers["header not found"]
+			}
+			return ""
+		}
+		_, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput, eip191())
+		if errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
+			t.Fatalf("got %v", err)
+		}
+		if o, c := f.reads("owner"), f.reads("code"); o != 2 || c != 1 {
+			t.Fatalf("owner reads = %d, code reads = %d; the second unserved read must not be retried", o, c)
+		}
+		if n := f.reads("erc1271"); n != 0 {
+			t.Fatalf("the signature must not be judged after an unserved read, got %d ERC-1271 calls", n)
+		}
+	})
+
+	for name, revert := range map[string]string{
+		"code 3 without data":         rpcErr(3, "execution reverted", ""),
+		"code 3 with data":            rpcErr(3, "execution reverted: nope", `"0x08c379a0"`),
+		"revert message, other code":  rpcErr(-32000, "Execution reverted", ""),
+		"revert message, nested data": rpcErr(-32000, "execution reverted", `{"data":"0x08c379a0"}`),
+	} {
+		t.Run("a revert is a verdict and is not retried/"+name, func(t *testing.T) {
+			f := contract()
+			f.erc1271 = revert
+			_, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput, eip191())
+			if errCode(t, err) != "ENS_SIGNATURE_INVALID" {
+				t.Fatalf("got %v", err)
+			}
+			if n := f.reads("erc1271"); n != 1 {
+				t.Fatalf("a reverting ERC-1271 call was attempted %d times", n)
+			}
+		})
+	}
+
+	t.Run("an offchain lookup is blocked whatever the error code", func(t *testing.T) {
+		f := contract()
+		f.erc1271 = rpcErr(-32000, "boom", hexData(offchainLookup()))
+		_, err := serve(t, f).VerifyControl(ctx, "safe.eth", vecSigningInput, eip191())
+		if errCode(t, err) != "ENS_OFFCHAIN_LOOKUP_BLOCKED" {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("the advisory lookup is not retried", func(t *testing.T) {
+		f := &fakeNode{owner: blockNotServedAnswers["header not found"]}
+		if _, err := serve(t, f).ResolveOwner(ctx, "testmon.eth"); errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
+			t.Fatalf("got %v", err)
+		}
+		if n := f.reads("owner"); n != 1 {
+			t.Fatalf("advisory owner read attempted %d times", n)
+		}
+	})
+}
+
+func TestRPCPinnedReadRetryCancelled(t *testing.T) {
+	ctx := context.Background()
+	contract := contractOwnerNode
+	t.Run("cancelled while waiting to retry", func(t *testing.T) {
+		f := contract()
+		f.owner = blockNotServedAnswers["header not found"]
+		logs := &syncBuffer{}
+		r := serve(t, f, WithLogger(zerolog.New(logs)))
+		r.pinRetryDelay = time.Minute
+		cctx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.VerifyControl(cctx, "safe.eth", vecSigningInput, eip191())
+			done <- err
+		}()
+		// The retry is announced once the first answer has been handled,
+		// immediately before the wait: cancel only then.
+		for deadline := time.Now().Add(10 * time.Second); !strings.Contains(logs.String(), "retrying once"); {
+			if time.Now().After(deadline) {
+				t.Fatal("the pinned read never reached its retry wait")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if errCode(t, err) != "ENS_CHAIN_UNAVAILABLE" {
+				t.Fatalf("got %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("VerifyControl did not return after its context was cancelled")
+		}
+		if n := f.reads("owner"); n != 1 {
+			t.Fatalf("no retry may follow a cancelled wait, got %d owner reads", n)
+		}
+		if !strings.Contains(logs.String(), "retry wait") {
+			t.Fatalf("the cancellation must be reported from the retry wait: %s", logs.String())
+		}
+	})
 }
 
 func TestRPCNodeErrorMessageIsTruncatedInLogs(t *testing.T) {
@@ -787,15 +1073,5 @@ func TestRPCConcurrentFirstUse(t *testing.T) {
 	wg.Wait()
 	if !r.chainVerified.Load() {
 		t.Fatal("chain must be latched as verified")
-	}
-}
-
-func TestRPCVerifyControlAtGenesisHead(t *testing.T) {
-	f := &fakeNode{block: result("0x0"), owner: result(ownerWord(vecSigner))}
-	if _, err := serve(t, f).VerifyControl(context.Background(), "testmon.eth", vecSigningInput, eip191()); err != nil {
-		t.Fatal(err)
-	}
-	if tags := f.blockTags(); len(tags) != 1 || tags[0] != "0x0" {
-		t.Fatalf("a head of 0 pins block 0, got %v", tags)
 	}
 }

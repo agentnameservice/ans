@@ -106,6 +106,8 @@ func TestEventValidate_RequiredFieldMatrix(t *testing.T) {
 	}
 }
 
+const ensMethod = `{"id":"ens:acme-corp.eth#owner","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"ens:acme-corp.eth","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`
+
 // ensEvent returns a minimal valid ens proof event: exactly one
 // account-based key carrying proofEncoding and signingInput.
 func ensEvent() *Event {
@@ -114,7 +116,7 @@ func ensEvent() *Event {
 	ev.Value = "acme-corp.eth"
 	ev.ProofMethod = "ens-account-sig"
 	ev.Keys = []ProvenKey{{
-		VerificationMethod: json.RawMessage(`{"id":"ens:acme-corp.eth#owner","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"ens:acme-corp.eth","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`),
+		VerificationMethod: json.RawMessage(ensMethod),
 		SignedProof:        "0xabcd",
 		ProofEncoding:      "eip191",
 		SigningInput:       "eyJpZGVudGlmaWVyIjoiYWNtZS1jb3JwLmV0aCJ9",
@@ -122,15 +124,54 @@ func ensEvent() *Event {
 	return ev
 }
 
-func TestEventValidate_KeyShapeFollowsKind(t *testing.T) {
-	if err := ensEvent().Validate(); err != nil {
-		t.Fatalf("valid ens event: %v", err)
+// ensWith returns the valid ens event after mutate.
+func ensWith(mutate func(*Event)) func() *Event {
+	return func() *Event {
+		e := ensEvent()
+		mutate(e)
+		return e
 	}
-	// An empty contract-account signature seals as "0x".
-	empty := ensEvent()
-	empty.Keys[0].SignedProof = "0x"
-	if err := empty.Validate(); err != nil {
-		t.Fatalf("ens event with an empty (0x) signature: %v", err)
+}
+
+// ensMethodWith returns the valid ens event with its verification
+// method replaced.
+func ensMethodWith(vm string) func() *Event {
+	return ensWith(func(e *Event) { e.Keys[0].VerificationMethod = json.RawMessage(vm) })
+}
+
+func TestEventValidate_KeyShapeFollowsKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   func() *Event
+	}{
+		{"ens proof", ensEvent},
+		{"ens rotation", ensWith(func(e *Event) { e.EventType = TypeIdentityUpdated; e.PreviousValue = "old-corp.eth" })},
+		// An empty contract-account signature seals as "0x".
+		{"ens with an empty (0x) signature", ensWith(func(e *Event) { e.Keys[0].SignedProof = "0x" })},
+		{"ens eip712", ensWith(func(e *Event) { e.Keys[0].ProofEncoding = "eip712" })},
+		// The schema does not require proofMethod; when absent nothing is checked.
+		{"ens without proofMethod", ensWith(func(e *Event) { e.ProofMethod = "" })},
+		{"ens revocation", func() *Event {
+			e := validEvent(TypeIdentityRevoked)
+			e.Kind, e.Value = "ens", "acme-corp.eth"
+			return e
+		}},
+		{"ens link", func() *Event {
+			e := validEvent(TypeIdentityLinked)
+			e.Kind, e.Value = "ens", "acme-corp.eth"
+			return e
+		}},
+		// A key on a non-proof ens event is held to the same key shape.
+		{"ens link carrying a well-formed key", ensWith(func(e *Event) {
+			e.EventType = TypeIdentityLinked
+			e.AnsIDs = []string{"550e8400-e29b-41d4-a716-446655440000"}
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.ev().Validate(); err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+		})
 	}
 
 	for _, tc := range []struct {
@@ -138,9 +179,64 @@ func TestEventValidate_KeyShapeFollowsKind(t *testing.T) {
 		ev      func() *Event
 		wantSub string
 	}{
-		{"ens without proofEncoding", func() *Event { e := ensEvent(); e.Keys[0].ProofEncoding = ""; return e }, "proofEncoding required for ens"},
-		{"ens without signingInput", func() *Event { e := ensEvent(); e.Keys[0].SigningInput = ""; return e }, "signingInput required for ens"},
-		{"ens with two keys", func() *Event { e := ensEvent(); e.Keys = append(e.Keys, e.Keys[0]); return e }, "seals exactly one key"},
+		{"ens without proofEncoding", ensWith(func(e *Event) { e.Keys[0].ProofEncoding = "" }), "proofEncoding must be"},
+		{"ens with an unknown proofEncoding", ensWith(func(e *Event) { e.Keys[0].ProofEncoding = "eip1271" }), "proofEncoding must be"},
+		{"ens without signingInput", ensWith(func(e *Event) { e.Keys[0].SigningInput = "" }), "signingInput must be unpadded base64url"},
+		{"ens with two keys", ensWith(func(e *Event) { e.Keys = append(e.Keys, e.Keys[0]) }), "seals exactly one key"},
+		{"ens link with two keys", ensWith(func(e *Event) {
+			e.EventType = TypeIdentityLinked
+			e.AnsIDs = []string{"550e8400-e29b-41d4-a716-446655440000"}
+			e.Keys = append(e.Keys, e.Keys[0])
+		}), "at most one key"},
+		{"ens link carrying a malformed key", ensWith(func(e *Event) {
+			e.EventType = TypeIdentityLinked
+			e.AnsIDs = []string{"550e8400-e29b-41d4-a716-446655440000"}
+			e.Keys[0].ProofEncoding = "foo"
+		}), "proofEncoding must be"},
+		{"ens link carrying a non-object method", ensWith(func(e *Event) {
+			e.EventType = TypeIdentityLinked
+			e.AnsIDs = []string{"550e8400-e29b-41d4-a716-446655440000"}
+			e.Keys[0].VerificationMethod = json.RawMessage(`"ens:acme-corp.eth#owner"`)
+		}), "verificationMethod must be an object"},
+		{"ens link carrying a method without id", ensWith(func(e *Event) {
+			e.EventType = TypeIdentityLinked
+			e.AnsIDs = []string{"550e8400-e29b-41d4-a716-446655440000"}
+			e.Keys[0].VerificationMethod = json.RawMessage(`{"type":"EcdsaSecp256k1RecoveryMethod2020"}`)
+		}), "verificationMethod.id must be a non-empty string"},
+		{"ens with another kind's proofMethod", ensWith(func(e *Event) { e.ProofMethod = "did-web-sig" }), `proofMethod must be "ens-account-sig"`},
+		{"ens revocation with another kind's proofMethod", func() *Event {
+			e := validEvent(TypeIdentityRevoked)
+			e.Kind, e.Value, e.ProofMethod = "ens", "acme-corp.eth", "lei-vlei-acdc"
+			return e
+		}, `proofMethod must be "ens-account-sig"`},
+
+		// The verification method is exactly the four account members.
+		{"ens method not an object", ensMethodWith(`"ens:acme-corp.eth#owner"`), "must be an object with an id"},
+		{"ens method with only an id", ensMethodWith(`{"id":"ens:acme-corp.eth#owner"}`), "verificationMethod.controller must be a non-empty string"},
+		{"ens method without type", ensMethodWith(`{"id":"a","controller":"b","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "verificationMethod.type must be a non-empty string"},
+		{"ens method with a JWS type", ensMethodWith(`{"id":"a","type":"JsonWebKey2020","controller":"b","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "verificationMethod.type must be"},
+		{"ens method with an empty controller", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "verificationMethod.controller must be a non-empty string"},
+		{"ens method with a non-string controller", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":7,"blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "verificationMethod.controller must be a non-empty string"},
+		{"ens method without an account", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b"}`), "verificationMethod.blockchainAccountId must be a non-empty string"},
+		{"ens method with a null account", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":null}`), "verificationMethod.blockchainAccountId must be a non-empty string"},
+		{"ens account on chain 0", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":"eip155:0:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "CAIP-10 eip155 account"},
+		{"ens account with a short address", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":"eip155:1:0x6370eF2f"}`), "CAIP-10 eip155 account"},
+		{"ens account in another namespace", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":"solana:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C"}`), "CAIP-10 eip155 account"},
+		{"ens account with a trailing newline", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C\n"}`), "CAIP-10 eip155 account"},
+		{"ens method with key material", ensMethodWith(`{"id":"a","type":"EcdsaSecp256k1RecoveryMethod2020","controller":"b","blockchainAccountId":"eip155:1:0x6370eF2f4Db3611D657b90667De398a2Cc2a370C","publicKeyJwk":{"kty":"EC"}}`), "members other than"},
+
+		// signedProof is lowercase 0x-hex of whole bytes.
+		{"ens signedProof without 0x", ensWith(func(e *Event) { e.Keys[0].SignedProof = "abcd" }), "signedProof must be lowercase 0x-hex"},
+		{"ens signedProof uppercase", ensWith(func(e *Event) { e.Keys[0].SignedProof = "0xABCD" }), "signedProof must be lowercase 0x-hex"},
+		{"ens signedProof odd length", ensWith(func(e *Event) { e.Keys[0].SignedProof = "0xabc" }), "signedProof must be lowercase 0x-hex"},
+		{"ens signedProof a JWS", ensWith(func(e *Event) { e.Keys[0].SignedProof = "eyJhbGciOiJFZERTQSJ9.payload.sig" }), "signedProof must be lowercase 0x-hex"},
+		{"ens signedProof with a trailing newline", ensWith(func(e *Event) { e.Keys[0].SignedProof = "0xabcd\n" }), "signedProof must be lowercase 0x-hex"},
+
+		// signingInput is lexically unpadded base64url.
+		{"ens signingInput padded", ensWith(func(e *Event) { e.Keys[0].SigningInput += "=" }), "signingInput must be unpadded base64url"},
+		{"ens signingInput with a trailing newline", ensWith(func(e *Event) { e.Keys[0].SigningInput += "\n" }), "signingInput must be unpadded base64url"},
+		{"ens signingInput standard alphabet", ensWith(func(e *Event) { e.Keys[0].SigningInput = "ab+/" }), "signingInput must be unpadded base64url"},
+
 		{"did:web with proofEncoding", func() *Event {
 			e := validEvent(TypeIdentityVerified)
 			e.Keys[0].ProofEncoding = "eip191"
@@ -158,6 +254,28 @@ func TestEventValidate_KeyShapeFollowsKind(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
 			}
 		})
+	}
+}
+
+// TestEventValidate_OtherKindsUnchanged pins that the ens checks do not
+// reach other kinds: a non-ens event may still carry any proofMethod, a
+// non-proof key, and a verification method of any shape.
+func TestEventValidate_OtherKindsUnchanged(t *testing.T) {
+	lei := validEvent(TypeIdentityVerified)
+	lei.Kind, lei.Value, lei.ProofMethod = "lei", "5493001KJTIIGC8Y1R12", "lei-vlei-acdc"
+	lei.Keys = []ProvenKey{{
+		VerificationMethod: json.RawMessage(`{"id":"EAbc","type":"vLEI-KERI-AID","thumbprint":"dGh1bWI"}`),
+		SignedProof:        "0BAbc",
+	}}
+	if err := lei.Validate(); err != nil {
+		t.Fatalf("lei proof event: %v", err)
+	}
+
+	link := validEvent(TypeIdentityLinked)
+	link.ProofMethod = "ens-account-sig"
+	link.Keys = []ProvenKey{{VerificationMethod: json.RawMessage(`{}`), ProofEncoding: "foo"}}
+	if err := link.Validate(); err != nil {
+		t.Fatalf("did:web link event: %v", err)
 	}
 }
 
