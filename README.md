@@ -328,7 +328,10 @@ keys:
   after a restart on a different key every receipt, checkpoint, and
   event attestation signed with the old key stops verifying. AWS
   manual rotation (a new key behind the same alias) is not supported
-  for the TL key.
+  for the TL key. Switching an existing TL from a PEM key to a
+  different KMS key is also a rotation. After restart, `/root-keys`
+  publishes only the new public key, so a verifier fetching keys there
+  can no longer verify receipts signed with the old key.
 - Rotate the RA key under a new key ID. The TL seeds `producerKeys`
   only for key IDs it does not already store, so a new public key under
   an existing ID is skipped and the TL rejects events signed with it.
