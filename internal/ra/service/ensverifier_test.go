@@ -185,6 +185,7 @@ func TestValidateExactlyOneFamilyWithEth(t *testing.T) {
 		{"none", ProofSubmission{}, false},
 		{"eth + jws", ProofSubmission{EthSignature: eth, SignedProofs: []string{"jws"}}, false},
 		{"eth + cesr", ProofSubmission{EthSignature: eth, CESRSignature: "0Bsig"}, false},
+		{"jws + empty eth object", ProofSubmission{SignedProofs: []string{"jws"}, EthSignature: &port.EthSignature{}}, false},
 		{"eth present but empty signature", ProofSubmission{EthSignature: &port.EthSignature{Encoding: "eip191"}}, false},
 	}
 	for _, tc := range cases {

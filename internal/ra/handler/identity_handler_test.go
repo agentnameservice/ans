@@ -460,6 +460,7 @@ func TestIdentityHandler_ENSRoundTrip(t *testing.T) {
 		"encoding not verbatim": {"ethSignature": map[string]string{"encoding": "EIP191", "signature": sig}},
 		"signature without 0x":  {"ethSignature": map[string]string{"encoding": "eip191", "signature": sig[2:]}},
 		"encoding missing":      {"ethSignature": map[string]string{"signature": sig}},
+		"empty signedProofs":    {"ethSignature": map[string]string{"encoding": "eip191", "signature": sig}, "signedProofs": []string{}},
 	} {
 		rec = f.do(t, owner, http.MethodPost, verifyPath, body)
 		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "IDENTIFIER_PROOF_INVALID") {

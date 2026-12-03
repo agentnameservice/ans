@@ -255,7 +255,7 @@ func TestRAConfig_ValidateENS(t *testing.T) {
 		}, "ens.rpc-url: missing host"},
 		{"rpc url unparseable", func(c *RAConfig) {
 			c.ENS = ENS{Type: "rpc", RPCURL: "http://\x00bad", ChainID: 1}
-		}, "ens.rpc-url"},
+		}, "ens.rpc-url is invalid"},
 		{"rpc bad helper", func(c *RAConfig) {
 			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 1, UniversalHelper: "0x1234"}
 		}, "ens.universal-helper must be a 0x-prefixed 20-byte address"},

@@ -75,7 +75,7 @@ type ProofSubmission struct {
 // validateExactlyOneFamily enforces the wire oneOf contract declared
 // by VerifyControlRequest in spec/api-spec-v2.yaml: EXACTLY ONE proof
 // family is set per request (JWS kinds → signedProofs; lei →
-// cesrSignature).
+// cesrSignature; ens → ethSignature).
 //
 // Checks value-presence, not the spec oneOf's literal key-presence:
 // the plain []string/string types collapse absent, null, and empty to
@@ -83,6 +83,11 @@ type ProofSubmission struct {
 // presence is stricter — it rejects a body with no usable proof rather
 // than deferring to a per-kind verifier — diverging only on a body with
 // both keys present but one empty, which routes by the non-empty family.
+//
+// The exception is signedProofs next to ethSignature: an array and an
+// object are both recoverable as present (non-nil) even when empty, so
+// a body carrying both is rejected whichever one is empty. An explicit
+// null is still treated as absent.
 func (s ProofSubmission) validateExactlyOneFamily() error {
 	n := 0
 	if len(s.SignedProofs) > 0 {
@@ -94,7 +99,7 @@ func (s ProofSubmission) validateExactlyOneFamily() error {
 	if s.EthSignature != nil && s.EthSignature.Signature != "" {
 		n++
 	}
-	if n != 1 {
+	if n != 1 || (s.SignedProofs != nil && s.EthSignature != nil) {
 		return domain.NewValidationError("IDENTIFIER_PROOF_INVALID",
 			"exactly one of signedProofs, cesrSignature, or ethSignature must be set")
 	}

@@ -683,7 +683,8 @@ const (
 func validateRPCURL(raw, label string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("%s: %w", label, err)
+		// url.Parse's error quotes the input, which may carry an API key.
+		return fmt.Errorf("%s is invalid", label)
 	}
 	if u.Scheme != rpcSchemeHTTP && u.Scheme != rpcSchemeHTTPS {
 		return fmt.Errorf("%s scheme %q not permitted (want http or https)", label, u.Scheme)

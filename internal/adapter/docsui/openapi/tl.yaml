@@ -1347,8 +1347,28 @@ components:
               items:
                 $ref: '#/components/schemas/AccountProvenKey'
         - properties:
-            kind:
-              not: { enum: ['ens'] }
+            kind: { enum: ['did:web', 'did:key'] }
+            keys:
+              minItems: 1
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/ProvenKey'
+                additionalProperties: false
+                properties:
+                  verificationMethod:
+                    required: [id]
+                    anyOf:
+                      - required: [publicKeyJwk]
+                      - required: [publicKeyMultibase]
+                    properties:
+                      id: { type: string, minLength: 1 }
+                      type: { type: string }
+                      controller: { type: string }
+                      publicKeyJwk: { type: object }
+                      publicKeyMultibase: { type: string }
+                  signedProof: { minLength: 1 }
+        - properties:
+            kind: { enum: ['lei'] }
             keys:
               items:
                 $ref: '#/components/schemas/ProvenKey'
