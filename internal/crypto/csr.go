@@ -2,16 +2,19 @@ package crypto
 
 import (
 	"crypto/x509"
+	"encoding/asn1"
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
 // ValidateIdentityCSR verifies an identity CSR before it is signed.
 // It checks: PEM parsing, self-signature, algorithm allowlist,
-// key strength, exactly one matching URI and DNS SAN, and optional CN binding.
+// key strength, exactly one matching URI and DNS SAN with no other SANs,
+// and optional ASCII CN binding.
 func ValidateIdentityCSR(csrPEM, expectedAnsName string) (*x509.CertificateRequest, error) {
 	csr, err := ParseCSRPEM(csrPEM)
 	if err != nil {
@@ -35,6 +38,22 @@ func ValidateIdentityCSR(csrPEM, expectedAnsName string) (*x509.CertificateReque
 	}
 	if len(csr.DNSNames) != 1 || !strings.EqualFold(csr.DNSNames[0], name.AgentHost()) {
 		return nil, fmt.Errorf("%w: identity CSR must have exactly one DNS SAN matching agentHost", ErrFQDNMismatch)
+	}
+	// x509 omits some GeneralName types from the parsed fields; count the raw SAN entries too.
+	for _, ext := range csr.Extensions {
+		if !ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
+			continue
+		}
+		var sans []asn1.RawValue
+		rest, err := asn1.Unmarshal(ext.Value, &sans)
+		if err != nil || len(rest) != 0 || len(sans) != 2 {
+			return nil, fmt.Errorf("%w: identity CSR must contain only the required DNS and URI SANs", ErrFQDNMismatch)
+		}
+	}
+	for _, r := range csr.Subject.CommonName {
+		if r > unicode.MaxASCII {
+			return nil, fmt.Errorf("%w: identity CSR common name must be ASCII", ErrFQDNMismatch)
+		}
 	}
 	if cn := csr.Subject.CommonName; cn != "" && !strings.EqualFold(cn, name.AgentHost()) {
 		return nil, fmt.Errorf("%w: identity CSR common name must match agentHost when present", ErrFQDNMismatch)

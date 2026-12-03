@@ -70,7 +70,8 @@ type CertificateValidator interface {
 
 	// ValidateIdentityCSR verifies an identity CSR before it is signed.
 	// It checks PEM parsing, signature, key strength, exactly one matching
-	// URI and DNS SAN, and the agent-host Common Name when present.
+	// URI and DNS SAN with no other SANs, and the ASCII agent-host Common
+	// Name when present.
 	ValidateIdentityCSR(
 		ctx context.Context,
 		csrPEM string,
