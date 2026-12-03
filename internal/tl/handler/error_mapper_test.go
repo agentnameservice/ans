@@ -8,9 +8,15 @@ package handler
 // refactor reorder the switch without dropping a status code.
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/rs/zerolog"
 
 	"github.com/agentnameservice/ans/internal/domain"
 )
@@ -47,10 +53,10 @@ func TestTitleForCause_AllArms(t *testing.T) {
 	}
 }
 
-// TestMapError_PassthroughForNonDomainError covers the second arm
+// TestMapError_GenericDetailForNonDomainError covers the second arm
 // of mapError: an unwrapped error that doesn't match the domain.Error
 // type returns a generic Internal Server Error problem.
-func TestMapError_PassthroughForNonDomainError(t *testing.T) {
+func TestMapError_GenericDetailForNonDomainError(t *testing.T) {
 	p := mapError(errors.New("rogue error"))
 	if p.Status != http.StatusInternalServerError {
 		t.Errorf("status: got %d want %d", p.Status, http.StatusInternalServerError)
@@ -58,8 +64,81 @@ func TestMapError_PassthroughForNonDomainError(t *testing.T) {
 	if p.Title != "Internal Server Error" {
 		t.Errorf("title: got %q", p.Title)
 	}
-	if p.Detail == "" {
-		t.Error("detail should pass through")
+	if p.Detail != genericInternalDetail {
+		t.Errorf("detail: got %q want %q", p.Detail, genericInternalDetail)
+	}
+}
+
+// TestResponder_WriteError checks that a 5xx carries only the generic
+// detail and that its cause is logged, while domain errors are not.
+func TestResponder_WriteError(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   int
+		wantDetail string
+		wantLog    bool
+	}{
+		{
+			name:       "domain validation error: 422, not logged",
+			err:        domain.NewValidationError("BAD", "bad input"),
+			wantCode:   http.StatusUnprocessableEntity,
+			wantDetail: "bad input",
+		},
+		{
+			name:       "domain not-found: 404, not logged",
+			err:        domain.NewNotFoundError("NF", "missing"),
+			wantCode:   http.StatusNotFound,
+			wantDetail: "missing",
+		},
+		{
+			name:       "unexpected error: 500, generic detail, cause logged",
+			err:        errors.New("status-token: sign: keymanager: ans-tl-attestation: kms sign: AccessDeniedException"),
+			wantCode:   http.StatusInternalServerError,
+			wantDetail: genericInternalDetail,
+			wantLog:    true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			rec := httptest.NewRecorder()
+			newResponder(zerolog.New(&logs)).writeError(rec, tc.err)
+
+			if rec.Code != tc.wantCode {
+				t.Errorf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+			var p problem
+			if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+				t.Fatal(err)
+			}
+			if p.Detail != tc.wantDetail {
+				t.Errorf("detail = %q, want %q", p.Detail, tc.wantDetail)
+			}
+			if got := logs.Len() > 0; got != tc.wantLog {
+				t.Errorf("logged = %v, want %v (log: %q)", got, tc.wantLog, logs.String())
+			}
+			if tc.wantLog && !strings.Contains(logs.String(), tc.err.Error()) {
+				t.Errorf("log missing cause %q: %q", tc.err, logs.String())
+			}
+		})
+	}
+}
+
+// TestHandlers_WithLogger checks that both handler groups log through
+// the logger they are given.
+func TestHandlers_WithLogger(t *testing.T) {
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+	for _, re := range []responder{
+		NewHandlers(nil, nil, nil, nil, nil, nil, nil, nil).WithLogger(logger).responder,
+		NewAdminHandlers(nil).WithLogger(logger).responder,
+	} {
+		logs.Reset()
+		re.writeError(httptest.NewRecorder(), errors.New("boom"))
+		if !strings.Contains(logs.String(), `"component":"tl-handler"`) {
+			t.Errorf("log = %q, want the tl-handler component", logs.String())
+		}
 	}
 }
 

@@ -39,6 +39,7 @@ import (
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog"
 
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/tl/service"
@@ -46,6 +47,7 @@ import (
 
 // Handlers groups the TL HTTP handlers.
 type Handlers struct {
+	responder
 	log           *service.LogService
 	badge         *service.BadgeService
 	identityBadge *service.IdentityBadgeService
@@ -81,6 +83,7 @@ func NewHandlers(
 	rootKeysBody []byte,
 ) *Handlers {
 	return &Handlers{
+		responder:     newResponder(zerolog.Nop()),
 		log:           log,
 		badge:         badge,
 		identityBadge: identityBadge,
@@ -90,6 +93,12 @@ func NewHandlers(
 		schema:        schema,
 		rootKeysBody:  rootKeysBody,
 	}
+}
+
+// WithLogger sets the logger that records the cause of 5xx responses.
+func (h *Handlers) WithLogger(logger zerolog.Logger) *Handlers {
+	h.responder = newResponder(logger)
+	return h
 }
 
 // Mount registers every route on r. The static tile/checkpoint file
@@ -214,7 +223,7 @@ func (h *Handlers) appendEvent(
 			writePayloadTooLarge(w, maxErr.Limit)
 			return
 		}
-		writeError(w, domain.NewValidationError("BAD_BODY", "failed to read request body: "+err.Error()))
+		h.writeError(w, domain.NewValidationError("BAD_BODY", "failed to read request body: "+err.Error()))
 		return
 	}
 	producerSig := r.Header.Get("X-Signature")
@@ -224,7 +233,7 @@ func (h *Handlers) appendEvent(
 		ProducerSignature: producerSig,
 	})
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	message := "Event logged successfully"
@@ -253,12 +262,12 @@ func (h *Handlers) appendEvent(
 func (h *Handlers) GetBadge(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	tl, err := h.badge.Get(r.Context(), agentID)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	if h.identityBadge != nil {
@@ -294,7 +303,7 @@ const badgeIdentitiesCap = 25
 func (h *Handlers) GetAgentIdentities(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	// The agent's computed status is the liveness conjunct of the
@@ -302,12 +311,12 @@ func (h *Handlers) GetAgentIdentities(w http.ResponseWriter, r *http.Request) {
 	// parity with the badge route.
 	agentTL, err := h.badge.Get(r.Context(), agentID)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	identities, err := h.identityBadge.LinkedIdentitiesForAgent(r.Context(), agentID, agentTL.Status)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	limit, offset := parsePagination(r)
@@ -338,13 +347,13 @@ func paginateIdentityViews[T any](views []T, limit, offset int) []T {
 func (h *Handlers) GetAgentIdentityHistory(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	limit, offset := parsePagination(r)
 	records, err := h.identityBadge.LinkHistoryForAgent(r.Context(), agentID, limit, offset)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"records": records})
@@ -356,12 +365,12 @@ func (h *Handlers) GetAgentIdentityHistory(w http.ResponseWriter, r *http.Reques
 func (h *Handlers) GetIdentityBadge(w http.ResponseWriter, r *http.Request) {
 	identityID := chi.URLParam(r, "identityId")
 	if identityID == "" {
-		writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
 		return
 	}
 	tl, err := h.identityBadge.Get(r.Context(), identityID)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, tl)
@@ -373,13 +382,13 @@ func (h *Handlers) GetIdentityBadge(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetIdentityAudit(w http.ResponseWriter, r *http.Request) {
 	identityID := chi.URLParam(r, "identityId")
 	if identityID == "" {
-		writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
 		return
 	}
 	limit, offset := parsePagination(r)
 	records, err := h.identityBadge.Audit(r.Context(), identityID, limit, offset)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"records": records})
@@ -392,7 +401,7 @@ func (h *Handlers) GetIdentityAudit(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetIdentityReceipt(w http.ResponseWriter, r *http.Request) {
 	identityID := chi.URLParam(r, "identityId")
 	if identityID == "" {
-		writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
 		return
 	}
 	rec, err := h.receipt.ForIdentity(r.Context(), identityID)
@@ -408,7 +417,7 @@ func (h *Handlers) GetIdentityReceipt(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", rec.ContentType)
@@ -426,12 +435,12 @@ func (h *Handlers) GetIdentityReceipt(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetIdentityAgents(w http.ResponseWriter, r *http.Request) {
 	identityID := chi.URLParam(r, "identityId")
 	if identityID == "" {
-		writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_IDENTITY_ID", "identityId is required"))
 		return
 	}
 	agents, err := h.identityBadge.LinkedAgentsForIdentity(r.Context(), identityID)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	// Paginated (TL limit/offset convention): the reverse join is the
@@ -447,13 +456,13 @@ func (h *Handlers) GetIdentityAgents(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetAudit(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	limit, offset := parsePagination(r)
 	records, err := h.badge.Audit(r.Context(), agentID, limit, offset)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -475,7 +484,7 @@ func (h *Handlers) GetAudit(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetReceipt(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	rec, err := h.receipt.ForAgent(r.Context(), agentID)
@@ -491,7 +500,7 @@ func (h *Handlers) GetReceipt(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", rec.ContentType)
@@ -532,7 +541,7 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 	}
 	agentID := chi.URLParam(r, "agentId")
 	if agentID == "" {
-		writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_AGENT_ID", "agentId is required"))
 		return
 	}
 	tok, err := h.statusToken.ForAgent(r.Context(), agentID)
@@ -544,7 +553,7 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are not issued for terminal-state agents"}`))
 			return
 		}
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", tok.ContentType)
@@ -588,13 +597,13 @@ func (h *Handlers) GetRootKeys(w http.ResponseWriter, _ *http.Request) {
 // is the reference's `/v1/log/checkpoint` JSON shape byte-for-byte.
 func (h *Handlers) GetCheckpointJSON(w http.ResponseWriter, r *http.Request) {
 	if h.checkpoint == nil {
-		writeError(w, domain.NewInternalError("CHECKPOINT_DISABLED",
+		h.writeError(w, domain.NewInternalError("CHECKPOINT_DISABLED",
 			"checkpoint service not configured", nil))
 		return
 	}
 	cv, err := h.checkpoint.Latest(r.Context())
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, mapCheckpoint(cv))
@@ -605,18 +614,18 @@ func (h *Handlers) GetCheckpointJSON(w http.ResponseWriter, r *http.Request) {
 // since, order); returns CheckpointHistoryResponse shape (§1335).
 func (h *Handlers) GetCheckpointHistory(w http.ResponseWriter, r *http.Request) {
 	if h.checkpoint == nil {
-		writeError(w, domain.NewInternalError("CHECKPOINT_DISABLED",
+		h.writeError(w, domain.NewInternalError("CHECKPOINT_DISABLED",
 			"checkpoint service not configured", nil))
 		return
 	}
 	in, err := parseHistoryInput(r)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	page, err := h.checkpoint.History(r.Context(), *in)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, mapCheckpointHistory(page))
@@ -629,18 +638,18 @@ func (h *Handlers) GetCheckpointHistory(w http.ResponseWriter, r *http.Request) 
 // if the version string isn't one we bundle.
 func (h *Handlers) GetSchema(w http.ResponseWriter, r *http.Request) {
 	if h.schema == nil {
-		writeError(w, domain.NewInternalError("SCHEMA_DISABLED",
+		h.writeError(w, domain.NewInternalError("SCHEMA_DISABLED",
 			"schema service not configured", nil))
 		return
 	}
 	version := chi.URLParam(r, "version")
 	if version == "" {
-		writeError(w, domain.NewValidationError("MISSING_VERSION", "version is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_VERSION", "version is required"))
 		return
 	}
 	body, err := h.schema.Get(r.Context(), version)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -713,8 +722,25 @@ type problem struct {
 	Code   string `json:"code,omitempty"`
 }
 
-func writeError(w http.ResponseWriter, err error) {
+// genericInternalDetail is the 500 detail for errors that are not a
+// *domain.Error, so internal fault text never reaches the caller.
+const genericInternalDetail = "An internal error occurred."
+
+// responder writes error responses for the TL handlers and logs the
+// cause of a 5xx, which the caller sees only as a generic detail.
+type responder struct {
+	logger zerolog.Logger
+}
+
+func newResponder(logger zerolog.Logger) responder {
+	return responder{logger: logger.With().Str("component", "tl-handler").Logger()}
+}
+
+func (re responder) writeError(w http.ResponseWriter, err error) {
 	p := mapError(err)
+	if p.Status >= http.StatusInternalServerError {
+		re.logger.Error().Err(err).Int("status", p.Status).Msg("request failed with internal error")
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(p.Status)
 	_ = json.NewEncoder(w).Encode(p)
@@ -746,7 +772,7 @@ func mapError(err error) problem {
 			Code:   de.Code,
 		}
 	}
-	return problem{Type: "about:blank", Title: "Internal Server Error", Status: 500, Detail: err.Error()}
+	return problem{Type: "about:blank", Title: "Internal Server Error", Status: 500, Detail: genericInternalDetail}
 }
 
 func statusForCause(cause error) int {
