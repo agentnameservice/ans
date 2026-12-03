@@ -1,6 +1,13 @@
 package crypto_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"errors"
 	"net/url"
 	"testing"
@@ -34,6 +41,87 @@ func TestValidateIdentityCSR_OK(t *testing.T) {
 	}
 	if csr == nil {
 		t.Fatal("want parsed CSR, got nil")
+	}
+}
+
+func TestValidateIdentityCSR_RejectsAdditionalSANs(t *testing.T) {
+	t.Parallel()
+	const ans = "ans://v1.0.0.example.com"
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		extra asn1.RawValue
+	}{
+		{"email", asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, Bytes: []byte("owner@example.com")}},
+		{"IPv4", asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 7, Bytes: []byte{192, 0, 2, 1}}},
+		{"IPv6", asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 7, Bytes: make([]byte, 16)}},
+		{"registeredID", asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 8, Bytes: []byte{42, 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sans, err := asn1.Marshal([]asn1.RawValue{
+				{Class: asn1.ClassContextSpecific, Tag: 2, Bytes: []byte("example.com")},
+				{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte(ans)},
+				tc.extra,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+				ExtraExtensions: []pkix.Extension{
+					{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}},
+					{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: sans},
+				},
+			}, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+			parsed, err := anscrypto.ParseCSRPEM(csrPEM)
+			if err != nil {
+				t.Fatalf("parse CSR fixture: %v", err)
+			}
+			if len(parsed.DNSNames) != 1 || len(parsed.URIs) != 1 {
+				t.Fatal("fixture must contain both required SANs")
+			}
+			csr, err := anscrypto.ValidateIdentityCSR(csrPEM, ans)
+			if !errors.Is(err, anscrypto.ErrFQDNMismatch) || csr != nil {
+				t.Fatalf("want rejection of extra SAN, got csr=%v err=%v", csr != nil, err)
+			}
+		})
+	}
+}
+
+func TestValidateIdentityCSR_CommonName(t *testing.T) {
+	t.Parallel()
+	const ans = "ans://v1.0.0.keys.example.com"
+	for _, tc := range []struct {
+		name string
+		cn   string
+		ok   bool
+	}{
+		{"absent", "", true},
+		{"matching", "keys.example.com", true},
+		{"ASCII case", "KEYS.EXAMPLE.COM", true},
+		{"different host", "other.example.com", false},
+		{"Unicode Kelvin sign", "\u212Aeys.example.com", false},
+		{"Unicode long s", "key\u017F.example.com", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			csrPEM := issueCSR(t, "ecdsa-p256", tc.cn, []string{"keys.example.com"}, mustURL(t, ans))
+			csr, err := anscrypto.ValidateIdentityCSR(csrPEM, ans)
+			if tc.ok {
+				if err != nil || csr == nil {
+					t.Fatalf("want accepted CSR, got %v", err)
+				}
+			} else if !errors.Is(err, anscrypto.ErrFQDNMismatch) || csr != nil {
+				t.Fatalf("want CN rejection, got csr=%v err=%v", csr != nil, err)
+			}
+		})
 	}
 }
 
