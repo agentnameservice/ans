@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog"
 
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/tl/producerkey"
@@ -18,6 +19,7 @@ import (
 // routes land they'll hang off this same type so the wiring in main.go
 // has a single injection point for "everything that needs admin".
 type AdminHandlers struct {
+	responder
 	keys producerkey.AdminStore
 }
 
@@ -27,7 +29,13 @@ type AdminHandlers struct {
 // e2e tests, or a remote-API-proxy store, slots in without handler
 // changes.
 func NewAdminHandlers(keys producerkey.AdminStore) *AdminHandlers {
-	return &AdminHandlers{keys: keys}
+	return &AdminHandlers{responder: newResponder(zerolog.Nop()), keys: keys}
+}
+
+// WithLogger sets the logger that records the cause of 5xx responses.
+func (h *AdminHandlers) WithLogger(logger zerolog.Logger) *AdminHandlers {
+	h.responder = newResponder(logger)
+	return h
 }
 
 // Mount registers the admin producer-key routes under
@@ -153,12 +161,12 @@ func (h *AdminHandlers) CreateKey(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeError(w, domain.NewValidationError("BAD_BODY", "failed to read body: "+err.Error()))
+		h.writeError(w, domain.NewValidationError("BAD_BODY", "failed to read body: "+err.Error()))
 		return
 	}
 	var req createKeyRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, domain.NewValidationError("BAD_JSON", "invalid JSON body: "+err.Error()))
+		h.writeError(w, domain.NewValidationError("BAD_JSON", "invalid JSON body: "+err.Error()))
 		return
 	}
 
@@ -175,19 +183,19 @@ func (h *AdminHandlers) CreateKey(w http.ResponseWriter, r *http.Request) {
 	rec, err := h.keys.Register(r.Context(), entry)
 	if err != nil {
 		if errors.Is(err, producerkey.ErrDuplicateKey) {
-			writeError(w, domain.NewConflictError("PRODUCER_KEY_EXISTS",
+			h.writeError(w, domain.NewConflictError("PRODUCER_KEY_EXISTS",
 				"Producer key already exists"))
 			return
 		}
 		if errors.Is(err, producerkey.ErrInvalidRange) {
-			writeError(w, domain.NewValidationError("INVALID_DATE_RANGE",
+			h.writeError(w, domain.NewValidationError("INVALID_DATE_RANGE",
 				err.Error()))
 			return
 		}
 		// Fingerprint-parse failure (bad PEM / private key pasted)
 		// bubbles up as a plain error from the store. Map to 422 so
 		// the admin sees the actionable message.
-		writeError(w, domain.NewValidationError("INVALID_PUBLIC_KEY_PEM", err.Error()))
+		h.writeError(w, domain.NewValidationError("INVALID_PUBLIC_KEY_PEM", err.Error()))
 		return
 	}
 
@@ -202,17 +210,17 @@ func (h *AdminHandlers) CreateKey(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandlers) ListByRAID(w http.ResponseWriter, r *http.Request) {
 	raID := chi.URLParam(r, "ra_id")
 	if raID == "" {
-		writeError(w, domain.NewValidationError("MISSING_RA_ID",
+		h.writeError(w, domain.NewValidationError("MISSING_RA_ID",
 			"ra_id is required"))
 		return
 	}
 	records, err := h.keys.ListByRAID(r.Context(), raID)
 	if err != nil {
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	if len(records) == 0 {
-		writeError(w, domain.NewNotFoundError("NOT_FOUND",
+		h.writeError(w, domain.NewNotFoundError("NOT_FOUND",
 			"No producer keys found for this RA ID"))
 		return
 	}
@@ -234,16 +242,16 @@ func (h *AdminHandlers) ListByRAID(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandlers) GetByKeyID(w http.ResponseWriter, r *http.Request) {
 	keyID := chi.URLParam(r, "key_id")
 	if keyID == "" {
-		writeError(w, domain.NewValidationError("MISSING_KEY_ID", "key_id is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_KEY_ID", "key_id is required"))
 		return
 	}
 	rec, err := h.keys.GetByKeyID(r.Context(), keyID)
 	if err != nil {
 		if errors.Is(err, producerkey.ErrNotFound) {
-			writeError(w, domain.NewNotFoundError("NOT_FOUND", "producer key not found"))
+			h.writeError(w, domain.NewNotFoundError("NOT_FOUND", "producer key not found"))
 			return
 		}
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, recordToDTO(rec))
@@ -259,16 +267,16 @@ func (h *AdminHandlers) GetByKeyID(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandlers) RevokeKey(w http.ResponseWriter, r *http.Request) {
 	keyID := chi.URLParam(r, "key_id")
 	if keyID == "" {
-		writeError(w, domain.NewValidationError("MISSING_KEY_ID", "key_id is required"))
+		h.writeError(w, domain.NewValidationError("MISSING_KEY_ID", "key_id is required"))
 		return
 	}
 	if err := h.keys.Revoke(r.Context(), keyID); err != nil {
 		if errors.Is(err, producerkey.ErrNotFound) {
-			writeError(w, domain.NewNotFoundError("NOT_FOUND",
+			h.writeError(w, domain.NewNotFoundError("NOT_FOUND",
 				"Key not found or already revoked"))
 			return
 		}
-		writeError(w, err)
+		h.writeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

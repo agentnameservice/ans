@@ -112,21 +112,22 @@ build` only — they are not in the compose stack.
 
 ## Architecture
 
+![Agent Name Service: how the pieces fit](docs/architecture/overview.svg)
+
+*The overview. [docs/architecture](docs/architecture/README.md) zooms
+into each component and walks through registering an agent, then
+finding and trusting one.*
+
 Hexagonal / ports-and-adapters. The domain model (`internal/domain`)
 has zero framework or storage dependencies. Services depend on port
 interfaces (`internal/port`) which adapters in `internal/adapter/`
-implement against real drivers.
-
-```
-cmd/ans-ra/main.go ───────┐
-                          ├─► internal/ra/service ─► port.AgentStore     ─► internal/adapter/store/sqlite
-cmd/ans-tl/main.go ───────┤                          port.KeyManager     ─► internal/adapter/keymanager
-                          │                          port.DNSVerifier    ─► internal/adapter/dns
-                          └─► internal/tl/service ─► port.RenewalStore   ─► …
-
-cmd/ans-verify/main.go ─► internal/tl/receipt   (Verify, ExtractKID, ComputeLeafHash)
-cmd/ans-dns/main.go    ─► miekg/dns authoritative server + RA-driven record install/clear
-```
+implement against real drivers: `cmd/ans-ra` and `cmd/ans-tl` wire
+`internal/ra/service` and `internal/tl/service` to the SQLite, file
+key-manager, DNS, and certificate adapters; `cmd/ans-verify` verifies
+receipts through `internal/tl/receipt` and checkpoints through
+`internal/lognote`, with no dependency on the TL's storage or service
+layer; `cmd/ans-dns` is a miekg/dns authoritative server with
+RA-driven record `install` / `clear`.
 
 See `spec/api-spec-v2.yaml` + `spec/api-spec-tl-v2.yaml` for the
 authoritative OpenAPI contracts.
@@ -268,11 +269,88 @@ of them at the port boundary without touching the service layer.
 | Identity cert issuance | File-backed self-signed CA | Cloud KMS-backed CA |
 | Server cert issuance | Self-signed CA + BYOC PEM | ACME / public CA / BYOC PEM |
 | DNS verification | `noop` and `lookup` (real miekg/dns queries with DNSSEC AD-bit propagation) | `lookup` against your authoritative DNS |
-| Signing keys | File-based ECDSA P-256 | Cloud KMS adapter |
+| Signing keys | File-based ECDSA P-256 | AWS KMS (`keys.type: aws-kms`) |
 | Storage | SQLite | Postgres / managed RDBMS |
 
-Cloud-KMS, Postgres, and managed-DNS adapters are
+Other cloud-KMS, Postgres, and managed-DNS adapters are
 contribution-shaped — see `CONTRIBUTING.md`.
+
+### Signing keys in AWS KMS
+
+`keys.type: aws-kms` signs with existing AWS KMS keys instead of PEM
+files. Each key ID the service signs with (`attestation.keyId` on the
+TL, `signer.keyId` on the RA) maps to a KMS key ID, key ARN, or alias.
+The key ID stays the published name: the RA still sends it as the event
+JWS `kid`, and the KMS reference stays inside the process.
+
+```yaml
+keys:
+  type: aws-kms
+  aws-kms:
+    region: us-east-1               # optional; defaults to the credential chain's region
+    timeout: 10s                    # optional; limit for each KMS call, retries included
+    keys:
+      ans-tl-attestation: alias/ans-tl-signing
+```
+
+- Create each key as `ECC_NIST_P256` with key usage `SIGN_VERIFY`. The
+  service checks spec, usage, and state at startup and does not create
+  keys.
+- Credentials come from the standard AWS credential chain (environment,
+  shared config, IAM role). The service needs `kms:DescribeKey`,
+  `kms:GetPublicKey`, and `kms:Sign` on its own key only:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:GetPublicKey", "kms:Sign"],
+      "Resource": "arn:aws:kms:us-east-1:111122223333:key/<key-id>"
+    }]
+  }
+  ```
+
+- The RA does not write `ans-ra-signer.pub` when its key is in KMS.
+  Take the PEM for the TL's `producerKeys` from KMS instead:
+
+  ```bash
+  { echo "-----BEGIN PUBLIC KEY-----"
+    aws kms get-public-key --key-id alias/ans-ra-signer \
+      --query PublicKey --output text | fold -w 64
+    echo "-----END PUBLIC KEY-----"; } > ans-ra-signer.pub
+  ```
+
+- Changing the KMS key behind a key ID, by editing the map or by
+  re-pointing an alias, takes effect on the next restart: the service
+  resolves an alias to its key ARN at startup.
+- Do not change the TL signing key, and never re-point its alias.
+  `/root-keys` publishes only the key the TL loaded at startup, so
+  after a restart on a different key every receipt, checkpoint, and
+  event attestation signed with the old key stops verifying. AWS
+  manual rotation (a new key behind the same alias) is not supported
+  for the TL key. Switching an existing TL from a PEM key to a
+  different KMS key is also a rotation. After restart, `/root-keys`
+  publishes only the new public key, so a verifier fetching keys there
+  can no longer verify receipts signed with the old key.
+- Rotate the RA key under a new key ID. The TL seeds `producerKeys`
+  only for key IDs it does not already store, so a new public key under
+  an existing ID is skipped and the TL rejects events signed with it.
+  1. Register the new public key with the TL under the new key ID,
+     through `POST /internal/v1/producer-keys` or a new `producerKeys`
+     entry.
+  2. Add the new key ID to the RA's `keys.aws-kms.keys`, set
+     `signer.keyId` to it, and restart the RA.
+  3. Keep the old key registered until the RA has delivered every event
+     it signed with the old key. The outbox replays those events with
+     their original signatures.
+  4. Revoke the old key with `DELETE /internal/v1/producer-keys/{key_id}`.
+- Each `GET /v1/agents/{agentId}/status-token` for a live agent sends one
+  billed `kms:Sign` request. ECC signing shares one request quota (1,000
+  requests per second by default) across every ECC key and caller in the AWS
+  account and Region, including the TL's checkpoint and event signatures.
+  Rate-limit the public TL routes in front of the service, and keep the TL
+  and RA keys in separate accounts or raise the quota. See #168.
 
 ## Development
 
@@ -306,7 +384,7 @@ lookup, Merkle tiles • Producer-key admin CRUD
 verifies both receipts and status tokens • `ans-dns` dev DNS server
 with `install` / `clear` for verify-dns end-to-end testing.
 
-Follow-up opportunities (community): cloud-KMS / Postgres /
+Follow-up opportunities (community): other cloud-KMS / Postgres /
 managed-DNS adapters, real ACME DNS-01 verifier wiring, additional
 schema versions.
 
