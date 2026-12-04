@@ -271,7 +271,12 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 	if err != nil {
 		return "", err
 	}
-	reg.IdentityCSR = signedID
+	eventTime := s.clock()
+	payload, err := s.signCertificateRenewal(ctx, reg, evidence, storedID, nil, schemaVersion, eventTime)
+	if err != nil {
+		s.logCertificateFailure(err, agentID, 0, schemaVersion, "could not prepare identity rotation event")
+		return "", err
+	}
 
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
 		current, err := s.agents.FindByAgentID(txCtx, agentID)
@@ -280,6 +285,9 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 		}
 		if current.Status != domain.StatusActive {
 			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be ACTIVE during certificate issuance")
+		}
+		if err := s.checkCertificateEventInputs(txCtx, current, evidence.inputs); err != nil {
+			return err
 		}
 		current.IdentityCSR = signedID
 		if err := s.agents.Save(txCtx, current); err != nil {
@@ -291,7 +299,8 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 		if err := s.certs.SaveIdentityCertificate(txCtx, agentID, storedID); err != nil {
 			return err
 		}
-		return s.enqueueCertificateRenewal(txCtx, reg, evidence, schemaVersion)
+		_, err = s.outbox.Enqueue(txCtx, string(event.TypeAgentRenewed), agentID, schemaVersion, payload, eventTime)
+		return err
 	}); err != nil {
 		s.logCertificateFailure(err, agentID, 0, schemaVersion, "identity rotation transaction failed")
 		return "", err
@@ -1201,8 +1210,7 @@ func (s *RegistrationService) verifyDNSRecords(ctx context.Context, fqdn string,
 // eventType token matches V1 (`AGENT_REGISTERED`) — only the
 // attestation shape differs between lanes.
 func (s *RegistrationService) buildAgentRegisteredEvent(
-	ctx context.Context,
-	reg *domain.AgentRegistration,
+	reg *domain.AgentRegistration, certs certificateSet,
 	expected []domain.ExpectedDNSRecord,
 	perRecord []port.RecordVerification,
 	now time.Time,
@@ -1242,11 +1250,7 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 
 	// Keep valid overlap, or the last-expiring identity certificate as lapse
 	// evidence. Renewing a server certificate does not renew identity validity.
-	identityCerts, err := s.certs.FindIdentityCertificatesByAgent(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	identityCerts = attestedIdentityCerts(identityCerts, now)
+	identityCerts := attestedIdentityCerts(certs.identity, now)
 	idCertInfos := make([]event.CertificateInfo, 0, len(identityCerts))
 	for _, c := range identityCerts {
 		fp, ferr := fingerprintOf(c.CertificatePEM)
@@ -1260,16 +1264,8 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 		})
 	}
 
-	// Server cert (BYOC or CSR-signed): folded into the terminal
-	// attestation's serverCerts[]. A transient store error must abort
-	// the build — this leaf is signed and appended to an append-only
-	// log, so silently emitting empty serverCerts[] would be a
-	// permanently wrong artifact from a recoverable fault.
 	var serverCertInfos []event.CertificateInfo
-	serverCerts, berr := s.attestedServerCerts(ctx, reg.AgentID, now)
-	if berr != nil {
-		return nil, berr
-	}
+	serverCerts := serverCertsForAttestation(certs.server, now)
 	for _, serverCert := range serverCerts {
 		serverCertInfos = append(serverCertInfos, event.CertificateInfo{
 			Fingerprint: "SHA256:" + serverCert.Fingerprint,
@@ -1356,22 +1352,9 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 		return nil, err
 	}
 
-	// Load endpoints before we compute DNS records. The agent
-	// aggregate stores endpoints in a separate repository, and
-	// without them `ComputeRequiredDNSRecords` returns nothing.
-	// Both lanes need this populated for revoke attestations and
-	// for the response's `dnsRecordsToRemove` array — including
-	// the idempotent already-revoked early return below, which
-	// otherwise reported an empty list to the second caller.
-	if len(reg.Endpoints) == 0 {
-		if eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID); err == nil && eps != nil {
-			reg.Endpoints = eps.Endpoints
-		}
+	if reg.Status == domain.StatusRevoked || reg.Status.IsPending() {
+		s.hydrateRevocationDNS(ctx, reg)
 	}
-	// Hydrate the server cert so DNSRecordsToRemove includes the TLSA
-	// binding on every return path (idempotent early-return, cancel,
-	// and active revoke all compute it).
-	s.hydrateServerCert(ctx, reg)
 
 	// Idempotent: already revoked → return current state without
 	// re-emitting the event.
@@ -1414,26 +1397,24 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 		return s.cancelPending(ctx, reg, in, now)
 	}
 
-	// Domain aggregate validates the reason + state transition.
-	// Done in-memory before opening the tx so a precondition failure
-	// (ErrInvalidState) doesn't open and immediately roll back a tx.
-	if err := reg.Revoke(in.Reason, now); err != nil {
-		// Active-or-deprecated precondition not met: surface as
-		// 409 via the mapper (ErrInvalidState).
-		if errors.Is(err, domain.ErrInvalidState) {
-			return nil, err
-		}
+	inputs, err := s.certificateEventInputs(ctx, reg)
+	if err != nil {
 		return nil, err
 	}
-
-	// (Server cert already hydrated above — the AGENT_REVOKED event's
-	// `expiresAt` needs its notAfter alongside the identity certs'.)
-
-	// Read every identity cert before the tx. Pre-revoke status is
-	// what the AGENT_REVOKED event captures; the in-tx update flips
-	// each currently-valid one to REVOKED.
-	certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, reg.AgentID)
+	if err := reg.Revoke(in.Reason, now); err != nil {
+		return nil, err
+	}
+	reg.Endpoints = inputs.endpoints
+	if len(inputs.certs.server) > 0 {
+		reg.ServerCert = inputs.certs.server[0]
+	}
+	certs := inputs.certs.identity
+	if !isV1Lane(in.SchemaVersion) {
+		in.SchemaVersion = event.SchemaVersion
+	}
+	payload, err := s.signRevocation(ctx, reg, certs, in, now)
 	if err != nil {
+		s.logCertificateFailure(err, agentID, 0, in.SchemaVersion, "could not prepare revocation event")
 		return nil, err
 	}
 
@@ -1447,44 +1428,25 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 		return nil, err
 	}
 
-	// Persist atomically: agent state, every cert revocation, and
-	// the AGENT_REVOKED outbox row commit together. Pre-tx, agent
-	// could be REVOKED while certs were still VALID and the outbox
-	// row never landed — leaving the TL with no record of the
-	// revocation.
-	//
-	// AGENT_REVOKED: terminal in both lanes. Same `eventType` token
-	// on both V1 and V2 — only the attestation shape differs. The
-	// V1 envelope carries the cert fingerprints being revoked
-	// (rotation-array `validIdentityCerts[]` / `validServerCerts[]`)
-	// plus the DNS records the operator should tear down (map-typed
-	// `dnsRecordsProvisioned`). V2 uses the unified cert arrays.
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
 		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
 		if err != nil {
 			return err
 		}
 		if current.Status == domain.StatusRevoked {
+			s.hydrateRevocationDNS(txCtx, current)
 			reg = current
 			return nil
+		}
+		if err := s.checkCertificateEventInputs(txCtx, current, inputs); err != nil {
+			return err
 		}
 		current.Endpoints = reg.Endpoints
 		current.ServerCert = reg.ServerCert
 		if err := current.Revoke(in.Reason, now); err != nil {
 			return err
 		}
-		latestCerts, err := s.certs.FindIdentityCertificatesByAgent(txCtx, reg.AgentID)
-		if err != nil {
-			return err
-		}
-		// Every valid certificate must have reached the CA revocation step.
-		// A concurrent rotation commits before this transaction or is rejected
-		// after it. Retry the revoke if it committed while the CA was called.
-		if !revocationCertsCovered(certs, latestCerts) {
-			return domain.NewConflictError("CERTIFICATES_CHANGED", "identity certificates changed during revocation; retry the revocation")
-		}
 		reg = current
-		certs = latestCerts
 		if err := s.cancelAgentModifications(txCtx, reg.AgentID, now); err != nil {
 			return err
 		}
@@ -1499,18 +1461,11 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 				}
 			}
 		}
-		if isV1Lane(in.SchemaVersion) {
-			v1Inner, err := s.buildAgentRevokedV1Event(reg, certs, in.Reason, now)
-			if err != nil {
-				return err
-			}
-			return s.enqueueTLEventV1(txCtx, string(eventv1.TypeAgentRevoked), reg, v1Inner, now)
+		if s.outbox == nil {
+			return nil
 		}
-		inner, err := s.buildAgentRevokedV2Event(reg, certs, in.Reason, now)
-		if err != nil {
-			return err
-		}
-		return s.enqueueTLEvent(txCtx, string(event.TypeAgentRevoked), reg, inner, now)
+		_, err = s.outbox.Enqueue(txCtx, string(event.TypeAgentRevoked), agentID, in.SchemaVersion, payload, now)
+		return err
 	}); err != nil {
 		return nil, err
 	}
@@ -1621,15 +1576,14 @@ func (s *RegistrationService) cancelPending(
 	}, nil
 }
 
-// hydrateServerCert loads the agent's most-recent server certificate
-// onto the aggregate when it isn't already populated, so the revoke
-// flow can fingerprint it for the AGENT_REVOKED event and include its
-// TLSA binding in DNSRecordsToRemove. Best-effort: a missing cert
-// (BYOC never submitted, CSR order never finalized) leaves ServerCert
-// nil and the TLSA record is simply omitted. FindByAgentID (not
-// FindLatestValid) is used because a cert already flipped to REVOKED
-// must still be fingerprinted here.
-func (s *RegistrationService) hydrateServerCert(ctx context.Context, reg *domain.AgentRegistration) {
+// Pending and already-revoked registrations return best-effort DNS teardown
+// guidance. An expired server certificate can still have a published TLSA record.
+func (s *RegistrationService) hydrateRevocationDNS(ctx context.Context, reg *domain.AgentRegistration) {
+	if len(reg.Endpoints) == 0 {
+		if eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID); err == nil && eps != nil {
+			reg.Endpoints = eps.Endpoints
+		}
+	}
 	if reg.ServerCert != nil {
 		return
 	}

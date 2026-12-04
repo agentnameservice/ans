@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/agentnameservice/ans/internal/adapter/dns"
 	"github.com/agentnameservice/ans/internal/adapter/store/sqlite"
@@ -18,6 +19,124 @@ import (
 	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 	tlservice "github.com/agentnameservice/ans/internal/tl/service"
 )
+
+type beforeEventSign struct {
+	port.KeyManager
+	before func(context.Context) error
+}
+
+func (s beforeEventSign) Sign(ctx context.Context, keyID string, data []byte) ([]byte, error) {
+	// Run an independent request while signing is paused. Its deadline
+	// bounds the test if the signer holds the only SQLite connection.
+	requestCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.before(requestCtx); err != nil {
+		return nil, err
+	}
+	return s.KeyManager.Sign(ctx, keyID, data)
+}
+
+func serviceWithSignHook(fx *regFixture, before func(context.Context) error) *service.RegistrationService {
+	signer := fx.signer
+	signer.KeyManager = beforeEventSign{signer.KeyManager, before}
+	return rebuildWithIssuer(fx, fx.serverCA, dns.NewNoopVerifier(), nil).WithSigner(signer)
+}
+
+func TestCertificateEventSigning_AllowsUnrelatedLookup(t *testing.T) {
+	for _, operation := range []string{"revoke", "identity rotation", "server renewal"} {
+		t.Run(operation, func(t *testing.T) {
+			fx := newRegFixture(t)
+			id := registerAndActivate(t, fx, fx.svc)
+			other := seedAgent(t.Context(), t, sqlite.NewAgentStore(fx.db), "other", "other-owner")
+			if err := fx.endpoints.Save(t.Context(), &domain.AgentEndpoints{AgentID: other.AgentID, Endpoints: other.Endpoints}); err != nil {
+				t.Fatal(err)
+			}
+			lookedUp := false
+			svc := serviceWithSignHook(fx, func(ctx context.Context) error {
+				_, err := fx.svc.GetByAgentID(ctx, other.AgentID)
+				lookedUp = err == nil
+				return err
+			})
+			var err error
+			switch operation {
+			case "revoke":
+				_, err = svc.Revoke(t.Context(), id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
+			case "identity rotation":
+				_, err = svc.SubmitIdentityCSRV1(t.Context(), id, testCSR(t, fx.req.AnsName.String()))
+			case "server renewal":
+				if _, err := fx.svc.SubmitServerCertRenewal(t.Context(), id, renewalInput(t, fx, "CSR")); err != nil {
+					t.Fatal(err)
+				}
+				_, err = svc.VerifyRenewalACME(t.Context(), id)
+			}
+			if err != nil || !lookedUp {
+				t.Fatalf("lookup during %s signing completed = %t, operation error = %v", operation, lookedUp, err)
+			}
+		})
+	}
+}
+
+func TestRevoke_DiscardsSignatureAfterServerRenewal(t *testing.T) {
+	ctx := t.Context()
+	fx := newRegFixture(t)
+	id := registerAndActivate(t, fx, fx.svc)
+	if _, err := fx.svc.SubmitServerCertRenewal(ctx, id, renewalInput(t, fx, "BYOC")); err != nil {
+		t.Fatal(err)
+	}
+	svc := serviceWithSignHook(fx, func(ctx context.Context) error {
+		_, err := fx.svc.VerifyRenewalACME(ctx, id)
+		return err
+	})
+	_, err := svc.Revoke(ctx, id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation, SchemaVersion: "V1"})
+	mustErrCode(t, err, "CERTIFICATES_CHANGED")
+	reg, err := fx.agents.FindByAgentID(ctx, id)
+	if err != nil || reg.Status != domain.StatusActive {
+		t.Fatalf("registration after conflict = %+v, %v", reg, err)
+	}
+	assertRenewalSnapshot(t, fx, "V2", 1, 2)
+}
+
+func TestServerRenewal_DiscardsSignatureAfterIdentityRotation(t *testing.T) {
+	ctx := t.Context()
+	fx := newRegFixture(t)
+	id := registerAndActivate(t, fx, fx.svc)
+	if _, err := fx.svc.SubmitServerCertRenewal(ctx, id, renewalInput(t, fx, "CSR")); err != nil {
+		t.Fatal(err)
+	}
+	identityCSR := testCSR(t, fx.req.AnsName.String())
+	svc := serviceWithSignHook(fx, func(ctx context.Context) error {
+		_, err := fx.svc.SubmitIdentityCSR(ctx, id, identityCSR)
+		return err
+	})
+	_, err := svc.VerifyRenewalACMEV1(ctx, id)
+	mustErrCode(t, err, "CERTIFICATES_CHANGED")
+	assertRenewalSnapshot(t, fx, "V2", 2, 1)
+	if _, err := fx.svc.VerifyRenewalACMEV1(ctx, id); err != nil {
+		t.Fatalf("retry renewal: %v", err)
+	}
+	assertRenewalSnapshot(t, fx, "V1", 2, 2)
+}
+
+func TestIdentityRotation_DiscardsSignatureAfterRegistrationChange(t *testing.T) {
+	ctx := t.Context()
+	fx := newRegFixture(t)
+	id := registerAndActivate(t, fx, fx.svc)
+	svc := serviceWithSignHook(fx, func(ctx context.Context) error {
+		reg, err := fx.agents.FindByAgentID(ctx, id)
+		if err != nil {
+			return err
+		}
+		reg.Details.DisplayName = "Updated agent"
+		return fx.agents.Save(ctx, reg)
+	})
+	_, err := svc.SubmitIdentityCSR(ctx, id, testCSR(t, fx.req.AnsName.String()))
+	mustErrCode(t, err, "AGENT_STATE_CONFLICT")
+	certs, err := fx.certs.FindIdentityCertificatesByAgent(ctx, id)
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("identity certificates after conflict = %d, %v", len(certs), err)
+	}
+	assertNoRenewalOutbox(t, fx.outboxStore)
+}
 
 // Exercise real SQLite transactions, issuance, and detached signatures across
 // successive rotations. A snapshot must retain every still-valid certificate.
