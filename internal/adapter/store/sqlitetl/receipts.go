@@ -65,3 +65,24 @@ func (s *ReceiptStore) FindByLeafIndex(
 	}
 	return &r, nil
 }
+
+// FindLatestByLeafIndex returns the newest cached receipt for a leaf (the
+// one at the largest tree size), or (nil, nil) if none exists. A receipt
+// for (leaf, T) remains a valid inclusion proof against checkpoint T, so
+// callers may reuse it instead of signing a new one for every tree size.
+func (s *ReceiptStore) FindLatestByLeafIndex(ctx context.Context, leafIndex uint64) (*ReceiptRecord, error) {
+	var r ReceiptRecord
+	err := s.db.db.GetContext(ctx, &r,
+		`SELECT id, leaf_index, agent_id, tree_size, receipt_blob, created_at_ms
+         FROM tl_receipts
+         WHERE leaf_index = ?
+         ORDER BY tree_size DESC
+         LIMIT 1`, leafIndex)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil //nolint:nilnil // (nil, nil) signals "no cached receipt for this leaf"
+		}
+		return nil, err
+	}
+	return &r, nil
+}

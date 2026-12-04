@@ -596,3 +596,28 @@ merkle:
 		t.Errorf("timeout: got %v, want 3s", cfg.Keys.AWSKMS.Timeout)
 	}
 }
+
+// ----- statusToken reuse -----
+
+func TestValidateStatusTokenReuse(t *testing.T) {
+	st := StatusTokenCfg{}
+	if err := validateStatusTokenReuse(&st); err != nil {
+		t.Fatalf("defaults rejected: %v", err)
+	}
+	if st.ReuseWindow != 30*time.Minute || st.CacheEntries != 10000 {
+		t.Errorf("defaults not applied: %+v", st)
+	}
+	st = StatusTokenCfg{ReuseWindow: 10 * time.Minute, CacheEntries: 5}
+	if err := validateStatusTokenReuse(&st); err != nil || st.ReuseWindow != 10*time.Minute || st.CacheEntries != 5 {
+		t.Errorf("explicit values must be kept: %v %+v", err, st)
+	}
+	for name, bad := range map[string]StatusTokenCfg{
+		"negative ttl":          {TTL: -1},
+		"negative reuseWindow":  {ReuseWindow: -time.Second},
+		"negative cacheEntries": {CacheEntries: -1},
+	} {
+		if err := validateStatusTokenReuse(&bad); err == nil {
+			t.Errorf("%s must be rejected", name)
+		}
+	}
+}

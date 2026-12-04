@@ -362,6 +362,14 @@ type AttestationKeyCfg struct {
 // status-token rotation is tied to the log's signing-key lifecycle.
 type StatusTokenCfg struct {
 	TTL time.Duration `koanf:"ttl"`
+	// ReuseWindow: a signed token is reused for an unchanged (agent,
+	// latest event, status) for at most this long, and never at or past
+	// its own exp. Default 30m.
+	ReuseWindow time.Duration `koanf:"reuseWindow"`
+	// CacheEntries bounds the in-memory token cache. Default 10000.
+	CacheEntries int `koanf:"cacheEntries"`
+	// DisableCache restores per-request signing.
+	DisableCache bool `koanf:"disableCache"`
 }
 
 // ProducerKeyCfg is one trusted RA public key as declared in config.
@@ -535,6 +543,26 @@ func (c *TLConfig) Validate() error {
 	}
 	if c.Merkle.CheckpointInterval <= 0 {
 		c.Merkle.CheckpointInterval = 10 * time.Second
+	}
+	return validateStatusTokenReuse(&c.StatusToken)
+}
+
+// Defaults for status-token reuse (see StatusTokenCfg). Kept here rather
+// than imported from the service package so config stays dependency-free.
+const (
+	defaultStatusTokenReuseWindow  = 30 * time.Minute
+	defaultStatusTokenCacheEntries = 10000
+)
+
+func validateStatusTokenReuse(st *StatusTokenCfg) error {
+	if st.TTL < 0 || st.ReuseWindow < 0 || st.CacheEntries < 0 {
+		return errors.New("statusToken: ttl, reuseWindow and cacheEntries must not be negative")
+	}
+	if st.ReuseWindow == 0 {
+		st.ReuseWindow = defaultStatusTokenReuseWindow
+	}
+	if st.CacheEntries == 0 {
+		st.CacheEntries = defaultStatusTokenCacheEntries
 	}
 	return nil
 }
