@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,8 +29,13 @@ func newTestCSR(t *testing.T, ansName string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	host := strings.SplitN(u.Hostname(), ".", 4)
+	if len(host) != 4 {
+		t.Fatal("invalid versioned ANS name fixture")
+	}
 	tmpl := &x509.CertificateRequest{
-		Subject:            pkix.Name{CommonName: ansName},
+		Subject:            pkix.Name{CommonName: host[3]},
+		DNSNames:           []string{host[3]},
 		URIs:               []*url.URL{u},
 		SignatureAlgorithm: x509.ECDSAWithSHA256,
 	}

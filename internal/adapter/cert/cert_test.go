@@ -97,7 +97,7 @@ func TestSelfCA_IssueIdentityCertificate_AndGetCA(t *testing.T) {
 	}
 
 	ansURI, _ := url.Parse("ans://v1.0.0.agent.example.com")
-	csrPEM := buildCSR(t, "ignored", ansURI, nil)
+	csrPEM := buildCSR(t, "agent.example.com", ansURI, []string{"agent.example.com"})
 
 	issued, err := ca.IssueIdentityCertificate(context.Background(), csrPEM, ansURI.String())
 	if err != nil {
@@ -124,6 +124,10 @@ func TestSelfCA_IssueIdentityCertificate_AndGetCA(t *testing.T) {
 	}
 	if len(cert.URIs) != 1 || cert.URIs[0].String() != ansURI.String() {
 		t.Errorf("URI SAN: got %v, want [%s]", cert.URIs, ansURI)
+	}
+
+	if len(cert.DNSNames) != 1 || cert.DNSNames[0] != "agent.example.com" {
+		t.Errorf("DNS SAN: got %v, want [agent.example.com]", cert.DNSNames)
 	}
 
 	// GetCACertificate returns the root PEM block.
@@ -452,7 +456,7 @@ func TestX509Validator_ChainVerifyFailsOnSelfSigned(t *testing.T) {
 func TestX509Validator_ValidateIdentityCSR_HappyAndBad(t *testing.T) {
 	v := NewX509Validator()
 	ansURI, _ := url.Parse("ans://v1.0.0.agent.example.com")
-	good := buildCSR(t, "ignored", ansURI, nil)
+	good := buildCSR(t, "agent.example.com", ansURI, []string{"agent.example.com"})
 	if err := v.ValidateIdentityCSR(context.Background(), good, ansURI.String()); err != nil {
 		t.Errorf("good csr: %v", err)
 	}
