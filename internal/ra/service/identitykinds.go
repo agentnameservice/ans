@@ -27,7 +27,7 @@ package service
 //
 //   - Request side: ProofSubmission carries every kind's proof
 //     material as optional members. JWS kinds read SignedProofs;
-//     lei will add CESRSignature, did:ethr will add EthSignature.
+//     lei reads CESRSignature, ens reads EthSignature.
 //     Exactly one family of members is set per kind (the design's
 //     "exactly one proof field is set per kind" rule); each verifier
 //     validates its own members and ignores the rest.
@@ -66,12 +66,16 @@ type ProofSubmission struct {
 	// the served signingInput, produced by the subject AID's current
 	// signing key. Set only for lei; the JWS kinds ignore it.
 	CESRSignature string
+	// EthSignature is the ens proof: one Ethereum account signature
+	// over the served signingInput, from the name's current owner. Set
+	// only for ens; other kinds ignore it.
+	EthSignature *port.EthSignature
 }
 
 // validateExactlyOneFamily enforces the wire oneOf contract declared
 // by VerifyControlRequest in spec/api-spec-v2.yaml: EXACTLY ONE proof
 // family is set per request (JWS kinds → signedProofs; lei →
-// cesrSignature).
+// cesrSignature; ens → ethSignature).
 //
 // Checks value-presence, not the spec oneOf's literal key-presence:
 // the plain []string/string types collapse absent, null, and empty to
@@ -79,12 +83,25 @@ type ProofSubmission struct {
 // presence is stricter — it rejects a body with no usable proof rather
 // than deferring to a per-kind verifier — diverging only on a body with
 // both keys present but one empty, which routes by the non-empty family.
+//
+// The exception is signedProofs next to ethSignature: an array and an
+// object are both recoverable as present (non-nil) even when empty, so
+// a body carrying both is rejected whichever one is empty. An explicit
+// null is still treated as absent.
 func (s ProofSubmission) validateExactlyOneFamily() error {
-	hasJWS := len(s.SignedProofs) > 0
-	hasCESR := s.CESRSignature != ""
-	if hasJWS == hasCESR {
+	n := 0
+	if len(s.SignedProofs) > 0 {
+		n++
+	}
+	if s.CESRSignature != "" {
+		n++
+	}
+	if s.EthSignature != nil && s.EthSignature.Signature != "" {
+		n++
+	}
+	if n != 1 || (s.SignedProofs != nil && s.EthSignature != nil) {
 		return domain.NewValidationError("IDENTIFIER_PROOF_INVALID",
-			"exactly one of signedProofs or cesrSignature must be set")
+			"exactly one of signedProofs, cesrSignature, or ethSignature must be set")
 	}
 	return nil
 }
@@ -143,12 +160,12 @@ type controlVerifier interface {
 // did:ion, and did:ethr slot in here when their verifiers are real;
 // until then domain.InferIdentifierKind may recognize a value's form
 // but the missing registry entry yields IDENTIFIER_KIND_UNSUPPORTED.
-func newControlVerifiers(resolver port.DIDResolver, leiCtl port.LEIControlVerifier) map[domain.IdentifierKind]controlVerifier {
+func newControlVerifiers(resolver port.DIDResolver, leiCtl port.LEIControlVerifier, ensCtl port.ENSControlVerifier) map[domain.IdentifierKind]controlVerifier {
 	// NOTE: deliberately NOT exhaustive over IdentifierKind — a
 	// recognized-but-absent kind (did:plc, did:ion, did:ethr, until
 	// their verifiers ship) MUST fail with IDENTIFIER_KIND_UNSUPPORTED
-	// rather than register a stub. The 404-is-the-signal rule. LEI
-	// only registered when configured.
+	// rather than register a stub. The 404-is-the-signal rule. LEI and
+	// ENS only registered when configured.
 	//exhaustive:ignore // registry is intentionally partial; absent kinds map to IDENTIFIER_KIND_UNSUPPORTED
 	m := map[domain.IdentifierKind]controlVerifier{
 		domain.KindDIDWeb: &didWebVerifier{resolver: resolver},
@@ -156,6 +173,9 @@ func newControlVerifiers(resolver port.DIDResolver, leiCtl port.LEIControlVerifi
 	}
 	if leiCtl != nil {
 		m[domain.KindLEI] = &leiVerifier{v: leiCtl} // absent → IDENTIFIER_KIND_UNSUPPORTED
+	}
+	if ensCtl != nil {
+		m[domain.KindENS] = &ensVerifier{v: ensCtl} // absent → IDENTIFIER_KIND_UNSUPPORTED
 	}
 	return m
 }

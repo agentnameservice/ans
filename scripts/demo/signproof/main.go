@@ -12,6 +12,14 @@
 //	    → prints the compact JWS on stdout (alg auto-selected from
 //	      the key type: Ed25519 → EdDSA, P-256 → ES256)
 //
+//	go run ./scripts/demo/signproof eth-keygen -out key.hex
+//	    → writes a secp256k1 key (hex), prints its EIP-55 address
+//
+//	go run ./scripts/demo/signproof eth-sign -key key.hex -input SIGNING_INPUT \
+//	    [-encoding eip191|eip712] [-chain-id 11155111]
+//	    → prints the 0x-hex Ethereum signature for an ens proof
+//	      (-key may be "env:VAR" to read the hex key from $VAR)
+//
 // The JWS protected header carries kid + the embedded public jwk.
 // The jwk header is what lets the RA's noop resolver synthesize a
 // DID document for local development; the hardened web resolver
@@ -26,12 +34,18 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"strings"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	secpecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"golang.org/x/crypto/sha3"
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 )
@@ -45,15 +59,19 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: signproof <keygen|sign> [flags]")
+		return errors.New("usage: signproof <keygen|sign|eth-keygen|eth-sign> [flags]")
 	}
 	switch args[0] {
 	case "keygen":
 		return keygen(args[1:])
 	case "sign":
 		return sign(args[1:])
+	case "eth-keygen":
+		return ethKeygen(args[1:])
+	case "eth-sign":
+		return ethSign(args[1:])
 	default:
-		return fmt.Errorf("unknown subcommand %q (want keygen or sign)", args[0])
+		return fmt.Errorf("unknown subcommand %q (want keygen, sign, eth-keygen, or eth-sign)", args[0])
 	}
 }
 
@@ -187,4 +205,108 @@ func sign(args []string) error {
 
 	fmt.Fprintln(os.Stdout, toSign+"."+base64.RawURLEncoding.EncodeToString(sig))
 	return nil
+}
+
+// ethKeygen mints a secp256k1 key for the ens kind, writes it as hex,
+// and prints the account's EIP-55 address on stdout — the account that
+// "owns" a name under the noop ens verifier.
+func ethKeygen(args []string) error {
+	fs := flag.NewFlagSet("eth-keygen", flag.ContinueOnError)
+	out := fs.String("out", "", "path to write the hex private key (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("eth-keygen: -out is required")
+	}
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		return fmt.Errorf("generate secp256k1 key: %w", err)
+	}
+	if err := os.WriteFile(*out, []byte(hex.EncodeToString(priv.Serialize())+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write key: %w", err)
+	}
+	addr, err := ethAddress(priv)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, addr)
+	return nil
+}
+
+// ethSign signs the RA-served signingInput the way a wallet does for an
+// ens proof — EIP-191 personal_sign, or EIP-712 IdentityProof typed
+// data bound to the chain id — and prints the canonical 0x-hex
+// [R || S || v] signature (v ∈ {27, 28}, low-S). The EIP-55 signer
+// address goes to stderr so callers can confirm which account signed.
+func ethSign(args []string) error {
+	fs := flag.NewFlagSet("eth-sign", flag.ContinueOnError)
+	keyRef := fs.String("key", "", `hex private key file, or "env:VAR" to read it from $VAR (required)`)
+	input := fs.String("input", "", "the RA-served base64url signingInput (required)")
+	encoding := fs.String("encoding", "eip191", "message framing: eip191 | eip712")
+	chainID := fs.Uint64("chain-id", 11155111, "chain id bound into the EIP-712 domain")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *keyRef == "" || *input == "" {
+		return errors.New("eth-sign: -key and -input are required")
+	}
+	priv, err := loadEthKey(*keyRef)
+	if err != nil {
+		return err
+	}
+	var digest []byte
+	switch *encoding {
+	case "eip191":
+		digest = anscrypto.EIP191Digest([]byte(*input))
+	case "eip712":
+		digest = anscrypto.EIP712IdentityProofDigest(*chainID, *input)
+	default:
+		return fmt.Errorf("eth-sign: unsupported -encoding %q (want eip191 or eip712)", *encoding)
+	}
+	compact := secpecdsa.SignCompact(priv, digest, false) // [27+recid || R || S], low-S
+	sig := append(append([]byte{}, compact[1:65]...), compact[0])
+	addr, err := ethAddress(priv)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "signer", addr)
+	fmt.Fprintln(os.Stdout, "0x"+hex.EncodeToString(sig))
+	return nil
+}
+
+// loadEthKey reads a hex secp256k1 private key from a file, or from an
+// environment variable when ref is "env:VAR" (so a real owner key never
+// has to be written to disk).
+func loadEthKey(ref string) (*secp256k1.PrivateKey, error) {
+	var raw string
+	if name, ok := strings.CutPrefix(ref, "env:"); ok {
+		raw = os.Getenv(name)
+		if raw == "" {
+			return nil, fmt.Errorf("eth-sign: $%s is empty", name)
+		}
+	} else {
+		b, err := os.ReadFile(ref)
+		if err != nil {
+			return nil, fmt.Errorf("read key: %w", err)
+		}
+		raw = string(b)
+	}
+	keyBytes, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(raw), "0x"))
+	if err != nil || len(keyBytes) != 32 {
+		return nil, errors.New("eth-sign: key must be 32 bytes of hex")
+	}
+	return secp256k1.PrivKeyFromBytes(keyBytes), nil
+}
+
+// ethAddress derives the EIP-55 address of a secp256k1 key: the low 20
+// bytes of keccak256(X || Y).
+func ethAddress(priv *secp256k1.PrivateKey) (string, error) {
+	h := sha3.NewLegacyKeccak256()
+	h.Write(priv.PubKey().SerializeUncompressed()[1:])
+	addr, err := anscrypto.ChecksumAddress(h.Sum(nil)[12:])
+	if err != nil {
+		return "", fmt.Errorf("derive address: %w", err)
+	}
+	return addr, nil
 }

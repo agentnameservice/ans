@@ -31,6 +31,22 @@ func TestInferIdentifierKind(t *testing.T) {
 		{in: "did:key:zDnaeUm3QkcyZWZTPttxB711jgqRDhkwvhF485SFw1bDZ9AQw", wantKind: KindDIDKey, wantCanonical: "did:key:zDnaeUm3QkcyZWZTPttxB711jgqRDhkwvhF485SFw1bDZ9AQw"},
 		{in: "5493001KJTIIGC8Y1R17", wantKind: KindLEI, wantCanonical: "5493001KJTIIGC8Y1R17"},
 		{in: "5493001kjtiigc8y1r17", wantKind: KindLEI, wantCanonical: "5493001KJTIIGC8Y1R17"},
+		{in: "vitalik.eth", wantKind: KindENS, wantCanonical: "vitalik.eth"},
+		{in: "Vitalik.ETH", wantKind: KindENS, wantCanonical: "vitalik.eth"},
+		{in: "sub.vitalik.eth", wantKind: KindENS, wantCanonical: "sub.vitalik.eth"},
+		{in: "eth", wantErr: "ENS_BAD_FORMAT"},
+		{in: "hello_world.eth", wantErr: "ENS_BAD_FORMAT"},
+		// ENSIP-15 vectors: emoji (incl. ZWJ sequences) are valid as-is;
+		// fullwidth and compatibility characters map to their canonical
+		// form; mixed-script confusables, a stray zero-width joiner, and
+		// the reserved xn-- extension are rejected.
+		{in: "🦊.eth", wantKind: KindENS, wantCanonical: "🦊.eth"},
+		{in: "👨\u200d👩\u200d👧.eth", wantKind: KindENS, wantCanonical: "👨\u200d👩\u200d👧.eth"},
+		{in: "ＡＢＣ.eth", wantKind: KindENS, wantCanonical: "abc.eth"},
+		{in: "Ⅻ.eth", wantKind: KindENS, wantCanonical: "xii.eth"},
+		{in: "раypal.eth", wantErr: "ENS_BAD_FORMAT"},
+		{in: "a\u200db.eth", wantErr: "ENS_BAD_FORMAT"},
+		{in: "xn--abc.eth", wantErr: "ENS_BAD_FORMAT"},
 		{in: "did:web:", wantErr: "DID_BAD_FORMAT"},
 		{in: "did:web:acme.com%3A8443", wantErr: "DID_BAD_FORMAT"},
 		{in: "did:web:user@acme.com", wantErr: "DID_BAD_FORMAT"},
@@ -266,6 +282,7 @@ func TestProofMethodForKind(t *testing.T) {
 		KindDIDWeb:            "did-web-sig",
 		KindDIDKey:            "did-key-sig",
 		KindLEI:               "lei-vlei-acdc",
+		KindENS:               "ens-account-sig",
 		IdentifierKind("???"): "",
 	}
 	for kind, want := range cases {

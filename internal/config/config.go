@@ -199,6 +199,59 @@ type VLEI struct {
 	PresentTimeout time.Duration `koanf:"present-timeout"`
 }
 
+// ENS selects the ens-kind control verifier — the ENSv2 owner lookup
+// behind the ens identifier kind. Top-level, matching the VLEI
+// verifier's placement, because it is a distinct outbound dependency
+// (an Ethereum JSON-RPC endpoint) with its own contract address.
+//
+// "off" leaves the kind unregistered — a value that looks like a .eth
+// name is recognized but returns IDENTIFIER_KIND_UNSUPPORTED. "noop"
+// verifies the account signature for real but waives the on-chain owner
+// binding (quickstart — NOT for production). "rpc" is the real adapter:
+// it resolves the owner via UniversalHelper.findExactOwner over a pinned
+// JSON-RPC endpoint (no CCIP-Read) and checks the signature against
+// that owner (EOA recovery, or ERC-1271 for a contract-account owner).
+type ENS struct {
+	Type string `koanf:"type"` // "off" | "noop" | "rpc"
+	// RPCURL is the pinned Ethereum JSON-RPC endpoint, required when
+	// type is "rpc" (e.g. "https://ethereum-rpc.publicnode.com").
+	RPCURL string `koanf:"rpc-url"`
+	// ChainID is the EVM chain the deployment resolves against
+	// (1 for Ethereum mainnet, 11155111 for Sepolia). Required when type
+	// is "noop" or "rpc" — it binds EIP-712 proofs and shapes the sealed
+	// CAIP-10 account. The rpc adapter checks it against the endpoint's
+	// eth_chainId.
+	ChainID uint64 `koanf:"chain-id"`
+	// UniversalHelper is the ENSv2 UniversalHelper address (0x + 20
+	// bytes) on ChainID. Optional on chains with a built-in default
+	// (see DefaultENSUniversalHelper); required on any other chain.
+	UniversalHelper string `koanf:"universal-helper"`
+}
+
+// DefaultENSUniversalHelper returns the ENSv2 UniversalHelper deployed
+// on chainID (ensdomains/contracts-v2 v1.0.1 deployment records), and
+// whether a default exists for that chain.
+func DefaultENSUniversalHelper(chainID uint64) (string, bool) {
+	switch chainID {
+	case 1: // Ethereum mainnet
+		return "0x46ae127d14683ac74ef151e46ae2117a1a25c676", true
+	case 11155111: // Sepolia
+		return "0xd453e5bdb62cc3bea84341b1e306319c8ffd7dfe", true
+	default:
+		return "", false
+	}
+}
+
+// EffectiveUniversalHelper returns the configured UniversalHelper, or
+// the chain's built-in default when none is configured.
+func (e *ENS) EffectiveUniversalHelper() string {
+	if e.UniversalHelper != "" {
+		return e.UniversalHelper
+	}
+	helper, _ := DefaultENSUniversalHelper(e.ChainID)
+	return helper
+}
+
 // Keys holds key-manager configuration.
 type Keys struct {
 	Type   string      `koanf:"type"` // "file" | "aws-kms"
@@ -314,6 +367,7 @@ type RAConfig struct {
 	DNS        DNS        `koanf:"dns"`
 	Identity   Identity   `koanf:"identity"`
 	VLEI       VLEI       `koanf:"vlei"`
+	ENS        ENS        `koanf:"ens"`
 	Keys       Keys       `koanf:"keys"`
 	Store      Store      `koanf:"store"`
 	TLClient   TLClient   `koanf:"tl-client"`
@@ -489,6 +543,9 @@ func (c *RAConfig) Validate() error {
 	if err := validateVLEI(&c.VLEI); err != nil {
 		return err
 	}
+	if err := validateENS(&c.ENS); err != nil {
+		return err
+	}
 	if err := validateKeys(&c.Keys); err != nil {
 		return err
 	}
@@ -591,6 +648,85 @@ func validateVLEI(v *VLEI) error {
 		return errors.New("vlei.present-timeout must not be negative")
 	}
 	return nil
+}
+
+// validateENS checks the ens control-verifier selection: "off" (or
+// empty — the kind is disabled) needs nothing; "noop" and "rpc" require
+// a non-zero chain id (it binds EIP-712 proofs and shapes the sealed
+// CAIP-10 account); "rpc" additionally requires a valid http(s) rpc-url
+// and a UniversalHelper address — configured, or the chain's default.
+func validateENS(e *ENS) error {
+	switch e.Type {
+	case "", "off":
+		return nil
+	case verifierTypeNoop:
+		if e.ChainID == 0 {
+			return errors.New("ens.chain-id is required when ens.type is 'noop'")
+		}
+	case "rpc":
+		if e.ChainID == 0 {
+			return errors.New("ens.chain-id is required when ens.type is 'rpc'")
+		}
+		if err := validateRPCURL(e.RPCURL, "ens.rpc-url"); err != nil {
+			return err
+		}
+		if e.UniversalHelper != "" && !isHexAddress(e.UniversalHelper) {
+			return fmt.Errorf("ens.universal-helper must be a 0x-prefixed 20-byte address, got %q", e.UniversalHelper)
+		}
+		if e.EffectiveUniversalHelper() == "" {
+			return fmt.Errorf("ens.universal-helper is required for ens.chain-id %d (built-in defaults exist for 1 and 11155111)", e.ChainID)
+		}
+	default:
+		return fmt.Errorf("ens.type %q not supported (expected 'off', 'noop', or 'rpc')", e.Type)
+	}
+	return nil
+}
+
+// URL schemes a JSON-RPC endpoint may use.
+const (
+	rpcSchemeHTTP  = "http"
+	rpcSchemeHTTPS = "https"
+)
+
+// validateRPCURL checks a JSON-RPC endpoint URL: absolute http(s) with
+// a host and no userinfo or fragment. Unlike validateAbsoluteServiceURL
+// it permits a query string, because hosted RPC providers commonly
+// carry the API key there (?apikey=…); the ens verifier never logs the
+// URL — only its host — so a key in the path or query stays out of logs.
+func validateRPCURL(raw, label string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		// url.Parse's error quotes the input, which may carry an API key.
+		return fmt.Errorf("%s is invalid", label)
+	}
+	if u.Scheme != rpcSchemeHTTP && u.Scheme != rpcSchemeHTTPS {
+		return fmt.Errorf("%s scheme %q not permitted (want http or https)", label, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s: missing host", label)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: userinfo not allowed", label)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%s: fragment not allowed", label)
+	}
+	return nil
+}
+
+// isHexAddress reports whether s is a 0x-prefixed 20-byte hex address.
+func isHexAddress(s string) bool {
+	if len(s) != 42 || s[:2] != "0x" {
+		return false
+	}
+	for _, r := range s[2:] {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f', r >= 'A' && r <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validateAuth(a *Auth) error {
