@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.1](https://github.com/agentnameservice/ans/compare/v0.2.0...v0.2.1) (2026-12-03)
+
+
+### Features
+
+* **keymanager:** add AWS KMS adapter for TL and RA signing keys ([#169](https://github.com/agentnameservice/ans/issues/169)) ([9150f25](https://github.com/agentnameservice/ans/commit/9150f25827a66f528d859df306cf25f76ab0218c))
+
+
+### Documentation
+
+* add layered architecture diagrams ([#163](https://github.com/agentnameservice/ans/issues/163)) ([30898fe](https://github.com/agentnameservice/ans/commit/30898fe9986192f6809575ef1be4d51adc0676ce))
+* **api:** clarify V2 verification ownership errors ([#158](https://github.com/agentnameservice/ans/issues/158)) ([78cc661](https://github.com/agentnameservice/ans/commit/78cc66163ea1ff06d00e2fd0ad4af3ca88a3d82a))
+
+
+### Miscellaneous
+
+* adopt shared ANS governance guidance ([#147](https://github.com/agentnameservice/ans/issues/147)) ([36269ae](https://github.com/agentnameservice/ans/commit/36269ae793fb95bcee2d5dae313a9bf6b340614b))
+
 ## [0.2.0](https://github.com/agentnameservice/ans/compare/v0.1.6...v0.2.0) (2026-11-05)
 
 
