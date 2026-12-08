@@ -1,0 +1,354 @@
+package service
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/rs/zerolog"
+
+	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/lognote"
+)
+
+const rootKeysOrigin = "ans-test"
+
+func newRootKeyKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func keyHashHex(t *testing.T, pub *ecdsa.PublicKey) string {
+	t.Helper()
+	h, err := anscrypto.SPKIKeyIDHex4(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func verificationLine(t *testing.T, origin string, pub *ecdsa.PublicKey) string {
+	t.Helper()
+	line, err := anscrypto.PublicKeyToVerificationLine(origin, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return line
+}
+
+// signedCheckpoint returns a C2SP-shaped checkpoint note for treeSize,
+// signed by key under name, as the TL's primary signer writes it.
+func signedCheckpoint(t *testing.T, name string, treeSize uint64, key *ecdsa.PrivateKey) string {
+	t.Helper()
+	root := sha256.Sum256([]byte(fmt.Sprintf("root-%d", treeSize)))
+	body := fmt.Sprintf("%s\n%d\n%s\n", rootKeysOrigin, treeSize, base64.StdEncoding.EncodeToString(root[:]))
+	digest := sha256.Sum256([]byte(body))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	kh, err := anscrypto.SPKIKeyHash4(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := append(append([]byte{}, kh...), sig...)
+	return body + "\n— " + name + " " + base64.StdEncoding.EncodeToString(blob) + "\n"
+}
+
+type rootKeysFixture struct {
+	db     *sqlitetl.DB
+	store  *sqlitetl.RootKeyStore
+	cps    *sqlitetl.CheckpointStore
+	logger zerolog.Logger
+}
+
+func newRootKeysFixture(t *testing.T) *rootKeysFixture {
+	t.Helper()
+	db, err := sqlitetl.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return &rootKeysFixture{
+		db:     db,
+		store:  sqlitetl.NewRootKeyStore(db),
+		cps:    sqlitetl.NewCheckpointStore(db),
+		logger: zerolog.Nop(),
+	}
+}
+
+func (f *rootKeysFixture) storeCheckpoint(t *testing.T, treeSize uint64, note string) {
+	t.Helper()
+	root := sha256.Sum256([]byte(note))
+	if err := f.cps.Store(context.Background(), treeSize, root[:], []byte(note), rootKeysOrigin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *rootKeysFixture) ensure(t *testing.T, pub *ecdsa.PublicKey) (*RootKeySet, error) {
+	t.Helper()
+	return EnsureRootKeys(context.Background(), f.store, f.cps, rootKeysOrigin, pub, f.logger)
+}
+
+func TestEnsureRootKeys_NewLogPublishesCurrentKey(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+
+	set, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatalf("EnsureRootKeys: %v", err)
+	}
+	if want := verificationLine(t, rootKeysOrigin, &a.PublicKey) + "\n"; string(set.Body) != want {
+		t.Fatalf("body = %q, want %q", set.Body, want)
+	}
+	if len(set.Keys) != 1 || !set.Keys[keyHashHex(t, &a.PublicKey)].Equal(&a.PublicKey) {
+		t.Fatalf("keys = %v, want only the current key", set.Keys)
+	}
+}
+
+func TestEnsureRootKeys_RestartWithSameKeyKeepsBody(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+
+	first, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
+	second, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if string(second.Body) != string(first.Body) {
+		t.Fatalf("restart body = %q, want %q", second.Body, first.Body)
+	}
+}
+
+// A key change keeps the previous line byte for byte, first, and both
+// keys verify what they signed.
+func TestEnsureRootKeys_KeyChangeRetainsPreviousLine(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, b := newRootKeyKey(t), newRootKeyKey(t)
+
+	before, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
+
+	after, err := f.ensure(t, &b.PublicKey)
+	if err != nil {
+		t.Fatalf("EnsureRootKeys after key change: %v", err)
+	}
+	want := string(before.Body) + verificationLine(t, rootKeysOrigin, &b.PublicKey) + "\n"
+	if string(after.Body) != want {
+		t.Fatalf("body = %q, want %q", after.Body, want)
+	}
+	if len(after.Keys) != 2 ||
+		!after.Keys[keyHashHex(t, &a.PublicKey)].Equal(&a.PublicKey) ||
+		!after.Keys[keyHashHex(t, &b.PublicKey)].Equal(&b.PublicKey) {
+		t.Fatalf("keys = %v, want both keys", after.Keys)
+	}
+
+	// The served body is everything a verifier needs: a checkpoint
+	// signed by the old key verifies against it.
+	parsed := keysFromBody(t, after.Body)
+	if _, err := lognote.VerifyCheckpointNote([]byte(signedCheckpoint(t, rootKeysOrigin, 1, a)), parsed); err != nil {
+		t.Fatalf("checkpoint signed by the previous key: %v", err)
+	}
+	if _, err := lognote.VerifyCheckpointNote([]byte(signedCheckpoint(t, rootKeysOrigin, 2, b)), parsed); err != nil {
+		t.Fatalf("checkpoint signed by the current key: %v", err)
+	}
+
+	// Moving back to the first key adds nothing.
+	again, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again.Body) != want {
+		t.Fatalf("body after returning to the first key = %q, want %q", again.Body, want)
+	}
+}
+
+// A key changed before the line set was recorded cannot be published,
+// so startup stops and records nothing.
+func TestEnsureRootKeys_UnrecordedKeyChange(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, b := newRootKeyKey(t), newRootKeyKey(t)
+	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
+
+	_, err := f.ensure(t, &b.PublicKey)
+	if !errors.Is(err, ErrUnrecordedKeyChange) {
+		t.Fatalf("err = %v, want ErrUnrecordedKeyChange", err)
+	}
+	if !strings.Contains(err.Error(), keyHashHex(t, &a.PublicKey)) {
+		t.Fatalf("error %q does not name the checkpoint keyhash", err)
+	}
+	recs, err := f.store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("recorded %d lines after refusing to start, want 0", len(recs))
+	}
+}
+
+// An upgrade of a log that never changed its key seeds the current line.
+func TestEnsureRootKeys_UpgradeSeedsCurrentKey(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+	f.storeCheckpoint(t, 3, signedCheckpoint(t, rootKeysOrigin, 3, a))
+
+	set, err := f.ensure(t, &a.PublicKey)
+	if err != nil {
+		t.Fatalf("EnsureRootKeys: %v", err)
+	}
+	if strings.Count(string(set.Body), "\n") != 1 {
+		t.Fatalf("body = %q, want one line", set.Body)
+	}
+}
+
+// Signatures from other signers on the checkpoint, such as a witness
+// cosignature, are not this log's keys and are not checked.
+func TestEnsureRootKeys_IgnoresOtherSigners(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, witness := newRootKeyKey(t), newRootKeyKey(t)
+	note := signedCheckpoint(t, rootKeysOrigin, 1, a)
+	other := signedCheckpoint(t, "witness.example", 1, witness)
+	_, witnessLine, _ := strings.Cut(other, "\n\n")
+	note += witnessLine
+	f.storeCheckpoint(t, 1, note)
+
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
+		t.Fatalf("EnsureRootKeys: %v", err)
+	}
+}
+
+func TestEnsureRootKeys_RejectsStoredLineForAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, b := newRootKeyKey(t), newRootKeyKey(t)
+	if _, err := f.store.AppendIfAbsent(context.Background(), "other-log",
+		keyHashHex(t, &a.PublicKey), verificationLine(t, "other-log", &a.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ensure(t, &b.PublicKey); !errors.Is(err, ErrRootKeyRecord) {
+		t.Fatalf("err = %v, want ErrRootKeyRecord", err)
+	}
+}
+
+func TestEnsureRootKeys_RejectsStoredLineWithWrongKeyHash(t *testing.T) {
+	t.Parallel()
+	a, b := newRootKeyKey(t), newRootKeyKey(t)
+	for name, rec := range map[string]struct{ hash, line string }{
+		"hash column": {keyHashHex(t, &b.PublicKey), verificationLine(t, rootKeysOrigin, &a.PublicKey)},
+		"line keyhash": {keyHashHex(t, &a.PublicKey), strings.Replace(
+			verificationLine(t, rootKeysOrigin, &a.PublicKey),
+			keyHashHex(t, &a.PublicKey), keyHashHex(t, &b.PublicKey), 1)},
+		"unparsable": {"00000000", rootKeysOrigin + "+00000000+!!!"},
+		"not ecdsa":  {"00000000", rootKeysOrigin + "+00000000+" + base64.StdEncoding.EncodeToString(append([]byte{0x01}, make([]byte, 32)...))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRootKeysFixture(t)
+			if _, err := f.store.AppendIfAbsent(context.Background(), rootKeysOrigin, rec.hash, rec.line); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.ensure(t, &a.PublicKey); !errors.Is(err, ErrRootKeyRecord) {
+				t.Fatalf("err = %v, want ErrRootKeyRecord", err)
+			}
+		})
+	}
+}
+
+func TestEnsureRootKeys_LatestCheckpointNotANote(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+	f.storeCheckpoint(t, 1, "not a signed note")
+	if _, err := f.ensure(t, &a.PublicKey); err == nil {
+		t.Fatal("EnsureRootKeys accepted a checkpoint without signatures")
+	}
+}
+
+type failingRootKeyStore struct {
+	listErr, appendErr error
+}
+
+func (s failingRootKeyStore) List(context.Context) ([]sqlitetl.RootKeyRecord, error) {
+	return nil, s.listErr
+}
+
+func (s failingRootKeyStore) AppendIfAbsent(context.Context, string, string, string) (bool, error) {
+	return false, s.appendErr
+}
+
+type failingCheckpointReader struct{ err error }
+
+func (r failingCheckpointReader) Latest(context.Context) (*sqlitetl.CheckpointRecord, error) {
+	return nil, r.err
+}
+
+func TestEnsureRootKeys_StoreErrors(t *testing.T) {
+	t.Parallel()
+	a := newRootKeyKey(t)
+	boom := errors.New("boom")
+	f := newRootKeysFixture(t)
+	cases := map[string]struct {
+		store rootKeyStore
+		cps   latestCheckpointReader
+	}{
+		"list":       {failingRootKeyStore{listErr: boom}, f.cps},
+		"append":     {failingRootKeyStore{appendErr: boom}, f.cps},
+		"checkpoint": {f.store, failingCheckpointReader{err: boom}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := EnsureRootKeys(context.Background(), tc.store, tc.cps, rootKeysOrigin, &a.PublicKey, zerolog.Nop())
+			if !errors.Is(err, boom) {
+				t.Fatalf("err = %v, want boom", err)
+			}
+		})
+	}
+}
+
+func TestEnsureRootKeys_InvalidCurrentKey(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	if _, err := f.ensure(t, &ecdsa.PublicKey{}); err == nil {
+		t.Fatal("EnsureRootKeys accepted a key that cannot be encoded")
+	}
+}
+
+// keysFromBody parses a /root-keys body the way a verifier does.
+func keysFromBody(t *testing.T, body []byte) map[string]*ecdsa.PublicKey {
+	t.Helper()
+	keys := map[string]*ecdsa.PublicKey{}
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		parsed, err := anscrypto.ParseVerificationLine(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := parsed.(*ecdsa.PublicKey)
+		keys[strings.SplitN(line, "+", 3)[1]] = pub
+	}
+	return keys
+}

@@ -1,0 +1,181 @@
+package service
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/rs/zerolog"
+
+	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
+	"github.com/agentnameservice/ans/internal/lognote"
+)
+
+// ErrUnrecordedKeyChange reports that the latest stored checkpoint was
+// signed by a key whose verification line was never recorded. The TL
+// cannot publish that key's line, so receipts and checkpoints it signed
+// would stop verifying. Startup refuses rather than serving a /root-keys
+// body that silently drops it.
+var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an unrecorded key")
+
+// ErrRootKeyRecord reports a stored verification line that does not
+// match this log: a different origin, or a keyhash that does not match
+// the key the line carries.
+var ErrRootKeyRecord = errors.New("tl: stored root key does not match this log")
+
+// RootKeySet is the verification line set the TL serves on /root-keys.
+type RootKeySet struct {
+	// Body is the /root-keys response: every published line, oldest
+	// first, each terminated by "\n".
+	Body []byte
+	// Keys maps the 8-char hex keyhash of every published line to its
+	// key, for verifying anything the TL has signed with any of them.
+	Keys map[string]*ecdsa.PublicKey
+}
+
+type rootKeyStore interface {
+	List(ctx context.Context) ([]sqlitetl.RootKeyRecord, error)
+	AppendIfAbsent(ctx context.Context, origin, keyHash, line string) (bool, error)
+}
+
+type latestCheckpointReader interface {
+	Latest(ctx context.Context) (*sqlitetl.CheckpointRecord, error)
+}
+
+// EnsureRootKeys records the current signing key's verification line and
+// returns every line the TL has published (ANS-4 section 5.1: a TL MAY
+// add a key and MUST retain every previously published line).
+//
+// Before appending, it checks the stored lines against origin and the
+// latest stored checkpoint's signature keyhashes against the stored
+// lines plus the current key. A checkpoint keyhash outside that set
+// means the key changed without its line being recorded, for example a
+// key change made before this table existed, and startup stops with
+// ErrUnrecordedKeyChange.
+func EnsureRootKeys(
+	ctx context.Context,
+	store rootKeyStore,
+	checkpoints latestCheckpointReader,
+	origin string,
+	current *ecdsa.PublicKey,
+	logger zerolog.Logger,
+) (*RootKeySet, error) {
+	logger = logger.With().Str("component", "tl-root-keys").Logger()
+
+	currentLine, err := anscrypto.PublicKeyToVerificationLine(origin, current)
+	if err != nil {
+		return nil, fmt.Errorf("tl: encode signing key line: %w", err)
+	}
+	currentHash, err := anscrypto.SPKIKeyIDHex4(current)
+	if err != nil {
+		return nil, fmt.Errorf("tl: signing key hash: %w", err)
+	}
+
+	records, err := store.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("tl: list root keys: %w", err)
+	}
+	keys, err := keysFromRecords(records, origin)
+	if err != nil {
+		logger.Error().Err(err).Msg("stored root keys do not match this log")
+		return nil, err
+	}
+
+	if err := checkLatestCheckpointKey(ctx, checkpoints, origin, keys, currentHash); err != nil {
+		logger.Error().Err(err).Str("keyHash", currentHash).Int("publishedLines", len(records)).
+			Msg("refusing to start: TL signing key changed without its verification line")
+		return nil, err
+	}
+
+	added, err := store.AppendIfAbsent(ctx, origin, currentHash, currentLine)
+	if err != nil {
+		logger.Error().Err(err).Str("keyHash", currentHash).Msg("record signing key line")
+		return nil, fmt.Errorf("tl: record signing key line: %w", err)
+	}
+	if added {
+		records = append(records, sqlitetl.RootKeyRecord{Origin: origin, KeyHash: currentHash, Line: currentLine})
+		keys[currentHash] = current
+		logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(records)).
+			Msg("published TL verification line")
+	}
+
+	var body strings.Builder
+	for _, r := range records {
+		body.WriteString(r.Line)
+		body.WriteByte('\n')
+	}
+	logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(records)).
+		Msg("root keys ready")
+	return &RootKeySet{Body: []byte(body.String()), Keys: keys}, nil
+}
+
+// keysFromRecords parses every stored line and checks that it names
+// origin and that its keyhash matches the key it carries.
+func keysFromRecords(records []sqlitetl.RootKeyRecord, origin string) (map[string]*ecdsa.PublicKey, error) {
+	keys := make(map[string]*ecdsa.PublicKey, len(records)+1)
+	for _, r := range records {
+		if r.Origin != origin {
+			return nil, fmt.Errorf("%w: line %s names origin %q, log origin is %q",
+				ErrRootKeyRecord, r.KeyHash, r.Origin, origin)
+		}
+		parsed, err := anscrypto.ParseVerificationLine(r.Line)
+		if err != nil {
+			return nil, fmt.Errorf("%w: line %s: %w", ErrRootKeyRecord, r.KeyHash, err)
+		}
+		pub, ok := parsed.(*ecdsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("%w: line %s does not carry an ECDSA key", ErrRootKeyRecord, r.KeyHash)
+		}
+		hash, err := anscrypto.SPKIKeyIDHex4(pub)
+		if err != nil {
+			return nil, fmt.Errorf("%w: line %s: %w", ErrRootKeyRecord, r.KeyHash, err)
+		}
+		if hash != r.KeyHash || !strings.HasPrefix(r.Line, origin+"+"+hash+"+") {
+			return nil, fmt.Errorf("%w: line %s carries key %s", ErrRootKeyRecord, r.KeyHash, hash)
+		}
+		keys[hash] = pub
+	}
+	return keys, nil
+}
+
+// checkLatestCheckpointKey returns ErrUnrecordedKeyChange when the
+// latest stored checkpoint carries a signature from this log whose
+// keyhash is neither a stored line nor the current key.
+func checkLatestCheckpointKey(
+	ctx context.Context,
+	checkpoints latestCheckpointReader,
+	origin string,
+	keys map[string]*ecdsa.PublicKey,
+	currentHash string,
+) error {
+	cp, err := checkpoints.Latest(ctx)
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("tl: read latest checkpoint: %w", err)
+	}
+	_, sigs, ok := lognote.SplitNote([]byte(cp.CheckpointRaw))
+	if !ok {
+		return fmt.Errorf("tl: latest checkpoint at tree size %d is not a signed note", cp.TreeSize)
+	}
+	for _, sig := range sigs {
+		if sig.Name != "" && sig.Name != origin {
+			continue
+		}
+		hash := sig.KeyHashHex()
+		if hash == currentHash {
+			continue
+		}
+		if _, ok := keys[hash]; ok {
+			continue
+		}
+		return fmt.Errorf("%w: checkpoint at tree size %d has keyhash %s, current key is %s",
+			ErrUnrecordedKeyChange, cp.TreeSize, hash, currentHash)
+	}
+	return nil
+}
