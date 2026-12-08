@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -754,9 +755,9 @@ func TestGetRootKeys(t *testing.T) {
 		t.Errorf("content-type: got %q want text/plain", ct)
 	}
 	body := rec.Body.String()
-	// Body format matches production TL /root-keys: exactly one
-	// `<origin>+<keyhash>+<base64(0x02 || SPKI)>` line — the single
-	// TL signing key — terminated with \n.
+	// The testbed has published only its signing key, so the body is
+	// one `<origin>+<keyhash>+<base64(0x02 || SPKI)>` line terminated
+	// with \n.
 	lines := strings.Split(strings.TrimSpace(body), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("line count: got %d want 1; body=%q", len(lines), body)
@@ -773,6 +774,26 @@ func TestGetRootKeys(t *testing.T) {
 	}
 	if !strings.Contains(body, tb.signPubLine) {
 		t.Error("signing verification line missing from root-keys body")
+	}
+}
+
+// /root-keys serves every published line verbatim, previous keys first.
+func TestGetRootKeys_ServesEveryPublishedLine(t *testing.T) {
+	body := []byte("ans-test+0000000a+AAAA\nans-test+0000000b+BBBB\n")
+	h := handler.NewHandlers(nil, nil, nil, nil, nil, nil, nil, body)
+	r := chi.NewRouter()
+	h.Mount(r, t.TempDir())
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/root-keys", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d want 200", rec.Code)
+	}
+	if got := rec.Body.String(); got != string(body) {
+		t.Fatalf("body: got %q want %q", got, body)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Fatalf("Content-Length: got %s want %d", got, len(body))
 	}
 }
 
