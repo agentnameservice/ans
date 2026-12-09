@@ -1270,7 +1270,10 @@ paths:
             register-time resolution may fail with `DID_RESOLUTION_FAILED`
             or `DID_DOCUMENT_ID_MISMATCH`; for the `lei` kind —
             `IDENTIFIER_PRESENTATION_REQUIRED`, `LEI_PRESENTATION_INVALID`,
-            `LEI_MISMATCH`, `LEI_SUBJECT_AID_INVALID`.
+            `LEI_MISMATCH`, `LEI_SUBJECT_AID_INVALID`; for the `ens` kind —
+            `ENS_BAD_FORMAT` (not ENSIP-15-normalizable, or the bare
+            `.eth` TLD) and `ENS_OFFCHAIN_LOOKUP_BLOCKED` (the advisory
+            owner lookup hit an ERC-3668 offchain lookup; non-retryable).
           content:
             application/json:
               schema:
@@ -1278,7 +1281,9 @@ paths:
         '503':
           description: |
             Upstream unavailable — `LEI_VERIFIER_UNAVAILABLE` (the `lei`
-            verifier runs synchronously at register; retryable).
+            verifier runs synchronously at register; retryable), or
+            `ENS_CHAIN_UNAVAILABLE` (the `ens` advisory owner lookup's
+            chain read failed; retryable).
           content:
             application/json:
               schema:
@@ -1398,7 +1403,8 @@ paths:
             with `DID_RESOLUTION_FAILED` or `DID_DOCUMENT_ID_MISMATCH`;
             for the `lei` kind — `IDENTIFIER_PRESENTATION_REQUIRED`,
             `LEI_PRESENTATION_INVALID`, `LEI_MISMATCH`,
-            `LEI_SUBJECT_AID_INVALID`.
+            `LEI_SUBJECT_AID_INVALID`; for the `ens` kind —
+            `ENS_BAD_FORMAT`, `ENS_OFFCHAIN_LOOKUP_BLOCKED`.
           content:
             application/json:
               schema:
@@ -1406,7 +1412,8 @@ paths:
         '503':
           description: |
             Upstream unavailable — `LEI_VERIFIER_UNAVAILABLE` (the `lei`
-            verifier runs synchronously at rotate; retryable).
+            verifier runs synchronously at rotate; retryable), or
+            `ENS_CHAIN_UNAVAILABLE` (retryable).
           content:
             application/json:
               schema:
@@ -1493,14 +1500,23 @@ paths:
           description: |
             Proof rejected — `PRICC_SIGNATURE_INVALID`,
             `DID_VERIFICATION_METHOD_INVALID`, `DID_RESOLUTION_FAILED`,
-            `DID_DOCUMENT_ID_MISMATCH`, `IDENTIFIER_PROOF_INVALID`, `LEI_NOT_AUTHORIZED`, `LEI_MISMATCH`.
+            `DID_DOCUMENT_ID_MISMATCH`, `IDENTIFIER_PROOF_INVALID`, `LEI_NOT_AUTHORIZED`, `LEI_MISMATCH`;
+            for the `ens` kind — `ENS_NAME_UNOWNED` (the verify-time
+            registry walk resolves no current owner), `ENS_SIGNATURE_INVALID`
+            (the signature does not prove control by the resolved owner —
+            EOA recovery mismatch, or an owner contract that reverts or
+            does not return the ERC-1271 magic value), and
+            `ENS_OFFCHAIN_LOOKUP_BLOCKED` (a control-path call attempted an
+            ERC-3668 offchain lookup; non-retryable). A malformed
+            `ethSignature` envelope (encoding not exactly `eip191`/`eip712`,
+            signature not 0x-prefixed hex) is `IDENTIFIER_PROOF_INVALID`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
         '503':
-          description: Upstream unavailable (TL_UNAVAILABLE, or LEI_VERIFIER_UNAVAILABLE — retryable; the nonce is NOT consumed)
+          description: Upstream unavailable (TL_UNAVAILABLE, LEI_VERIFIER_UNAVAILABLE, or ENS_CHAIN_UNAVAILABLE — retryable; the nonce is NOT consumed)
           content:
             application/json:
               schema:
@@ -2894,7 +2910,7 @@ components:
       description: |
         Registers (POST) or rotates (PUT) an identifier. The kind is
         inferred from the value's lexical form — `did:web:` prefix,
-        `did:key:` prefix, or a 20-character LEI — never
+        `did:key:` prefix, a 20-character LEI, or a `.eth` name — never
         caller-asserted.
       properties:
         value:
@@ -2940,7 +2956,7 @@ components:
           description: RA-assigned UUIDv7 — the TL stream key
         kind:
           type: string
-          enum: ['did:web', 'did:key', 'lei']
+          enum: ['did:web', 'did:key', 'lei', 'ens']
         value:
           type: string
           description: The canonical identifier this round proves
@@ -2981,7 +2997,11 @@ components:
           type: string
           description: |
             Verification-method id eligible to sign this round
-            (omitted when the resolver could not enumerate keys)
+            (omitted when the resolver could not enumerate keys). For
+            `lei` it is the subject AID; for `ens` it is the name's
+            current owner as a CAIP-10 account
+            (`eip155:<chainId>:<EIP-55 address>`), resolved advisorily —
+            the binding owner is re-resolved at verify-control.
           example: did:web:identity.acme-corp.com#key-1
         signingInput:
           type: string
@@ -3005,6 +3025,9 @@ components:
           - The `lei` kind submits `cesrSignature` — a single CESR
             signature over the served signingInput by the subject
             AID's current key.
+          - The `ens` kind submits `ethSignature` — a single Ethereum
+            account signature over the served signingInput by the
+            name's current owner.
 
         Supported JWS algorithms match what the verifier implements:
         EdDSA (Ed25519), ES256 (ECDSA P-256), and RS256 (RSA >=
@@ -3033,9 +3056,44 @@ components:
             vlei-verifier, which resolves the AID's key state from its
             KEL and checks the signature over the exact signingInput
             bytes (the same payload the JWS kinds sign).
+        ethSignature:
+          type: object
+          description: |
+            The ens proof: a single Ethereum account signature over the
+            served signingInput by the name's current owner. The signed
+            message is the signingInput string exactly as served (its
+            ASCII bytes, not the base64url-decoded JCS bytes). Set only
+            for the `ens` kind. The RA resolves the name's owner
+            on-chain (ENSv2 UniversalHelper findExactOwner) and checks
+            the signature against that owner (EIP-191/EIP-712 for EOAs;
+            ERC-1271 for contract accounts).
+          properties:
+            encoding:
+              type: string
+              enum: ['eip191', 'eip712']
+              description: |
+                The message framing the signature was produced under,
+                exactly `eip191` (personal_sign) or `eip712` (typed data
+                `IdentityProof{string signingInput}` under the
+                `ans:identity-proof` domain, version `1`, the RA's chain
+                id). Sealed verbatim as `proofEncoding`.
+            signature:
+              type: string
+              pattern: '^0x([0-9a-fA-F]{2})*$'
+              description: |
+                The 0x-prefixed hex signature: 65 bytes ([R || S || v],
+                v ∈ {27, 28}, low-S) for an EOA owner; for a
+                contract-account owner, whatever the account's ERC-1271
+                isValidSignature accepts over the framed digest (at most
+                8 KiB), which MAY be empty (`0x`). Sealed as lowercase
+                hex of the submitted bytes.
+          required:
+            - encoding
+            - signature
       oneOf:
         - required: [signedProofs]
         - required: [cesrSignature]
+        - required: [ethSignature]
 
     IdentityLifecycleStatus:
       type: string
@@ -3087,7 +3145,7 @@ components:
           type: string
         kind:
           type: string
-          enum: ['did:web', 'did:key', 'lei']
+          enum: ['did:web', 'did:key', 'lei', 'ens']
         value:
           type: string
         status:
@@ -3095,7 +3153,7 @@ components:
         proofMethod:
           type: string
           description: Control proof that verified this identity
-          enum: [did-web-sig, did-key-sig, lei-vlei-acdc]
+          enum: [did-web-sig, did-key-sig, lei-vlei-acdc, ens-account-sig]
         pendingValue:
           type: string
           description: Staged rotation replacement (empty unless rotating)
@@ -3160,7 +3218,7 @@ components:
           type: string
         kind:
           type: string
-          enum: ['did:web', 'did:key', 'lei']
+          enum: ['did:web', 'did:key', 'lei', 'ens']
         value:
           type: string
         identityStatus:

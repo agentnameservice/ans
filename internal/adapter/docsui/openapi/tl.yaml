@@ -473,7 +473,7 @@ paths:
         sealed proof event, with `keysLogId` pointing at that seal
         (omitted when REVOKED — the keys are no longer attested).
 
-        Third-party verification is byte-recompute, not
+        For JWS schemes, third-party verification is byte-recompute, not
         parse-and-inspect: verify the sealed `signedProof` JWS
         against the key inside the sealed `verificationMethod`; take
         the nonce from the decoded payload; reconstruct the
@@ -482,6 +482,10 @@ paths:
         those bytes verbatim. Verifiers MUST reject a JWS bearing
         unrecognized `crit` headers (RFC 7515 §4.1.11). All offline,
         without trusting the RA.
+
+        For `ens`, verify the sealed proof event per the ENS profile
+        (§4). If the latest event's `logId` differs from `keysLogId`,
+        retrieve that proof event from the identity audit.
       operationId: getIdentityBadge
       parameters:
         - $ref: '#/components/parameters/IdentityIdPath'
@@ -1306,23 +1310,24 @@ components:
         identityId: { type: string, description: "UUIDv7 — the identity stream key" }
         kind:
           type: string
-          enum: ['did:web', 'did:key', 'lei']
+          enum: ['did:web', 'did:key', 'lei', 'ens']
         value:      { type: string, example: "did:web:identity.acme-corp.com" }
         providerId: { type: string, description: "The owning principal — the WHO's owner" }
         proofMethod:
           type: string
-          enum: [did-web-sig, did-key-sig, lei-vlei-acdc]
+          enum: [did-web-sig, did-key-sig, lei-vlei-acdc, ens-account-sig]
         eventType:
           type: string
           enum: [IDENTITY_VERIFIED, IDENTITY_UPDATED, IDENTITY_REVOKED, IDENTITY_LINKED, IDENTITY_UNLINKED]
         keys:
           type: array
+          items: {}
           description: |
-            The proven key set — sealed self-verifyingly: each entry
-            quotes the DID document's verification method VERBATIM
-            alongside the registrant's signed proof.
-          items:
-            $ref: '#/components/schemas/ProvenKey'
+            The proven key set — sealed self-verifyingly for JWS
+            schemes: each entry quotes the DID document's verification
+            method VERBATIM alongside the registrant's signed proof.
+            When present, `ens` carries exactly one AccountProvenKey
+            and every other kind carries ProvenKey entries.
         ansIds:
           type: array
           description: Linked agents' ids (IDENTITY_LINKED / IDENTITY_UNLINKED only)
@@ -1332,6 +1337,41 @@ components:
         revokedAt:     { type: string, format: date-time }
         raId:          { type: string, example: "ans-ra-local" }
         timestamp:     { type: string, format: date-time }
+      oneOf:
+        - properties:
+            kind: { enum: ['ens'] }
+            proofMethod: { enum: [ens-account-sig] }
+            keys:
+              minItems: 1
+              maxItems: 1
+              items:
+                $ref: '#/components/schemas/AccountProvenKey'
+        - properties:
+            kind: { enum: ['did:web', 'did:key'] }
+            keys:
+              minItems: 1
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/ProvenKey'
+                additionalProperties: false
+                properties:
+                  verificationMethod:
+                    required: [id]
+                    anyOf:
+                      - required: [publicKeyJwk]
+                      - required: [publicKeyMultibase]
+                    properties:
+                      id: { type: string, minLength: 1 }
+                      type: { type: string }
+                      controller: { type: string }
+                      publicKeyJwk: { type: object }
+                      publicKeyMultibase: { type: string }
+                  signedProof: { minLength: 1 }
+        - properties:
+            kind: { enum: ['lei'] }
+            keys:
+              items:
+                $ref: '#/components/schemas/ProvenKey'
 
     ProvenKey:
       type: object
@@ -1386,6 +1426,60 @@ components:
             JWS for the JWS kinds, or the CESR signature by the
             subject AID's current key for `lei`.
 
+    AccountProvenKey:
+      type: object
+      description: |
+        The account-based seal shape of the `ens` kind: the resolved
+        owner account as a verification method, the owner's Ethereum
+        signature, its framing, and the served signingInput the owner
+        signed. A third party decodes `signingInput`, checks that it
+        binds this identityId + identifier + purpose, and re-verifies
+        `signedProof` over the `signingInput` string under
+        `proofEncoding`. An `ens` seal is not fully offline
+        re-verifiable from the seal alone: the current-owner binding
+        lives on-chain (the ENSv2 registry hierarchy), the documented
+        ens trust boundary.
+      required: [verificationMethod, signedProof, proofEncoding, signingInput]
+      additionalProperties: false
+      properties:
+        verificationMethod:
+          type: object
+          description: |
+            The account verification method built from the resolved
+            owner (`id`, `type: EcdsaSecp256k1RecoveryMethod2020`,
+            `controller`, `blockchainAccountId` — a CAIP-10 eip155
+            account in EIP-55 checksummed form).
+          required: [id, type, controller, blockchainAccountId]
+          additionalProperties: false
+          properties:
+            id: { type: string, minLength: 1 }
+            type: { type: string, enum: [EcdsaSecp256k1RecoveryMethod2020] }
+            controller: { type: string, minLength: 1 }
+            blockchainAccountId: { type: string, pattern: '^eip155:[1-9][0-9]*:0x[0-9a-fA-F]{40}$' }
+          example:
+            id: ens:acme-corp.eth#owner
+            type: EcdsaSecp256k1RecoveryMethod2020
+            controller: ens:acme-corp.eth
+            blockchainAccountId: eip155:1:0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+        signedProof:
+          type: string
+          pattern: '^0x([0-9a-f]{2})*$'
+          description: |
+            The owner's Ethereum account signature as lowercase 0x-hex
+            of the submitted bytes: 65 bytes for an EOA owner;
+            ERC-1271-defined for a contract-account owner, where it MAY
+            be empty (`0x`).
+        proofEncoding:
+          type: string
+          enum: ['eip191', 'eip712']
+          description: |
+            The framing of the `signedProof` (`eip191` or `eip712`), so
+            a third party can re-verify it.
+        signingInput:
+          type: string
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: The served signingInput (base64url, unpadded), verbatim.
+
     LinkedIdentityView:
       type: object
       description: |
@@ -1397,7 +1491,7 @@ components:
       required: [identityId, kind, value, identityStatus]
       properties:
         identityId:     { type: string }
-        kind:           { type: string, enum: ['did:web', 'did:key', 'lei'] }
+        kind:           { type: string, enum: ['did:web', 'did:key', 'lei', 'ens'] }
         value:          { type: string }
         identityStatus:
           type: string

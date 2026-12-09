@@ -28,6 +28,7 @@ func defaultRAConfig() *RAConfig {
 			SealTimeout:       5 * time.Second,
 		},
 		VLEI: VLEI{Type: "off"},
+		ENS:  ENS{Type: "off"},
 		Keys: Keys{
 			Type: "file",
 			File: &KeysFile{Path: "./data/ra/keys"},
