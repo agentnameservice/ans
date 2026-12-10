@@ -126,13 +126,21 @@ func EnsureRootKeys(
 		return nil, fmt.Errorf("tl: record signing key line: %w", err)
 	}
 	if added {
-		records = append(records, sqlitetl.RootKeyRecord{Origin: origin, KeyHash: currentHash, Line: currentLine})
 		keys[currentHash] = current
-		logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(records)).
-			Msg("published TL verification line")
 	}
 
-	logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(records)).
+	// Count from the store after the append: another instance may have
+	// recorded lines since the list above was read.
+	published, err := store.List(ctx)
+	if err != nil {
+		logger.Error().Err(err).Str("keyHash", currentHash).Msg("list root keys after recording")
+		return nil, fmt.Errorf("tl: list root keys: %w", err)
+	}
+	if added {
+		logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(published)).
+			Msg("published TL verification line")
+	}
+	logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(published)).
 		Msg("root keys ready")
 	return &RootKeySet{Keys: keys}, nil
 }

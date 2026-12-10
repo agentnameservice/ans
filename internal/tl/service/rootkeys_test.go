@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -308,6 +309,47 @@ func (s failingRootKeyStore) AppendIfAbsent(context.Context, string, string, str
 	return false, s.appendErr
 }
 
+// staleListStore returns an empty first List, as when another instance
+// records the line after this one read the table, and fails later Lists
+// with laterErr when it is set.
+type staleListStore struct {
+	*sqlitetl.RootKeyStore
+	calls    int
+	laterErr error
+}
+
+func (s *staleListStore) List(ctx context.Context) ([]sqlitetl.RootKeyRecord, error) {
+	s.calls++
+	if s.calls == 1 {
+		return nil, nil
+	}
+	if s.laterErr != nil {
+		return nil, s.laterErr
+	}
+	return s.RootKeyStore.List(ctx)
+}
+
+// When another instance records the line between the read and the
+// append, the logged line count comes from the store, not the stale read.
+func TestEnsureRootKeys_LogsStoredLineCount(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	store := &staleListStore{RootKeyStore: f.store}
+	if _, err := EnsureRootKeys(context.Background(), store, f.cps, rootKeysOrigin, &a.PublicKey,
+		zerolog.New(&logs)); err != nil {
+		t.Fatalf("EnsureRootKeys: %v", err)
+	}
+	if !strings.Contains(logs.String(), `"publishedLines":1,"message":"root keys ready"`) {
+		t.Fatalf("logs = %s, want publishedLines 1 on root keys ready", logs.String())
+	}
+}
+
 type failingCheckpointReader struct{ err error }
 
 func (r failingCheckpointReader) Latest(context.Context) (*sqlitetl.CheckpointRecord, error) {
@@ -323,9 +365,10 @@ func TestEnsureRootKeys_StoreErrors(t *testing.T) {
 		store rootKeyStore
 		cps   latestCheckpointReader
 	}{
-		"list":       {failingRootKeyStore{listErr: boom}, f.cps},
-		"append":     {failingRootKeyStore{appendErr: boom}, f.cps},
-		"checkpoint": {f.store, failingCheckpointReader{err: boom}},
+		"list":              {failingRootKeyStore{listErr: boom}, f.cps},
+		"append":            {failingRootKeyStore{appendErr: boom}, f.cps},
+		"checkpoint":        {f.store, failingCheckpointReader{err: boom}},
+		"list after append": {&staleListStore{RootKeyStore: f.store, laterErr: boom}, f.cps},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
