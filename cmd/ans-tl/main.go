@@ -120,8 +120,9 @@ func run(cfgPath string) error {
 	// signed with it. Refuses to start when the latest checkpoint was
 	// signed by a key whose line was never recorded.
 	cpStore := sqlitetl.NewCheckpointStore(db)
+	rootKeyStore := sqlitetl.NewRootKeyStore(db)
 	rootKeys, err := service.EnsureRootKeys(
-		ctx, sqlitetl.NewRootKeyStore(db), cpStore, cfg.Merkle.Origin, signingPubECDSA, logger,
+		ctx, rootKeyStore, cpStore, cfg.Merkle.Origin, signingPubECDSA, logger,
 	)
 	if err != nil {
 		return fmt.Errorf("root keys: %w", err)
@@ -268,7 +269,7 @@ func run(cfgPath string) error {
 
 	h := handler.NewHandlers(
 		logSvc, badgeSvc, identityBadgeSvc, receiptSvc, statusTokenSvc,
-		checkpointSvc, schemaSvc, rootKeys.Body,
+		checkpointSvc, schemaSvc, service.NewRootKeyService(rootKeyStore),
 	).WithLogger(logger)
 	h.Mount(r, lg.DataDir())
 

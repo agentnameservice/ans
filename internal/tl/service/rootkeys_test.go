@@ -97,6 +97,16 @@ func (f *rootKeysFixture) storeCheckpoint(t *testing.T, treeSize uint64, note st
 	}
 }
 
+// body returns the /root-keys body as the handler serves it.
+func (f *rootKeysFixture) body(t *testing.T) []byte {
+	t.Helper()
+	body, err := NewRootKeyService(f.store).Body(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
 func (f *rootKeysFixture) ensure(t *testing.T, pub *ecdsa.PublicKey) (*RootKeySet, error) {
 	t.Helper()
 	return EnsureRootKeys(context.Background(), f.store, f.cps, rootKeysOrigin, pub, f.logger)
@@ -111,8 +121,8 @@ func TestEnsureRootKeys_NewLogPublishesCurrentKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureRootKeys: %v", err)
 	}
-	if want := verificationLine(t, rootKeysOrigin, &a.PublicKey) + "\n"; string(set.Body) != want {
-		t.Fatalf("body = %q, want %q", set.Body, want)
+	if got, want := f.body(t), verificationLine(t, rootKeysOrigin, &a.PublicKey)+"\n"; string(got) != want {
+		t.Fatalf("body = %q, want %q", got, want)
 	}
 	if len(set.Keys) != 1 || !set.Keys[keyHashHex(t, &a.PublicKey)].Equal(&a.PublicKey) {
 		t.Fatalf("keys = %v, want only the current key", set.Keys)
@@ -124,17 +134,16 @@ func TestEnsureRootKeys_RestartWithSameKeyKeepsBody(t *testing.T) {
 	f := newRootKeysFixture(t)
 	a := newRootKeyKey(t)
 
-	first, err := f.ensure(t, &a.PublicKey)
-	if err != nil {
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
 		t.Fatal(err)
 	}
+	first := f.body(t)
 	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
-	second, err := f.ensure(t, &a.PublicKey)
-	if err != nil {
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	if string(second.Body) != string(first.Body) {
-		t.Fatalf("restart body = %q, want %q", second.Body, first.Body)
+	if second := f.body(t); string(second) != string(first) {
+		t.Fatalf("restart body = %q, want %q", second, first)
 	}
 }
 
@@ -145,19 +154,19 @@ func TestEnsureRootKeys_KeyChangeRetainsPreviousLine(t *testing.T) {
 	f := newRootKeysFixture(t)
 	a, b := newRootKeyKey(t), newRootKeyKey(t)
 
-	before, err := f.ensure(t, &a.PublicKey)
-	if err != nil {
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
 		t.Fatal(err)
 	}
+	before := f.body(t)
 	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
 
 	after, err := f.ensure(t, &b.PublicKey)
 	if err != nil {
 		t.Fatalf("EnsureRootKeys after key change: %v", err)
 	}
-	want := string(before.Body) + verificationLine(t, rootKeysOrigin, &b.PublicKey) + "\n"
-	if string(after.Body) != want {
-		t.Fatalf("body = %q, want %q", after.Body, want)
+	want := string(before) + verificationLine(t, rootKeysOrigin, &b.PublicKey) + "\n"
+	if got := f.body(t); string(got) != want {
+		t.Fatalf("body = %q, want %q", got, want)
 	}
 	if len(after.Keys) != 2 ||
 		!after.Keys[keyHashHex(t, &a.PublicKey)].Equal(&a.PublicKey) ||
@@ -167,7 +176,7 @@ func TestEnsureRootKeys_KeyChangeRetainsPreviousLine(t *testing.T) {
 
 	// The served body is everything a verifier needs: a checkpoint
 	// signed by the old key verifies against it.
-	parsed := keysFromBody(t, after.Body)
+	parsed := keysFromBody(t, f.body(t))
 	if _, err := lognote.VerifyCheckpointNote([]byte(signedCheckpoint(t, rootKeysOrigin, 1, a)), parsed); err != nil {
 		t.Fatalf("checkpoint signed by the previous key: %v", err)
 	}
@@ -176,12 +185,11 @@ func TestEnsureRootKeys_KeyChangeRetainsPreviousLine(t *testing.T) {
 	}
 
 	// Moving back to the first key adds nothing.
-	again, err := f.ensure(t, &a.PublicKey)
-	if err != nil {
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
 		t.Fatal(err)
 	}
-	if string(again.Body) != want {
-		t.Fatalf("body after returning to the first key = %q, want %q", again.Body, want)
+	if got := f.body(t); string(got) != want {
+		t.Fatalf("body after returning to the first key = %q, want %q", got, want)
 	}
 }
 
@@ -216,12 +224,11 @@ func TestEnsureRootKeys_UpgradeSeedsCurrentKey(t *testing.T) {
 	a := newRootKeyKey(t)
 	f.storeCheckpoint(t, 3, signedCheckpoint(t, rootKeysOrigin, 3, a))
 
-	set, err := f.ensure(t, &a.PublicKey)
-	if err != nil {
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
 		t.Fatalf("EnsureRootKeys: %v", err)
 	}
-	if strings.Count(string(set.Body), "\n") != 1 {
-		t.Fatalf("body = %q, want one line", set.Body)
+	if got := f.body(t); strings.Count(string(got), "\n") != 1 {
+		t.Fatalf("body = %q, want one line", got)
 	}
 }
 
@@ -335,6 +342,19 @@ func TestEnsureRootKeys_InvalidCurrentKey(t *testing.T) {
 	f := newRootKeysFixture(t)
 	if _, err := f.ensure(t, &ecdsa.PublicKey{}); err == nil {
 		t.Fatal("EnsureRootKeys accepted a key that cannot be encoded")
+	}
+}
+
+type failingRootKeyLister struct{}
+
+func (failingRootKeyLister) List(context.Context) ([]sqlitetl.RootKeyRecord, error) {
+	return nil, errors.New("store unavailable")
+}
+
+func TestRootKeyService_BodyStoreError(t *testing.T) {
+	t.Parallel()
+	if _, err := NewRootKeyService(failingRootKeyLister{}).Body(context.Background()); err == nil {
+		t.Fatal("Body returned no error when the store failed")
 	}
 }
 

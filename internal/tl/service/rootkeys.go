@@ -27,18 +27,19 @@ var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an 
 // the key the line carries.
 var ErrRootKeyRecord = errors.New("tl: stored root key does not match this log")
 
-// RootKeySet is the verification line set the TL serves on /root-keys.
+// RootKeySet is the verification key set recorded at startup.
 type RootKeySet struct {
-	// Body is the /root-keys response: every published line, oldest
-	// first, each terminated by "\n".
-	Body []byte
 	// Keys maps the 8-char hex keyhash of every published line to its
 	// key, for verifying anything the TL has signed with any of them.
 	Keys map[string]*ecdsa.PublicKey
 }
 
-type rootKeyStore interface {
+type rootKeyLister interface {
 	List(ctx context.Context) ([]sqlitetl.RootKeyRecord, error)
+}
+
+type rootKeyStore interface {
+	rootKeyLister
 	AppendIfAbsent(ctx context.Context, origin, keyHash, line string) (bool, error)
 }
 
@@ -46,9 +47,37 @@ type latestCheckpointReader interface {
 	Latest(ctx context.Context) (*sqlitetl.CheckpointRecord, error)
 }
 
+// RootKeyService serves the /root-keys body from the stored lines.
+type RootKeyService struct {
+	store rootKeyLister
+}
+
+// NewRootKeyService returns a RootKeyService that reads store.
+func NewRootKeyService(store rootKeyLister) *RootKeyService {
+	return &RootKeyService{store: store}
+}
+
+// Body returns every published verification line in publication order,
+// oldest first, each terminated by "\n". It reads the store on every
+// call, so a line another instance records shows up without a restart.
+func (s *RootKeyService) Body(ctx context.Context) ([]byte, error) {
+	records, err := s.store.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("tl: list root keys: %w", err)
+	}
+	var body strings.Builder
+	for _, r := range records {
+		body.WriteString(r.Line)
+		body.WriteByte('\n')
+	}
+	return []byte(body.String()), nil
+}
+
 // EnsureRootKeys records the current signing key's verification line and
-// returns every line the TL has published (ANS-4 section 5.1: a TL MAY
-// add a key and MUST retain every previously published line).
+// returns the keys of every line the TL has published (ANS-4 section
+// 5.1: a TL MAY add a key and MUST retain every previously published
+// line). Registration is idempotent: the same line again is a no-op, and
+// a different line under a published keyhash is an error.
 //
 // Before appending, it checks the stored lines against origin and the
 // latest stored checkpoint's signature keyhashes against the stored
@@ -103,14 +132,9 @@ func EnsureRootKeys(
 			Msg("published TL verification line")
 	}
 
-	var body strings.Builder
-	for _, r := range records {
-		body.WriteString(r.Line)
-		body.WriteByte('\n')
-	}
 	logger.Info().Str("keyHash", currentHash).Int("publishedLines", len(records)).
 		Msg("root keys ready")
-	return &RootKeySet{Body: []byte(body.String()), Keys: keys}, nil
+	return &RootKeySet{Keys: keys}, nil
 }
 
 // keysFromRecords parses every stored line and checks that it names

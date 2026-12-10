@@ -55,20 +55,13 @@ type Handlers struct {
 	statusToken   *service.StatusTokenService // nil if status tokens are disabled
 	checkpoint    *service.CheckpointService
 	schema        *service.SchemaService
-	// rootKeysBody is the pre-rendered text/plain body for the
-	// /root-keys endpoint — one verification line per key the TL has
-	// published, oldest first.
-	// Pre-rendering at startup keeps the handler allocation-free on
-	// the hot path and avoids exposing the raw key material to a
-	// request-scoped encoder.
-	rootKeysBody []byte
+	rootKeys      *service.RootKeyService
 }
 
 // NewHandlers constructs a Handlers group.
 //
-// rootKeysBody is the text/plain response body served at
-// /root-keys — one sumdb-note verification line per published key,
-// each terminated by '\n' (see service.EnsureRootKeys).
+// rootKeys serves /root-keys from the stored verification lines on
+// every request (see service.RootKeyService).
 //
 // statusToken may be nil; when it is, the /status-token route
 // returns 501 Not Implemented (mirroring reference swagger §305).
@@ -80,7 +73,7 @@ func NewHandlers(
 	statusToken *service.StatusTokenService,
 	checkpoint *service.CheckpointService,
 	schema *service.SchemaService,
-	rootKeysBody []byte,
+	rootKeys *service.RootKeyService,
 ) *Handlers {
 	return &Handlers{
 		responder:     newResponder(zerolog.Nop()),
@@ -91,7 +84,7 @@ func NewHandlers(
 		statusToken:   statusToken,
 		checkpoint:    checkpoint,
 		schema:        schema,
-		rootKeysBody:  rootKeysBody,
+		rootKeys:      rootKeys,
 	}
 }
 
@@ -579,15 +572,21 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 // removes one, so receipts and checkpoints signed by a previous key
 // still verify. The 4-byte keyhash embedded in each line gives
 // verifiers an O(1) `kid`-to-key lookup against COSE receipts and
-// checkpoint signatures. (See service.EnsureRootKeys, which records
-// the lines and renders the body at startup.)
-func (h *Handlers) GetRootKeys(w http.ResponseWriter, _ *http.Request) {
+// checkpoint signatures. The lines are read from the store on every
+// request (service.EnsureRootKeys records them at startup), so a line
+// recorded by another instance is served without a restart.
+func (h *Handlers) GetRootKeys(w http.ResponseWriter, r *http.Request) {
+	body, err := h.rootKeys.Body(r.Context())
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(h.rootKeysBody)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	// Operator-owned PEM-encoded root public keys, served as text/plain; no user input, not HTML.
-	_, _ = w.Write(h.rootKeysBody)
+	_, _ = w.Write(body)
 }
 
 // GetCheckpointJSON handles GET /v1/log/checkpoint — the
