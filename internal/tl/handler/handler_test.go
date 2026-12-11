@@ -17,11 +17,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog"
 
 	"github.com/agentnameservice/ans/internal/adapter/keymanager"
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
@@ -754,9 +756,9 @@ func TestGetRootKeys(t *testing.T) {
 		t.Errorf("content-type: got %q want text/plain", ct)
 	}
 	body := rec.Body.String()
-	// Body format matches production TL /root-keys: exactly one
-	// `<origin>+<keyhash>+<base64(0x02 || SPKI)>` line — the single
-	// TL signing key — terminated with \n.
+	// The testbed has published only its signing key, so the body is
+	// one `<origin>+<keyhash>+<base64(0x02 || SPKI)>` line terminated
+	// with \n.
 	lines := strings.Split(strings.TrimSpace(body), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("line count: got %d want 1; body=%q", len(lines), body)
@@ -773,6 +775,72 @@ func TestGetRootKeys(t *testing.T) {
 	}
 	if !strings.Contains(body, tb.signPubLine) {
 		t.Error("signing verification line missing from root-keys body")
+	}
+}
+
+// /root-keys reads the stored lines on every request: a line recorded
+// after the handler started is served without a restart, after the
+// earlier lines, which stay byte for byte.
+func TestGetRootKeys_ServesLineRecordedAfterStart(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlitetl.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := sqlitetl.NewRootKeyStore(db)
+
+	a, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EnsureRootKeys(ctx, store, sqlitetl.NewCheckpointStore(db),
+		"ans-test", &a.PublicKey, zerolog.Nop()); err != nil {
+		t.Fatal(err)
+	}
+	h := handler.NewHandlers(nil, nil, nil, nil, nil, nil, nil, service.NewRootKeyService(store))
+	r := chi.NewRouter()
+	h.Mount(r, t.TempDir())
+
+	get := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/root-keys", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: got %d want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(rec.Body.Len()) {
+			t.Fatalf("Content-Length: got %s want %d", got, rec.Body.Len())
+		}
+		return rec.Body.String()
+	}
+
+	lineA, err := anscrypto.PublicKeyToVerificationLine("ans-test", &a.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := get()
+	if before != lineA+"\n" {
+		t.Fatalf("body before: got %q want %q", before, lineA+"\n")
+	}
+
+	lineB, err := anscrypto.PublicKeyToVerificationLine("ans-test", &b.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashB, err := anscrypto.SPKIKeyIDHex4(&b.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendIfAbsent(ctx, "ans-test", hashB, lineB); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := get(), before+lineB+"\n"; got != want {
+		t.Fatalf("body after: got %q want %q", got, want)
 	}
 }
 
@@ -859,7 +927,14 @@ func newTLTestbed(t *testing.T) *tlTestbed {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootKeysBody := []byte(signLine + "\n")
+	rootKeyStore := sqlitetl.NewRootKeyStore(db)
+	signHash, err := anscrypto.SPKIKeyIDHex4(signECDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootKeyStore.AppendIfAbsent(context.Background(), "ans-test", signHash, signLine); err != nil {
+		t.Fatal(err)
+	}
 	_ = signPEM // retained for the offline-verifier assertions below
 
 	// 4. Producer key — register one that signs events.
@@ -917,7 +992,7 @@ func newTLTestbed(t *testing.T) *tlTestbed {
 	r := chi.NewRouter()
 	h := handler.NewHandlers(
 		logSvc, badgeSvc, identityBadgeSvc, receiptSvc, statusSvc,
-		checkpointSvc, schemaSvc, rootKeysBody,
+		checkpointSvc, schemaSvc, service.NewRootKeyService(rootKeyStore),
 	)
 	h.Mount(r, lg.DataDir())
 

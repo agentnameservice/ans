@@ -90,8 +90,8 @@ func run(cfgPath string) error {
 	// Single-key TL signing — one ECDSA P-256 key drives every
 	// outbound signature: primary C2SP checkpoint line, JWS additional
 	// signer, outer envelope attestation JWS, SCITT receipts, and
-	// status tokens. Matches the reference TL's deployed topology
-	// (production `/root-keys` advertises exactly one key).
+	// status tokens. `/root-keys` also keeps the line of every key
+	// this TL signed with before (ANS-4 section 5.1).
 	km, err := buildKeyManager(ctx, cfg.Keys, logger)
 	if err != nil {
 		return fmt.Errorf("key manager: %w", err)
@@ -115,6 +115,18 @@ func run(cfgPath string) error {
 		Str("keyId", signingKeyID).
 		Str("fingerprint", keymanager.KeyFingerprint(signingPub)).
 		Msg("TL signing key ready")
+
+	// Record the signing key's /root-keys line before anything is
+	// signed with it. Refuses to start when the latest checkpoint was
+	// signed by a key whose line was never recorded.
+	cpStore := sqlitetl.NewCheckpointStore(db)
+	rootKeyStore := sqlitetl.NewRootKeyStore(db)
+	rootKeys, err := service.EnsureRootKeys(
+		ctx, rootKeyStore, cpStore, cfg.Merkle.Origin, signingPubECDSA, logger,
+	)
+	if err != nil {
+		return fmt.Errorf("root keys: %w", err)
+	}
 
 	// Primary C2SP checkpoint signer — produces the `— <origin> <base64>`
 	// line every checkpoint carries. Raw ECDSA signature over the note
@@ -156,7 +168,6 @@ func run(cfgPath string) error {
 
 	logger.Info().Str("path", lg.DataDir()).Msg("TL single-writer lock acquired")
 	eventStore := sqlitetl.NewEventStore(db)
-	cpStore := sqlitetl.NewCheckpointStore(db)
 	receiptStore := sqlitetl.NewReceiptStore(db)
 
 	// Producer-key trust store — Stage 4 switched the authoritative
@@ -239,21 +250,6 @@ func run(cfgPath string) error {
 		_, _ = w.Write([]byte(`{"status":"ready"}`))
 	})
 
-	// Pre-render the /root-keys body once at startup in the
-	// sumdb-note-style verification-key format the reference TL emits:
-	//
-	//     <origin>+<keyhash-hex>+<base64(0x02 || SPKI-DER)>\n
-	//
-	// Single-key topology — exactly one line, matching production
-	// `/root-keys`. Verifiers use the 4-byte keyhash as an O(1)
-	// `kid`-to-key lookup on COSE receipts and checkpoint signature
-	// lines.
-	signingLine, err := anscrypto.PublicKeyToVerificationLine(cfg.Merkle.Origin, signingPubECDSA)
-	if err != nil {
-		return fmt.Errorf("encode signing key: %w", err)
-	}
-	rootKeysBody := []byte(signingLine + "\n")
-
 	// Base64-encoded PEM of the signing key's SPKI for the checkpoint
 	// response's `publicKeyPem` field. Production emits the PEM
 	// wrapped in base64; match exactly.
@@ -264,7 +260,8 @@ func run(cfgPath string) error {
 	signingPEMBase64 := base64.StdEncoding.EncodeToString([]byte(signingPEM))
 
 	checkpointSvc := service.NewCheckpointService(cpStore).
-		WithVerifiers(signingPubECDSA, signingPEMBase64)
+		WithVerifiers(signingPubECDSA, signingPEMBase64).
+		WithVerificationKeys(rootKeys.Keys)
 	schemaSvc, err := service.NewSchemaService()
 	if err != nil {
 		return fmt.Errorf("schema service: %w", err)
@@ -272,7 +269,7 @@ func run(cfgPath string) error {
 
 	h := handler.NewHandlers(
 		logSvc, badgeSvc, identityBadgeSvc, receiptSvc, statusTokenSvc,
-		checkpointSvc, schemaSvc, rootKeysBody,
+		checkpointSvc, schemaSvc, service.NewRootKeyService(rootKeyStore),
 	).WithLogger(logger)
 	h.Mount(r, lg.DataDir())
 

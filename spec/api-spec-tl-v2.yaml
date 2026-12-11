@@ -690,10 +690,11 @@ paths:
   /root-keys:
     get:
       tags: [Tlog Tiles]
-      summary: Active TL verification keys
+      summary: TL verification keys, current and previous
       description: |
-        Returns the active verifier keys for the log in the
-        sumdb-note verification format — one key per line:
+        Returns every verifier key the log has published, in the
+        sumdb-note verification format — one key per line, oldest
+        first:
 
             <origin>+<keyhash-hex>+<base64(0x02 || SPKI-DER)>\n
 
@@ -701,6 +702,11 @@ paths:
         as a zero-padded 8-char hex string. This matches the `kid`
         field in each receipt's COSE protected header, enabling
         O(1) kid-to-key lookup during verification.
+
+        The line set is append-only (ANS-4 §5.1). A key change adds
+        a line; earlier lines stay so that receipts, checkpoints,
+        and status tokens signed with an earlier key still verify.
+        The log signs new artifacts with the most recent key only.
       operationId: getRootKeys
       responses:
         '200':

@@ -55,20 +55,13 @@ type Handlers struct {
 	statusToken   *service.StatusTokenService // nil if status tokens are disabled
 	checkpoint    *service.CheckpointService
 	schema        *service.SchemaService
-	// rootKeysBody is the pre-rendered text/plain body for the
-	// /root-keys endpoint — one verification-line per
-	// active TL verifier, in the order the operator wired them.
-	// Pre-rendering at startup keeps the handler allocation-free on
-	// the hot path and avoids exposing the raw key material to a
-	// request-scoped encoder.
-	rootKeysBody []byte
+	rootKeys      *service.RootKeyService
 }
 
 // NewHandlers constructs a Handlers group.
 //
-// rootKeysBody is the text/plain response body served at
-// /root-keys — typically one sumdb-note verification line
-// per verifier key concatenated with '\n'.
+// rootKeys serves /root-keys from the stored verification lines on
+// every request (see service.RootKeyService).
 //
 // statusToken may be nil; when it is, the /status-token route
 // returns 501 Not Implemented (mirroring reference swagger §305).
@@ -80,7 +73,7 @@ func NewHandlers(
 	statusToken *service.StatusTokenService,
 	checkpoint *service.CheckpointService,
 	schema *service.SchemaService,
-	rootKeysBody []byte,
+	rootKeys *service.RootKeyService,
 ) *Handlers {
 	return &Handlers{
 		responder:     newResponder(zerolog.Nop()),
@@ -91,7 +84,7 @@ func NewHandlers(
 		statusToken:   statusToken,
 		checkpoint:    checkpoint,
 		schema:        schema,
-		rootKeysBody:  rootKeysBody,
+		rootKeys:      rootKeys,
 	}
 }
 
@@ -160,7 +153,7 @@ func (h *Handlers) Mount(r chi.Router, tileRoot string) {
 	//   /tile/entries/<index>[.p/<w>]  → <tileRoot>/tile/entries/<index>[.p/<w>]
 	//
 	// /root-keys is a handler (not a file) because it's rendered
-	// fresh at startup from the KeyManager's public keys.
+	// at startup from the recorded verification lines.
 	r.Get("/root-keys", h.GetRootKeys)
 	tileFS := http.FileServer(http.Dir(tileRoot))
 	r.Method(http.MethodGet, "/checkpoint", tileFS)
@@ -566,26 +559,34 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 
 // GetRootKeys handles GET /root-keys.
 //
-// Returns the active TL verifier public keys in sumdb-note
-// verification-line format — one line per key:
+// Returns every TL verification key the log has published, current
+// and previous, in sumdb-note verification-line format — one line per
+// key, oldest first:
 //
 //	<origin>+<keyhash-hex>+<base64(0x02 || SPKI-DER)>\n
 //
 // served as text/plain. Matches the reference TL's
 // `GetRootVerificationKeys` controller shape. Verifiers call this
-// once at session start and cache the result; rotation is expressed
-// by adding a new line while the old one is still trusted, not by
-// mutating the response. The 4-byte keyhash embedded in each line
-// gives verifiers an O(1) `kid`-to-key lookup against COSE receipts
-// and checkpoint signatures. (See cmd/ans-tl/main.go where the body
-// is pre-rendered at startup.)
-func (h *Handlers) GetRootKeys(w http.ResponseWriter, _ *http.Request) {
+// once at session start and cache the result. The line set is
+// append-only (ANS-4 section 5.1): a key change adds a line and never
+// removes one, so receipts and checkpoints signed by a previous key
+// still verify. The 4-byte keyhash embedded in each line gives
+// verifiers an O(1) `kid`-to-key lookup against COSE receipts and
+// checkpoint signatures. The lines are read from the store on every
+// request (service.EnsureRootKeys records them at startup), so a line
+// recorded by another instance is served without a restart.
+func (h *Handlers) GetRootKeys(w http.ResponseWriter, r *http.Request) {
+	body, err := h.rootKeys.Body(r.Context())
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(h.rootKeysBody)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	// Operator-owned PEM-encoded root public keys, served as text/plain; no user input, not HTML.
-	_, _ = w.Write(h.rootKeysBody)
+	_, _ = w.Write(body)
 }
 
 // GetCheckpointJSON handles GET /v1/log/checkpoint — the
