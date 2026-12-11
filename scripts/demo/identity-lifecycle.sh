@@ -108,9 +108,9 @@ distinguished_name = req_dn
 req_extensions     = v3_req
 prompt             = no
 [req_dn]
-CN = $ans_name
+CN = $host
 [v3_req]
-subjectAltName = URI:$ans_name
+subjectAltName = DNS:$host,URI:$ans_name
 CNF
   openssl ecparam -name prime256v1 -genkey -noout -out "$csr_dir/key.pem" 2>/dev/null
   openssl req -new -key "$csr_dir/key.pem" -config "$csr_dir/openssl.cnf" -out "$csr_dir/csr.pem" 2>/dev/null
