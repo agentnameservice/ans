@@ -8,23 +8,21 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
-func revocationCertsCovered(revoked, current []*domain.StoredCertificate) bool {
-	for _, c := range current {
-		if c.Status != domain.CertStatusValid {
-			continue
+func (s *RegistrationService) signRevocation(ctx context.Context, reg *domain.AgentRegistration,
+	certs []*domain.StoredCertificate, in RevokeInput, now time.Time,
+) ([]byte, error) {
+	if isV1Lane(in.SchemaVersion) {
+		inner, err := s.buildAgentRevokedV1Event(reg, certs, in.Reason, now)
+		if err != nil || s.outbox == nil {
+			return nil, err
 		}
-		found := false
-		for _, prior := range revoked {
-			if prior.Status == domain.CertStatusValid && prior.InternalID == c.InternalID && prior.CertificatePEM == c.CertificatePEM {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
+		return s.signAndMarshalPayloadV1(ctx, inner, now)
 	}
-	return true
+	inner, err := s.buildAgentRevokedV2Event(reg, certs, in.Reason, now)
+	if err != nil || s.outbox == nil {
+		return nil, err
+	}
+	return s.signAndMarshalPayload(ctx, inner, now)
 }
 
 // cancelAgentModifications runs only within the revocation transaction. Provider

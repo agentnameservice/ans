@@ -2,33 +2,12 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
-	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
-
-// V1 events coexist with V2 events on the RA→TL path: the outbox row
-// carries a `schemaVersion` column ("V1" or "V2"), the worker routes
-// on it, and the TL dispatches to the V1 or V2 ingest lane. These
-// helpers are the V1 mirror of baseInnerEvent + signAndMarshalPayload
-// + enqueueTLEvent in this package.
-//
-// Two things differ from the V2 helpers:
-//
-//   1. The inner event is `eventv1.Event` (different enum, different
-//      attestations shape — singleton `identityCert`/`serverCert` +
-//      rotation arrays `validIdentityCerts[]`, `dnsRecordsProvisioned`
-//      as `map[string]string`).
-//   2. The outbox row is stamped with `eventv1.SchemaVersion` so the
-//      worker POSTs to `/v1/internal/agents/event` on the TL.
-//
-// Everything else — producer signing, JCS canonicalization, retry
-// invariants — is identical, so we reuse `signDetachedJWS` and the
-// same `OutboxPayload` shape.
 
 // baseInnerV1Event mirrors baseInnerEvent for the V1 schema: same
 // identity + timestamps, different inner-event type.
@@ -54,14 +33,6 @@ func (s *RegistrationService) baseInnerV1Event(
 	}
 }
 
-// signAndMarshalPayloadV1 is the V1 mirror of signAndMarshalPayload:
-// JCS-canonicalize the V1 inner event, sign with the RA's producer
-// key, and marshal the {innerEventCanonical, producerSignature} pair
-// into the outbox-row payload.
-//
-// Same replay invariant applies: retries by the worker MUST send
-// these exact bytes verbatim, so the signature is computed once here
-// and persisted.
 func (s *RegistrationService) signAndMarshalPayloadV1(
 	ctx context.Context, inner *eventv1.Event, now time.Time,
 ) ([]byte, error) {
@@ -69,45 +40,7 @@ func (s *RegistrationService) signAndMarshalPayloadV1(
 	if err != nil {
 		return nil, fmt.Errorf("canonicalize V1 inner event: %w", err)
 	}
-	var producerSig string
-	if s.signer != nil {
-		producerSig, err = anscrypto.SignDetachedJWS(
-			ctx, s.signer.KeyManager, s.signer.KeyID,
-			anscrypto.JWSProtectedHeader{
-				Typ:       "JWT",
-				Timestamp: now.Unix(),
-				RAID:      s.signer.RaID,
-			},
-			innerCanonical,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("sign V1 outbox event: %w", err)
-		}
-	}
-	return json.Marshal(OutboxPayload{
-		InnerEventCanonical: json.RawMessage(innerCanonical),
-		ProducerSignature:   producerSig,
-	})
-}
-
-// enqueueTLEventV1 is the V1 chokepoint for writing a signed event to
-// the outbox. Stamps the row with `eventv1.SchemaVersion` so the
-// worker routes to the V1 TL ingest lane.
-func (s *RegistrationService) enqueueTLEventV1(
-	ctx context.Context, eventTypeTag string,
-	reg *domain.AgentRegistration, inner *eventv1.Event, now time.Time,
-) error {
-	if s.outbox == nil {
-		return nil
-	}
-	payload, err := s.signAndMarshalPayloadV1(ctx, inner, now)
-	if err != nil {
-		return err
-	}
-	if _, err := s.outbox.Enqueue(ctx, eventTypeTag, reg.AgentID, eventv1.SchemaVersion, payload, now); err != nil {
-		return err
-	}
-	return nil
+	return s.signedOutboxPayload(ctx, innerCanonical, now)
 }
 
 // v1RevokedCertList maps domain StoredCertificate → V1 rotation-array
@@ -167,7 +100,7 @@ func v1RevokedCertList(certs []*domain.StoredCertificate) ([]eventv1.Certificate
 // reads so V1 and V2 emits describe the same underlying agent
 // state, just in different envelope shapes.
 func (s *RegistrationService) buildAgentRegisteredV1Event(
-	ctx context.Context, reg *domain.AgentRegistration,
+	reg *domain.AgentRegistration, certs certificateSet,
 	expected []domain.ExpectedDNSRecord, now time.Time,
 ) (*eventv1.Event, error) {
 	inner := s.baseInnerV1Event(reg, eventv1.TypeAgentRegistered, now)
@@ -189,11 +122,7 @@ func (s *RegistrationService) buildAgentRegisteredV1Event(
 	// Keep valid overlap, or the last-expiring certificate as lapse evidence.
 	// The singleton is the primary fingerprint; the legacy rotation array
 	// carries its original notAfter so an expired family remains expired.
-	identityCerts, err := s.certs.FindIdentityCertificatesByAgent(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	identityCerts = attestedIdentityCerts(identityCerts, now)
+	identityCerts := attestedIdentityCerts(certs.identity, now)
 	var primaryIdentity *eventv1.CertificateInfo
 	validIdentity := make([]eventv1.CertificateInfoExtended, 0, len(identityCerts))
 	for _, c := range identityCerts {
@@ -214,17 +143,9 @@ func (s *RegistrationService) buildAgentRegisteredV1Event(
 		})
 	}
 
-	// Server cert (BYOC or CSR-signed): folded into the terminal V1
-	// attestation. A transient store error must abort — this leaf is
-	// signed and appended to the append-only log, so swallowing it
-	// would emit a permanently wrong attestation from a recoverable
-	// fault.
 	var primaryServer *eventv1.CertificateInfo
 	var validServer []eventv1.CertificateInfoExtended
-	serverCerts, berr := s.attestedServerCerts(ctx, reg.AgentID, now)
-	if berr != nil {
-		return nil, berr
-	}
+	serverCerts := serverCertsForAttestation(certs.server, now)
 	for _, serverCert := range serverCerts {
 		fp := "SHA256:" + serverCert.Fingerprint
 		if primaryServer == nil {
@@ -302,9 +223,8 @@ func (s *RegistrationService) buildAgentRevokedV1Event(
 	}
 
 	// BYOC server cert at time of revocation. Caller (Revoke) has
-	// already hydrated reg.ServerCert before invoking us so we can
-	// surface the cert here even though it's been marked revoked
-	// in storage by now (FindLatestValid wouldn't return it).
+	// loaded the newest server certificate, including an expired one
+	// whose TLSA record may still need to be removed.
 	var validServer []eventv1.CertificateInfoExtended
 	if reg.ServerCert != nil {
 		validServer = []eventv1.CertificateInfoExtended{{
