@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/agentnameservice/ans/compare/v0.2.1...v0.2.2) (2026-12-11)
+
+
+### Features
+
+* **ra:** add ens identity kind (ENSv2 owner proof) ([#175](https://github.com/agentnameservice/ans/issues/175)) ([e11c809](https://github.com/agentnameservice/ans/commit/e11c80949837be0ab923bbd54bcd5125bc45a2ab))
+
 ## [0.2.1](https://github.com/agentnameservice/ans/compare/v0.2.0...v0.2.1) (2026-12-03)
 
 
