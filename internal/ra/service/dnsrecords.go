@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -328,4 +330,56 @@ func setToSlice(set map[domain.DiscoveryProfile]bool) []domain.DiscoveryProfile 
 		}
 	}
 	return out
+}
+
+// dnsRecordsToRemove returns the records the operator may delete once reg
+// stops serving: reg's required records minus every record that another
+// ACTIVE or DEPRECATED registration on the same agentHost still requires
+// (ANS-3 §3: records are removed only when the last active version on the
+// host goes). Records are matched by owner name, type and value, so a
+// host-level SVCB row or a TLSA shared by a sibling version is kept while
+// a version-specific record at the same owner name (e.g. an SVCB row with
+// different SvcParams) is still listed.
+//
+// If the sibling lookup fails the list is empty rather than unfiltered:
+// telling an operator to delete a record a live version depends on is
+// worse than leaving a stale one behind.
+func (s *RegistrationService) dnsRecordsToRemove(ctx context.Context, reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
+	own := s.ComputeRequiredDNSRecords(reg)
+	if len(own) == 0 {
+		return own
+	}
+	siblings, err := s.agents.FindAllByAgentHost(ctx, reg.FQDN())
+	if err != nil {
+		s.logger.Error().Err(err).Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
+			Msg("sibling lookup failed; returning no DNS records to remove")
+		return []domain.ExpectedDNSRecord{}
+	}
+	stillNeeded := make(map[string]bool)
+	for _, sib := range siblings {
+		if sib.AgentID == reg.AgentID ||
+			(sib.Status != domain.StatusActive && sib.Status != domain.StatusDeprecated) {
+			continue
+		}
+		if len(sib.Endpoints) == 0 {
+			if eps, err := s.endpoints.FindByAgentID(ctx, sib.AgentID); err == nil && eps != nil {
+				sib.Endpoints = eps.Endpoints
+			}
+		}
+		s.hydrateServerCert(ctx, sib)
+		for _, r := range s.ComputeRequiredDNSRecords(sib) {
+			stillNeeded[recordKey(r)] = true
+		}
+	}
+	removable := make([]domain.ExpectedDNSRecord, 0, len(own))
+	for _, r := range own {
+		if !stillNeeded[recordKey(r)] {
+			removable = append(removable, r)
+		}
+	}
+	if kept := len(own) - len(removable); kept > 0 {
+		s.logger.Info().Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).Int("kept", kept).
+			Msg("DNS records still required by another active version on the host omitted from removal list")
+	}
+	return removable
 }
