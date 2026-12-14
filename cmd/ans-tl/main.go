@@ -193,6 +193,7 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("receipt generator: %w", err)
 	}
+	// Each leaf's receipt is signed once and then served from the store.
 	receiptSvc := service.NewReceiptService(logSvc, receiptStore, receiptGen)
 
 	statusTokenGen, err := receipt.NewKeyManagerStatusTokenGenerator(
@@ -201,7 +202,19 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("status-token generator: %w", err)
 	}
-	statusTokenSvc := service.NewStatusTokenService(logSvc, statusTokenGen)
+	statusTokenOpts := []service.StatusTokenServiceOption{service.WithStatusTokenLogger(logger)}
+	if !cfg.StatusToken.DisableCache {
+		// Reuse signed tokens for an unchanged (agent, event, status) so
+		// request volume cannot drive signing volume.
+		statusTokenOpts = append(statusTokenOpts, service.WithStatusTokenReuse(
+			service.NewMemoryStatusTokenCache(cfg.StatusToken.CacheEntries), cfg.StatusToken.ReuseWindow))
+	}
+	statusTokenSvc := service.NewStatusTokenService(logSvc, statusTokenGen, statusTokenOpts...)
+	logger.Info().
+		Bool("cache", !cfg.StatusToken.DisableCache).
+		Dur("reuseWindow", cfg.StatusToken.ReuseWindow).
+		Int("cacheEntries", cfg.StatusToken.CacheEntries).
+		Msg("TL status-token reuse configured")
 	logger.Info().
 		Str("keyId", signingKeyID).
 		Dur("ttl", cfg.StatusToken.TTL).

@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
+
+	"golang.org/x/sync/singleflight"
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	"github.com/agentnameservice/ans/internal/tl/receipt"
@@ -44,14 +47,17 @@ type Receipt struct {
 // bytes of the target event as the attached COSE payload. Signed by
 // the TL's receipt-signing key (ECDSA P-256 / ES256).
 //
-// Receipts are cached in `tl_receipts` keyed by `(leaf_index,
-// tree_size)` — a new checkpoint advances tree_size, which
-// invalidates old receipts' usability as "current" but keeps them
-// valid as historical receipts against their original tree size.
+// Each leaf is signed once: the first request after a signed checkpoint
+// covers the leaf mints a receipt against that checkpoint and stores it in
+// `tl_receipts`; every later request returns the stored bytes. A receipt
+// for (leaf, T) remains a valid inclusion proof against checkpoint T as
+// the tree grows (ANS-4 §5.2), so anonymous receipt traffic never drives
+// signing beyond one signature per event.
 type ReceiptService struct {
 	log       *LogService
 	receipts  *sqlitetl.ReceiptStore
 	generator receipt.Generator
+	inflight  singleflight.Group
 }
 
 // NewReceiptService constructs a ReceiptService.
@@ -64,8 +70,7 @@ func NewReceiptService(log *LogService, receipts *sqlitetl.ReceiptStore, generat
 }
 
 // ForAgent returns a receipt for the most recent event of an agent.
-// Uses the cache if a receipt exists for the current (leafIndex,
-// treeSize) pair; otherwise builds a new one, caches, and returns.
+// Returns the leaf's stored receipt, minting and storing it on first use.
 func (s *ReceiptService) ForAgent(ctx context.Context, agentID string) (*Receipt, error) {
 	rec, err := s.log.LatestEventByAgent(ctx, agentID)
 	if err != nil {
@@ -96,6 +101,41 @@ func (s *ReceiptService) ForLeafIndex(ctx context.Context, idx uint64) (*Receipt
 }
 
 func (s *ReceiptService) buildOrFetch(ctx context.Context, rec *sqlitetl.EventRecord) (*Receipt, error) {
+	if stored, err := s.stored(ctx, rec.LeafIndex); err != nil || stored != nil {
+		return stored, err
+	}
+	// Concurrent first requests for a leaf share one signature.
+	v, err, _ := s.inflight.Do(strconv.FormatUint(rec.LeafIndex, 10), func() (any, error) {
+		if stored, err := s.stored(ctx, rec.LeafIndex); err != nil || stored != nil {
+			return stored, err
+		}
+		return s.mint(ctx, rec)
+	})
+	if err != nil {
+		return nil, err
+	}
+	r, ok := v.(*Receipt)
+	if !ok { // NOTE: unreachable; the singleflight func only returns *Receipt
+		return nil, errors.New("receipt: unexpected value")
+	}
+	return r, nil
+}
+
+// stored returns the leaf's stored receipt, or (nil, nil) if none exists.
+func (s *ReceiptService) stored(ctx context.Context, leafIndex uint64) (*Receipt, error) {
+	latest, err := s.receipts.FindLatestByLeafIndex(ctx, leafIndex)
+	if err != nil {
+		return nil, fmt.Errorf("receipt: load stored receipt for leaf %d: %w", leafIndex, err)
+	}
+	if latest == nil {
+		return nil, nil //nolint:nilnil // (nil, nil) means "not minted yet"
+	}
+	return &Receipt{Bytes: latest.ReceiptBlob, ContentType: receipt.MediaType}, nil
+}
+
+// mint signs a receipt for rec against the current covering checkpoint and
+// stores it.
+func (s *ReceiptService) mint(ctx context.Context, rec *sqlitetl.EventRecord) (*Receipt, error) {
 	// Build the Merkle proof — shared with the badge handler via
 	// the BuildMerkleProof helper, so the receipt's proof is always
 	// consistent with the badge's merkleProof field.
@@ -107,18 +147,7 @@ func (s *ReceiptService) buildOrFetch(ctx context.Context, rec *sqlitetl.EventRe
 		return nil, err
 	}
 
-	// Cache lookup by (leafIndex, treeSize) — the table's UNIQUE key.
-	// If a receipt was already minted for this exact pair it's
-	// byte-identical payload-wise (same event bytes + same proof);
-	// the CBOR signature isn't deterministic but the receipt is still
-	// cryptographically valid.
 	treeSize := uint64(proof.TreeSize) //nolint:gosec  // int64→uint64 always safe for tree sizes
-	if cached, cerr := s.receipts.FindByLeafIndex(ctx, rec.LeafIndex, treeSize); cerr == nil && cached != nil {
-		return &Receipt{
-			Bytes:       cached.ReceiptBlob,
-			ContentType: receipt.MediaType,
-		}, nil
-	}
 
 	// Convert the JSON-friendly MerkleProof into the receipt
 	// package's byte-oriented InclusionProof. proof.RootHash is
@@ -155,8 +184,8 @@ func (s *ReceiptService) buildOrFetch(ctx context.Context, rec *sqlitetl.EventRe
 		return nil, fmt.Errorf("receipt: generate: %w", err)
 	}
 
-	// Cache best-effort — failure here doesn't prevent returning the
-	// receipt we just computed. The next request will recompute. The
+	// Store best-effort: failure here doesn't prevent returning the
+	// receipt we just computed; the next request mints again. The
 	// subject column is informational: the agent id for agent leaves,
 	// the identity id for identity leaves.
 	subjectID := rec.AgentID

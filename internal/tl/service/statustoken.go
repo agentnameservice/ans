@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/agentnameservice/ans/internal/domain"
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
@@ -38,11 +41,51 @@ type StatusToken struct {
 type StatusTokenService struct {
 	log       *LogService
 	generator receipt.StatusTokenGenerator
+	logger    zerolog.Logger
+	// cache is nil (every request signs) unless WithStatusTokenReuse is set.
+	cache       StatusTokenCache
+	reuseWindow time.Duration
+	inflight    singleflight.Group
+}
+
+// StatusTokenServiceOption configures a StatusTokenService.
+type StatusTokenServiceOption func(*StatusTokenService)
+
+// WithStatusTokenReuse reuses signed tokens so that unauthenticated request
+// volume cannot drive signing volume. A cached token is served only while
+// all of the following hold:
+//   - the agent's latest event and computed status are unchanged (they are
+//     part of the cache key);
+//   - it was signed less than window ago (DefaultStatusTokenReuseWindow
+//     when window <= 0);
+//   - the current time is before the token's own signed exp. A token is
+//     never served at or past its exp, including when exp was shortened by
+//     an expiring certificate.
+//
+// Concurrent misses for the same key share one signature.
+func WithStatusTokenReuse(cache StatusTokenCache, window time.Duration) StatusTokenServiceOption {
+	return func(s *StatusTokenService) {
+		if window <= 0 {
+			window = DefaultStatusTokenReuseWindow
+		}
+		s.cache, s.reuseWindow = cache, window
+	}
+}
+
+// WithStatusTokenLogger sets the service logger (default: zerolog.Nop()).
+func WithStatusTokenLogger(logger zerolog.Logger) StatusTokenServiceOption {
+	return func(s *StatusTokenService) {
+		s.logger = logger.With().Str("component", "status-token-service").Logger()
+	}
 }
 
 // NewStatusTokenService constructs a StatusTokenService.
-func NewStatusTokenService(log *LogService, generator receipt.StatusTokenGenerator) *StatusTokenService {
-	return &StatusTokenService{log: log, generator: generator}
+func NewStatusTokenService(log *LogService, generator receipt.StatusTokenGenerator, opts ...StatusTokenServiceOption) *StatusTokenService {
+	s := &StatusTokenService{log: log, generator: generator, logger: zerolog.Nop()}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // ForAgent issues a signed status token for the agent's current
@@ -81,6 +124,65 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 		(claims.ValidUntil.IsZero() || expiry.Before(claims.ValidUntil)) {
 		claims.ValidUntil = expiry
 	}
+	if s.cache == nil {
+		return s.sign(ctx, claims)
+	}
+
+	// Cache key: any new event changes LogID; status covers time-driven
+	// transitions (e.g. ACTIVE -> DEPRECATED) on the same event.
+	key := rec.AgentID + "|" + rec.LogID + "|" + status
+	if tok, ok := s.cached(ctx, key, now); ok {
+		return tok, nil
+	}
+	v, err, _ := s.inflight.Do(key, func() (any, error) {
+		if tok, ok := s.cached(ctx, key, now); ok { // a concurrent caller just filled it
+			return tok, nil
+		}
+		tok, err := s.sign(ctx, claims)
+		if err != nil {
+			return nil, err
+		}
+		// Cache until the token's own signed EXP. Reading it back (a local
+		// verification, only on a fill) keeps the cache from ever outliving
+		// the token: EXP has one-second resolution and is computed on the
+		// generator's clock.
+		p, err := receipt.VerifyStatusToken(tok.Bytes, s.generator.PublicKey())
+		if err != nil {
+			s.logger.Error().Err(err).Str("agentId", rec.AgentID).
+				Msg("signed status token does not read back; serving it without caching")
+			return tok, nil
+		}
+		if err := s.cache.Put(ctx, key, CachedStatusToken{Bytes: tok.Bytes, IssuedAt: now, ExpiresAt: time.Unix(p.EXP, 0)}); err != nil {
+			s.logger.Warn().Err(err).Str("agentId", rec.AgentID).Msg("status-token cache put failed; token served uncached")
+		}
+		return tok, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tok, ok := v.(*StatusToken)
+	if !ok { // NOTE: unreachable; the singleflight func only returns *StatusToken
+		return nil, errors.New("status-token: unexpected cache value")
+	}
+	return tok, nil
+}
+
+// cached returns the token stored under key if it may still be served at
+// now: inside the reuse window and strictly before its signed exp. A cache
+// error is logged and treated as a miss (the token is re-signed).
+func (s *StatusTokenService) cached(ctx context.Context, key string, now time.Time) (*StatusToken, bool) {
+	e, ok, err := s.cache.Get(ctx, key)
+	if err != nil {
+		s.logger.Warn().Err(err).Str("key", key).Msg("status-token cache get failed; re-signing")
+		return nil, false
+	}
+	if !ok || !now.Before(e.ExpiresAt) || now.Sub(e.IssuedAt) >= s.reuseWindow {
+		return nil, false
+	}
+	return &StatusToken{Bytes: e.Bytes, ContentType: receipt.StatusTokenMediaType}, true
+}
+
+func (s *StatusTokenService) sign(ctx context.Context, claims *receipt.StatusTokenClaims) (*StatusToken, error) {
 	bytes, err := s.generator.GenerateStatusToken(ctx, claims)
 	if err != nil {
 		return nil, fmt.Errorf("status-token: generate: %w", err)
