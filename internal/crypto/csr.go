@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"fmt"
 	"net/url"
@@ -50,16 +51,31 @@ func ValidateIdentityCSR(csrPEM, expectedAnsName string) (*x509.CertificateReque
 			return nil, fmt.Errorf("%w: identity CSR must contain only the required DNS and URI SANs", ErrFQDNMismatch)
 		}
 	}
-	for _, r := range csr.Subject.CommonName {
-		if r > unicode.MaxASCII {
-			return nil, fmt.Errorf("%w: identity CSR common name must be ASCII", ErrFQDNMismatch)
-		}
-	}
-	if cn := csr.Subject.CommonName; cn != "" && !strings.EqualFold(cn, name.AgentHost()) {
-		return nil, fmt.Errorf("%w: identity CSR common name must match agentHost when present", ErrFQDNMismatch)
+	if err := matchIdentityCommonNames(csr.Subject, name.AgentHost()); err != nil {
+		return nil, err
 	}
 
 	return csr, nil
+}
+
+// pkix.Name.CommonName holds only the last CN, so check every subject attribute.
+func matchIdentityCommonNames(subject pkix.Name, host string) error {
+	oidCommonName := asn1.ObjectIdentifier{2, 5, 4, 3}
+	for _, attr := range subject.Names {
+		if !attr.Type.Equal(oidCommonName) {
+			continue
+		}
+		cn, ok := attr.Value.(string)
+		for _, r := range cn {
+			if r > unicode.MaxASCII {
+				return fmt.Errorf("%w: identity CSR common name must be ASCII", ErrFQDNMismatch)
+			}
+		}
+		if !ok || !strings.EqualFold(cn, host) {
+			return fmt.Errorf("%w: identity CSR common name must match agentHost when present", ErrFQDNMismatch)
+		}
+	}
+	return nil
 }
 
 // ValidateServerCSR verifies a CSR intended for server-certificate

@@ -44,13 +44,22 @@ func TestValidateIdentityCSR_OK(t *testing.T) {
 	}
 }
 
-func TestValidateIdentityCSR_RejectsAdditionalSANs(t *testing.T) {
-	t.Parallel()
-	const ans = "ans://v1.0.0.example.com"
+func signedCSRPEM(t *testing.T, tmpl *x509.CertificateRequest) string {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+}
+
+func TestValidateIdentityCSR_RejectsAdditionalSANs(t *testing.T) {
+	t.Parallel()
+	const ans = "ans://v1.0.0.example.com"
 	for _, tc := range []struct {
 		name  string
 		extra asn1.RawValue
@@ -70,16 +79,12 @@ func TestValidateIdentityCSR_RejectsAdditionalSANs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+			csrPEM := signedCSRPEM(t, &x509.CertificateRequest{
 				ExtraExtensions: []pkix.Extension{
 					{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}},
 					{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: sans},
 				},
-			}, key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+			})
 			parsed, err := anscrypto.ParseCSRPEM(csrPEM)
 			if err != nil {
 				t.Fatalf("parse CSR fixture: %v", err)
@@ -97,22 +102,37 @@ func TestValidateIdentityCSR_RejectsAdditionalSANs(t *testing.T) {
 
 func TestValidateIdentityCSR_CommonName(t *testing.T) {
 	t.Parallel()
-	const ans = "ans://v1.0.0.keys.example.com"
+	const host = "keys.example.com"
+	const ans = "ans://v1.0.0." + host
 	for _, tc := range []struct {
 		name string
-		cn   string
+		cns  []string
 		ok   bool
 	}{
-		{"absent", "", true},
-		{"matching", "keys.example.com", true},
-		{"ASCII case", "KEYS.EXAMPLE.COM", true},
-		{"different host", "other.example.com", false},
-		{"Unicode Kelvin sign", "\u212Aeys.example.com", false},
-		{"Unicode long s", "key\u017F.example.com", false},
+		{"absent", nil, true},
+		{"empty", []string{""}, false},
+		{"matching", []string{host}, true},
+		{"ASCII case", []string{"KEYS.EXAMPLE.COM"}, true},
+		{"different host", []string{"other.example.com"}, false},
+		{"matching CNs", []string{host, "KEYS.EXAMPLE.COM"}, true},
+		{"conflicting first CN", []string{"other.example.com", host}, false},
+		{"conflicting last CN", []string{host, "other.example.com"}, false},
+		{"Unicode Kelvin sign", []string{"\u212Aeys.example.com"}, false},
+		{"Unicode long s", []string{"key\u017F.example.com"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			csrPEM := issueCSR(t, "ecdsa-p256", tc.cn, []string{"keys.example.com"}, mustURL(t, ans))
+			subject := pkix.Name{Organization: []string{"Example"}}
+			for _, cn := range tc.cns {
+				subject.ExtraNames = append(subject.ExtraNames, pkix.AttributeTypeAndValue{
+					Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: cn,
+				})
+			}
+			csrPEM := signedCSRPEM(t, &x509.CertificateRequest{
+				Subject:  subject,
+				DNSNames: []string{host},
+				URIs:     []*url.URL{mustURL(t, ans)},
+			})
 			csr, err := anscrypto.ValidateIdentityCSR(csrPEM, ans)
 			if tc.ok {
 				if err != nil || csr == nil {
