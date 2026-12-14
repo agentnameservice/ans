@@ -16,11 +16,11 @@ import (
 	"github.com/agentnameservice/ans/internal/lognote"
 )
 
-// ErrUnrecordedKeyChange reports that the latest stored checkpoint was
-// signed by a key whose verification line was never recorded. The TL
-// cannot publish that key's line, so receipts and checkpoints it signed
-// would stop verifying. Startup refuses rather than serving a /root-keys
-// body that silently drops it.
+// ErrUnrecordedKeyChange is returned by EnsureRootKeys when the latest
+// stored checkpoint was signed by a key with no line in tl_root_keys.
+// /root-keys cannot serve a line for the unrecorded key, so receipts and
+// checkpoints signed with the unrecorded key would stop verifying, and
+// the TL does not start.
 var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an unrecorded key")
 
 // ErrUnsupportedSigningKey is returned by EnsureRootKeys when the
@@ -29,9 +29,10 @@ var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an 
 // written and the TL does not start.
 var ErrUnsupportedSigningKey = errors.New("tl: signing key must be ECDSA P-256")
 
-// ErrRootKeyRecord reports a stored verification line that does not
-// match this log: a different origin, or a keyhash that does not match
-// the key the line carries.
+// ErrRootKeyRecord is returned by EnsureRootKeys when a line in
+// tl_root_keys does not match the log: the line names a different
+// origin, or the line's keyhash does not match the key in the line.
+// The TL does not start.
 var ErrRootKeyRecord = errors.New("tl: stored root key does not match this log")
 
 // RootKeySet is the verification key set recorded at startup.

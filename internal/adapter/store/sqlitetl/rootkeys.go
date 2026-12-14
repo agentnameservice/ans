@@ -7,10 +7,11 @@ import (
 	"fmt"
 )
 
-// ErrRootKeyConflict reports a verification line whose keyhash is
-// already published with different bytes. Verifiers resolve a kid to the
-// first line that carries it (ANS-6 section 4.5), so a second line under
-// the same keyhash would never be used and is refused instead.
+// ErrRootKeyConflict is returned by RootKeyStore.AppendIfAbsent when
+// the keyhash is already published with a different line. Verifiers
+// resolve a kid to the first line with the kid's keyhash (ANS-6
+// section 4.5), so a second line under the same keyhash would never be
+// used.
 var ErrRootKeyConflict = errors.New("sqlitetl: keyhash already published with a different line")
 
 // RootKeyRecord is one published /root-keys verification line.
