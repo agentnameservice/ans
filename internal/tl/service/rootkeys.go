@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"errors"
 	"fmt"
 	"strings"
@@ -21,6 +22,12 @@ import (
 // would stop verifying. Startup refuses rather than serving a /root-keys
 // body that silently drops it.
 var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an unrecorded key")
+
+// ErrUnsupportedSigningKey is returned by EnsureRootKeys when the
+// signing key is not on P-256. Every TL signature is ES256, and
+// tl_root_keys is append-only, so the check runs before anything is
+// written and the TL does not start.
+var ErrUnsupportedSigningKey = errors.New("tl: signing key must be ECDSA P-256")
 
 // ErrRootKeyRecord reports a stored verification line that does not
 // match this log: a different origin, or a keyhash that does not match
@@ -94,6 +101,11 @@ func EnsureRootKeys(
 	logger zerolog.Logger,
 ) (*RootKeySet, error) {
 	logger = logger.With().Str("component", "tl-root-keys").Logger()
+
+	if current == nil || current.Curve != elliptic.P256() {
+		logger.Error().Err(ErrUnsupportedSigningKey).Msg("refusing to record the signing key's line")
+		return nil, ErrUnsupportedSigningKey
+	}
 
 	currentLine, err := anscrypto.PublicKeyToVerificationLine(origin, current)
 	if err != nil {

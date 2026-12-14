@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -380,11 +381,38 @@ func TestEnsureRootKeys_StoreErrors(t *testing.T) {
 	}
 }
 
+// Every TL signature is ES256, so a key on another curve cannot sign
+// for the log. Startup stops before its line reaches the append-only
+// table, leaving nothing to clean up after the key is corrected.
+func TestEnsureRootKeys_RejectsNonP256Key(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ensure(t, &p384.PublicKey); !errors.Is(err, ErrUnsupportedSigningKey) {
+		t.Fatalf("err = %v, want ErrUnsupportedSigningKey", err)
+	}
+	records, err := f.store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("recorded %d lines for a P-384 key, want none", len(records))
+	}
+}
+
 func TestEnsureRootKeys_InvalidCurrentKey(t *testing.T) {
 	t.Parallel()
 	f := newRootKeysFixture(t)
-	if _, err := f.ensure(t, &ecdsa.PublicKey{}); err == nil {
+	// A P-256 key whose point is off the curve passes the curve check
+	// and fails to encode.
+	offCurve := &ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1), Y: big.NewInt(1)}
+	if _, err := f.ensure(t, offCurve); err == nil {
 		t.Fatal("EnsureRootKeys accepted a key that cannot be encoded")
+	} else if errors.Is(err, ErrUnsupportedSigningKey) {
+		t.Fatalf("err = %v, want an encoding error", err)
 	}
 }
 
