@@ -115,9 +115,9 @@ func run(cfgPath string) error {
 		Msg("TL signing key ready")
 
 	// Record the signing key's /root-keys line before anything is
-	// signed with it. Refuses to start when the latest checkpoint, stored
-	// or published in tile storage, was signed by a key whose line was
-	// never recorded.
+	// signed with it. The latest checkpoint is read from SQLite or, when
+	// SQLite has no row, from the checkpoint file in tile storage. The TL
+	// does not start when any check in EnsureRootKeys fails.
 	cpStore := sqlitetl.NewCheckpointStore(db)
 	rootKeyStore := sqlitetl.NewRootKeyStore(db)
 	rootKeys, err := service.EnsureRootKeys(

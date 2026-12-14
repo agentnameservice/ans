@@ -22,9 +22,11 @@ import (
 // so HTTP concerns stay minimal.
 //
 // Optional verification keys populate the `valid` flag on every
-// signature and the `publicKeyPem` field on CheckpointView. When unset,
-// `valid` stays false and `publicKeyPem` is empty — the handler still
-// returns the checkpoint, but without a verifier attestation.
+// signature and the `publicKeyPem` field on CheckpointView. `valid`
+// stays false for a signature whose keyhash has no registered key, and
+// `publicKeyPem` is empty when the primary signature's keyhash has none.
+// The handler still returns the checkpoint, but without a verifier
+// attestation.
 type CheckpointService struct {
 	store *sqlitetl.CheckpointStore
 	// keys maps an 8-char hex keyhash to the key that verifies both the

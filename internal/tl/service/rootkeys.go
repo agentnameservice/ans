@@ -18,7 +18,7 @@ import (
 )
 
 // ErrUnrecordedKeyChange is returned by EnsureRootKeys when the latest
-// stored checkpoint was signed by a key with no line in tl_root_keys.
+// checkpoint was signed by a key with no line in tl_root_keys.
 // /root-keys cannot serve a line for the unrecorded key, so receipts and
 // checkpoints signed with the unrecorded key would stop verifying, and
 // the TL does not start.
@@ -31,9 +31,9 @@ var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an 
 var ErrUnsupportedSigningKey = errors.New("tl: signing key must be ECDSA P-256")
 
 // ErrCheckpointOrigin is returned by EnsureRootKeys when the latest
-// stored checkpoint names an origin other than the configured origin,
-// or carries no signature under the configured origin. Nothing is
-// written to tl_root_keys, and the TL does not start.
+// checkpoint names an origin other than the configured origin, or
+// carries no signature under the configured origin. Nothing is written
+// to tl_root_keys, and the TL does not start.
 var ErrCheckpointOrigin = errors.New("tl: latest checkpoint does not belong to this log")
 
 // ErrRootKeyRecord is returned by EnsureRootKeys when a line in
@@ -130,14 +130,15 @@ func (s *RootKeyService) Body(ctx context.Context) ([]byte, error) {
 // returns the keys of every line the TL has published (ANS-4 section
 // 5.1: a TL MAY add a key and MUST retain every previously published
 // line). Registration is idempotent: the same line again is a no-op, and
-// a different line under a published keyhash is an error.
+// a different line under a published keyhash returns
+// sqlitetl.ErrRootKeyConflict.
 //
-// Before appending, it checks the stored lines against origin and the
-// latest stored checkpoint's signature keyhashes against the stored
-// lines plus the current key. A checkpoint keyhash outside that set
-// means the key changed without its line being recorded, for example a
-// key change made before this table existed, and startup stops with
-// ErrUnrecordedKeyChange.
+// EnsureRootKeys records nothing and returns an error when the signing
+// key is not on P-256 (ErrUnsupportedSigningKey), when a stored line does
+// not belong to origin or does not match its keyhash (ErrRootKeyRecord),
+// or when the latest checkpoint from checkpoints fails the checks in
+// checkLatestCheckpointKey (ErrCheckpointOrigin, ErrUnrecordedKeyChange).
+// A log without a checkpoint passes the checkpoint checks.
 func EnsureRootKeys(
 	ctx context.Context,
 	store rootKeyStore,
@@ -232,8 +233,8 @@ func keysFromRecords(records []sqlitetl.RootKeyRecord, origin string) (map[strin
 	return keys, nil
 }
 
-// checkLatestCheckpointKey checks the latest stored checkpoint against
-// the configured origin and the known keys. It returns
+// checkLatestCheckpointKey checks the latest checkpoint from checkpoints
+// against the configured origin and the known keys. It returns
 // ErrCheckpointOrigin when the checkpoint names another origin or has
 // no signature under the configured origin, and ErrUnrecordedKeyChange
 // when a signature under the configured origin has a keyhash that is
