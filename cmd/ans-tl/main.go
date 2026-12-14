@@ -117,12 +117,15 @@ func run(cfgPath string) error {
 		Msg("TL signing key ready")
 
 	// Record the signing key's /root-keys line before anything is
-	// signed with it. Refuses to start when the latest checkpoint was
-	// signed by a key whose line was never recorded.
+	// signed with it. Refuses to start when the latest checkpoint, stored
+	// or published in tile storage, was signed by a key whose line was
+	// never recorded.
 	cpStore := sqlitetl.NewCheckpointStore(db)
 	rootKeyStore := sqlitetl.NewRootKeyStore(db)
 	rootKeys, err := service.EnsureRootKeys(
-		ctx, rootKeyStore, cpStore, cfg.Merkle.Origin, signingPubECDSA, logger,
+		ctx, rootKeyStore,
+		service.NewPublishedCheckpointReader(cpStore, cfg.Merkle.TileStorage.Filesystem.Path),
+		cfg.Merkle.Origin, signingPubECDSA, logger,
 	)
 	if err != nil {
 		return fmt.Errorf("root keys: %w", err)

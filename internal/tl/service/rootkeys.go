@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -59,6 +60,44 @@ type rootKeyStore interface {
 
 type latestCheckpointReader interface {
 	Latest(ctx context.Context) (*sqlitetl.CheckpointRecord, error)
+}
+
+// PublishedCheckpointReader reads the latest stored checkpoint, falling
+// back to the checkpoint file the log serves at /checkpoint. A log
+// started on an empty tree serves a signed size-zero checkpoint before
+// any checkpoint row is stored, so EnsureRootKeys checks the signing key
+// against the file in that case.
+type PublishedCheckpointReader struct {
+	store   latestCheckpointReader
+	dataDir string
+}
+
+// NewPublishedCheckpointReader returns a PublishedCheckpointReader over
+// store and the log's tile storage directory.
+func NewPublishedCheckpointReader(store latestCheckpointReader, dataDir string) *PublishedCheckpointReader {
+	return &PublishedCheckpointReader{store: store, dataDir: dataDir}
+}
+
+// Latest returns the latest stored checkpoint. When the store has none,
+// Latest returns the checkpoint file instead, or domain.ErrNotFound when
+// the file does not exist either.
+func (r *PublishedCheckpointReader) Latest(ctx context.Context) (*sqlitetl.CheckpointRecord, error) {
+	rec, err := r.store.Latest(ctx)
+	if !errors.Is(err, domain.ErrNotFound) {
+		return rec, err
+	}
+	raw, fileErr := readCheckpointFile(r.dataDir)
+	if errors.Is(fileErr, fs.ErrNotExist) {
+		return nil, err
+	}
+	if fileErr != nil {
+		return nil, fmt.Errorf("tl: read checkpoint file: %w", fileErr)
+	}
+	size, _, parseErr := parseCheckpointHeader(raw)
+	if parseErr != nil {
+		return nil, fmt.Errorf("tl: parse checkpoint file: %w", parseErr)
+	}
+	return &sqlitetl.CheckpointRecord{TreeSize: size, CheckpointRaw: string(raw)}, nil
 }
 
 // RootKeyService serves the /root-keys body from the stored lines.

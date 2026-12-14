@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +20,7 @@ import (
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/lognote"
 )
 
@@ -296,6 +299,106 @@ func TestEnsureRootKeys_RequiresLogSignature(t *testing.T) {
 	if len(records) != 0 {
 		t.Fatalf("recorded %d lines, want none", len(records))
 	}
+}
+
+// writeCheckpointFile writes note as the checkpoint file the log serves
+// at /checkpoint and returns the tile storage directory.
+func writeCheckpointFile(t *testing.T, note string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "checkpoint"), []byte(note), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A log started on an empty tree serves a signed size-zero checkpoint
+// before any checkpoint row is stored. A key change on the first
+// upgraded start is checked against the checkpoint file, and refusing
+// the change leaves tl_root_keys empty so the log can restart on the
+// original key.
+func TestEnsureRootKeys_ChecksPublishedCheckpointFile(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, b := newRootKeyKey(t), newRootKeyKey(t)
+	cps := NewPublishedCheckpointReader(f.cps, writeCheckpointFile(t, signedCheckpoint(t, rootKeysOrigin, 0, a)))
+	ensure := func(pub *ecdsa.PublicKey) error {
+		_, err := EnsureRootKeys(context.Background(), f.store, cps, rootKeysOrigin, pub, f.logger)
+		return err
+	}
+
+	if err := ensure(&b.PublicKey); !errors.Is(err, ErrUnrecordedKeyChange) {
+		t.Fatalf("err = %v, want ErrUnrecordedKeyChange", err)
+	}
+	records, err := f.store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("recorded %d lines for the refused key, want none", len(records))
+	}
+
+	if err := ensure(&a.PublicKey); err != nil {
+		t.Fatalf("EnsureRootKeys with the original key: %v", err)
+	}
+}
+
+func TestPublishedCheckpointReader(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a := newRootKeyKey(t)
+	fileNote := signedCheckpoint(t, rootKeysOrigin, 0, a)
+
+	t.Run("no stored row and no file", func(t *testing.T) {
+		f := newRootKeysFixture(t)
+		if _, err := NewPublishedCheckpointReader(f.cps, t.TempDir()).Latest(ctx); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("err = %v, want domain.ErrNotFound", err)
+		}
+	})
+	t.Run("stored row wins over the file", func(t *testing.T) {
+		f := newRootKeysFixture(t)
+		stored := signedCheckpoint(t, rootKeysOrigin, 2, a)
+		f.storeCheckpoint(t, 2, stored)
+		rec, err := NewPublishedCheckpointReader(f.cps, writeCheckpointFile(t, fileNote)).Latest(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.TreeSize != 2 || rec.CheckpointRaw != stored {
+			t.Fatalf("got tree size %d, want the stored checkpoint at 2", rec.TreeSize)
+		}
+	})
+	t.Run("file when no stored row", func(t *testing.T) {
+		f := newRootKeysFixture(t)
+		rec, err := NewPublishedCheckpointReader(f.cps, writeCheckpointFile(t, fileNote)).Latest(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.TreeSize != 0 || rec.CheckpointRaw != fileNote {
+			t.Fatalf("got tree size %d, want the checkpoint file at 0", rec.TreeSize)
+		}
+	})
+	t.Run("unreadable file", func(t *testing.T) {
+		f := newRootKeysFixture(t)
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "checkpoint"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPublishedCheckpointReader(f.cps, dir).Latest(ctx); err == nil || errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("err = %v, want a read error", err)
+		}
+	})
+	t.Run("unparsable file", func(t *testing.T) {
+		f := newRootKeysFixture(t)
+		if _, err := NewPublishedCheckpointReader(f.cps, writeCheckpointFile(t, "not a checkpoint")).Latest(ctx); err == nil {
+			t.Fatal("Latest accepted an unparsable checkpoint file")
+		}
+	})
+	t.Run("store error", func(t *testing.T) {
+		boom := errors.New("boom")
+		if _, err := NewPublishedCheckpointReader(failingCheckpointReader{err: boom}, t.TempDir()).Latest(ctx); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+	})
 }
 
 func TestEnsureRootKeys_RejectsStoredLineForAnotherOrigin(t *testing.T) {
