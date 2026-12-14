@@ -21,17 +21,18 @@ import (
 // into origin/size/root + signature metadata) out of the handler layer
 // so HTTP concerns stay minimal.
 //
-// Optional verifier material (verification keys, publicKeyPEMBase64)
-// is used to populate the `valid` flag on every signature and the
-// `publicKeyPem` field on CheckpointView. When unset, `valid` stays
-// false — the handler still returns the checkpoint, but without a
-// verifier attestation.
+// Optional verification keys populate the `valid` flag on every
+// signature and the `publicKeyPem` field on CheckpointView. When unset,
+// `valid` stays false and `publicKeyPem` is empty — the handler still
+// returns the checkpoint, but without a verifier attestation.
 type CheckpointService struct {
 	store *sqlitetl.CheckpointStore
 	// keys maps an 8-char hex keyhash to the key that verifies both the
 	// C2SP and JWS signature lines carrying that keyhash.
-	keys                map[string]*ecdsa.PublicKey
-	primaryPublicKeyPEM string // base64-encoded PEM of the signing key's SPKI
+	keys map[string]*ecdsa.PublicKey
+	// pems maps the same keyhashes to each key's base64-encoded PEM,
+	// returned as publicKeyPem.
+	pems map[string]string
 }
 
 // NewCheckpointService constructs a CheckpointService without
@@ -42,20 +43,15 @@ func NewCheckpointService(store *sqlitetl.CheckpointStore) *CheckpointService {
 }
 
 // WithVerifiers registers the current ECDSA P-256 signing key for
-// verifying C2SP and JWS checkpoint signatures at read time, and
-// records the base64-encoded PEM surfaced on CheckpointView.PublicKeyPEM.
+// verifying C2SP and JWS checkpoint signatures at read time.
 // Checkpoints signed by earlier keys verify once those keys are added
 // with WithVerificationKeys.
-func (s *CheckpointService) WithVerifiers(
-	signingKey *ecdsa.PublicKey,
-	publicKeyPEMBase64 string,
-) *CheckpointService {
+func (s *CheckpointService) WithVerifiers(signingKey *ecdsa.PublicKey) *CheckpointService {
 	if signingKey != nil {
 		if hash, err := anscrypto.SPKIKeyIDHex4(signingKey); err == nil {
 			s.addKey(hash, signingKey)
 		}
 	}
-	s.primaryPublicKeyPEM = publicKeyPEMBase64
 	return s
 }
 
@@ -72,8 +68,25 @@ func (s *CheckpointService) WithVerificationKeys(keys map[string]*ecdsa.PublicKe
 func (s *CheckpointService) addKey(hash string, key *ecdsa.PublicKey) {
 	if s.keys == nil {
 		s.keys = make(map[string]*ecdsa.PublicKey)
+		s.pems = make(map[string]string)
 	}
 	s.keys[hash] = key
+	if p, err := anscrypto.PublicKeyPEM(key); err == nil {
+		s.pems[hash] = base64.StdEncoding.EncodeToString([]byte(p))
+	}
+}
+
+// primaryPEM returns the base64-encoded PEM for the keyhash of the first
+// C2SP signature under the checkpoint's origin, or "" when there is no
+// such signature or the keyhash is unknown.
+func (s *CheckpointService) primaryPEM(cv *CheckpointView) string {
+	for _, sig := range cv.Signatures {
+		if sig.SignatureType != lognote.SigTypeC2SP.String() || sig.SignerName != cv.OriginName {
+			continue
+		}
+		return s.pems[strings.TrimPrefix(sig.KeyHash, "0x")]
+	}
+	return ""
 }
 
 // keyFor returns the verification key for a signature blob's 4-byte
@@ -98,7 +111,7 @@ type CheckpointView struct {
 	CheckpointFormat string
 	CheckpointText   string // the note body minus signatures, for independent verification
 	CreatedAt        time.Time
-	PublicKeyPEM     string // base64-encoded PEM of the primary signer's SPKI
+	PublicKeyPEM     string // base64-encoded PEM of the key behind the primary signature
 	Signatures       []CheckpointSignatureView
 }
 
@@ -216,7 +229,6 @@ func (s *CheckpointService) viewFromRecord(rec *sqlitetl.CheckpointRecord) *Chec
 		OriginName:       rec.Origin,
 		CheckpointFormat: "c2sp-tlog/v1", // same value the reference emits
 		CreatedAt:        rec.CreatedAt(),
-		PublicKeyPEM:     s.primaryPublicKeyPEM,
 	}
 	// rootHash on the wire is base64; we stored hex. Re-encode.
 	if raw, err := hex.DecodeString(rec.TreeHashHex); err == nil {
@@ -224,6 +236,7 @@ func (s *CheckpointService) viewFromRecord(rec *sqlitetl.CheckpointRecord) *Chec
 	}
 	cv.CheckpointText, cv.Signatures = checkpointSignatureViews(rec.CheckpointRaw, rec.Origin)
 	s.enrichSignatures(cv.CheckpointText, cv.Signatures)
+	cv.PublicKeyPEM = s.primaryPEM(cv)
 	return cv
 }
 

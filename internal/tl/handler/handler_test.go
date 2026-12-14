@@ -980,9 +980,8 @@ func newTLTestbed(t *testing.T) *tlTestbed {
 	}
 	statusSvc := service.NewStatusTokenService(logSvc, statusGen)
 
-	signPEMBase64 := base64.StdEncoding.EncodeToString(signPEM)
 	checkpointSvc := service.NewCheckpointService(cpStore).
-		WithVerifiers(signECDSA, signPEMBase64)
+		WithVerifiers(signECDSA)
 	schemaSvc, err := service.NewSchemaService()
 	if err != nil {
 		t.Fatal(err)

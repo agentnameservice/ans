@@ -12,7 +12,6 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,7 +32,6 @@ import (
 	"github.com/agentnameservice/ans/internal/adapter/keymanager"
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	"github.com/agentnameservice/ans/internal/config"
-	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/handler"
 	"github.com/agentnameservice/ans/internal/tl/logstore"
@@ -253,17 +251,8 @@ func run(cfgPath string) error {
 		_, _ = w.Write([]byte(`{"status":"ready"}`))
 	})
 
-	// Base64-encoded PEM of the signing key's SPKI for the checkpoint
-	// response's `publicKeyPem` field. Production emits the PEM
-	// wrapped in base64; match exactly.
-	signingPEM, err := anscrypto.PublicKeyPEM(signingPubECDSA)
-	if err != nil {
-		return fmt.Errorf("encode signing pubkey PEM: %w", err)
-	}
-	signingPEMBase64 := base64.StdEncoding.EncodeToString([]byte(signingPEM))
-
 	checkpointSvc := service.NewCheckpointService(cpStore).
-		WithVerifiers(signingPubECDSA, signingPEMBase64).
+		WithVerifiers(signingPubECDSA).
 		WithVerificationKeys(rootKeys.Keys)
 	schemaSvc, err := service.NewSchemaService()
 	if err != nil {
