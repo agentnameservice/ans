@@ -251,6 +251,53 @@ func TestEnsureRootKeys_IgnoresOtherSigners(t *testing.T) {
 	}
 }
 
+// A checkpoint whose origin differs from the configured origin belongs
+// to another log, for example after merkle.origin was changed. Startup
+// stops and records nothing, so restoring the origin lets the TL start
+// against the same database.
+func TestEnsureRootKeys_RejectsCheckpointFromAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a := newRootKeyKey(t)
+	f.storeCheckpoint(t, 1, signedCheckpoint(t, rootKeysOrigin, 1, a))
+
+	_, err := EnsureRootKeys(context.Background(), f.store, f.cps, "ans-renamed", &a.PublicKey, f.logger)
+	if !errors.Is(err, ErrCheckpointOrigin) {
+		t.Fatalf("err = %v, want ErrCheckpointOrigin", err)
+	}
+	records, err := f.store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("recorded %d lines under the changed origin, want none", len(records))
+	}
+
+	if _, err := f.ensure(t, &a.PublicKey); err != nil {
+		t.Fatalf("EnsureRootKeys with the original origin: %v", err)
+	}
+}
+
+// A checkpoint signed only by a witness carries no signature from the
+// log, so the log's signing key cannot be checked against it.
+func TestEnsureRootKeys_RequiresLogSignature(t *testing.T) {
+	t.Parallel()
+	f := newRootKeysFixture(t)
+	a, witness := newRootKeyKey(t), newRootKeyKey(t)
+	f.storeCheckpoint(t, 1, signedCheckpoint(t, "witness.example", 1, witness))
+
+	if _, err := f.ensure(t, &a.PublicKey); !errors.Is(err, ErrCheckpointOrigin) {
+		t.Fatalf("err = %v, want ErrCheckpointOrigin", err)
+	}
+	records, err := f.store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("recorded %d lines, want none", len(records))
+	}
+}
+
 func TestEnsureRootKeys_RejectsStoredLineForAnotherOrigin(t *testing.T) {
 	t.Parallel()
 	f := newRootKeysFixture(t)

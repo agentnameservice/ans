@@ -29,6 +29,12 @@ var ErrUnrecordedKeyChange = errors.New("tl: latest checkpoint was signed by an 
 // written and the TL does not start.
 var ErrUnsupportedSigningKey = errors.New("tl: signing key must be ECDSA P-256")
 
+// ErrCheckpointOrigin is returned by EnsureRootKeys when the latest
+// stored checkpoint names an origin other than the configured origin,
+// or carries no signature under the configured origin. Nothing is
+// written to tl_root_keys, and the TL does not start.
+var ErrCheckpointOrigin = errors.New("tl: latest checkpoint does not belong to this log")
+
 // ErrRootKeyRecord is returned by EnsureRootKeys when a line in
 // tl_root_keys does not match the log: the line names a different
 // origin, or the line's keyhash does not match the key in the line.
@@ -129,7 +135,7 @@ func EnsureRootKeys(
 
 	if err := checkLatestCheckpointKey(ctx, checkpoints, origin, keys, currentHash); err != nil {
 		logger.Error().Err(err).Str("keyHash", currentHash).Int("publishedLines", len(records)).
-			Msg("refusing to start: TL signing key changed without its verification line")
+			Msg("refusing to start: latest checkpoint check failed")
 		return nil, err
 	}
 
@@ -187,9 +193,13 @@ func keysFromRecords(records []sqlitetl.RootKeyRecord, origin string) (map[strin
 	return keys, nil
 }
 
-// checkLatestCheckpointKey returns ErrUnrecordedKeyChange when the
-// latest stored checkpoint carries a signature from this log whose
-// keyhash is neither a stored line nor the current key.
+// checkLatestCheckpointKey checks the latest stored checkpoint against
+// the configured origin and the known keys. It returns
+// ErrCheckpointOrigin when the checkpoint names another origin or has
+// no signature under the configured origin, and ErrUnrecordedKeyChange
+// when a signature under the configured origin has a keyhash that is
+// neither a stored line nor the current key. Signatures under other
+// names, such as witness cosignatures, are not checked.
 func checkLatestCheckpointKey(
 	ctx context.Context,
 	checkpoints latestCheckpointReader,
@@ -204,14 +214,20 @@ func checkLatestCheckpointKey(
 	if err != nil {
 		return fmt.Errorf("tl: read latest checkpoint: %w", err)
 	}
-	_, sigs, ok := lognote.SplitNote([]byte(cp.CheckpointRaw))
+	body, sigs, ok := lognote.SplitNote([]byte(cp.CheckpointRaw))
 	if !ok {
 		return fmt.Errorf("tl: latest checkpoint at tree size %d is not a signed note", cp.TreeSize)
 	}
+	if noteOrigin, _, _ := strings.Cut(string(body), "\n"); noteOrigin != origin {
+		return fmt.Errorf("%w: checkpoint at tree size %d names origin %q, configured origin is %q",
+			ErrCheckpointOrigin, cp.TreeSize, noteOrigin, origin)
+	}
+	logSignatures := 0
 	for _, sig := range sigs {
 		if sig.Name != "" && sig.Name != origin {
 			continue
 		}
+		logSignatures++
 		hash := sig.KeyHashHex()
 		if hash == currentHash {
 			continue
@@ -221,6 +237,10 @@ func checkLatestCheckpointKey(
 		}
 		return fmt.Errorf("%w: checkpoint at tree size %d has keyhash %s, current key is %s",
 			ErrUnrecordedKeyChange, cp.TreeSize, hash, currentHash)
+	}
+	if logSignatures == 0 {
+		return fmt.Errorf("%w: checkpoint at tree size %d has no signature under origin %q",
+			ErrCheckpointOrigin, cp.TreeSize, origin)
 	}
 	return nil
 }
