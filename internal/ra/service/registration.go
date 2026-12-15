@@ -198,12 +198,19 @@ type AgentEventSealer interface {
 	SealAgentEvent(ctx context.Context, schemaVersion string, innerCanonical []byte, producerSig string) (logID string, err error)
 }
 
-// EventSigner bundles the dependencies the RA needs to produce a
-// producer signature on outbox events.
+// EventSigner uses one enrolled identity for both agent and identity events.
 type EventSigner struct {
-	KeyManager port.KeyManager
-	KeyID      string
-	RaID       string
+	KeyManager    port.KeyManager
+	KeyID         string // Local key manager reference.
+	RaID          string
+	ProducerKeyID string // Protected kid. Defaults to KeyID for provisioned keys.
+}
+
+// Sign covers the canonical event and the producer identity in the protected header.
+func (s EventSigner) Sign(ctx context.Context, canonical []byte, now time.Time) (string, error) {
+	return anscrypto.SignDetachedJWS(ctx, s.KeyManager, s.KeyID, anscrypto.JWSProtectedHeader{
+		Typ: "JWT", Timestamp: now.Unix(), RAID: s.RaID, Kid: s.ProducerKeyID,
+	}, canonical)
 }
 
 // NewRegistrationService requires a discovery registry so verification cannot
@@ -837,15 +844,7 @@ func (s *RegistrationService) signAndMarshalPayload(ctx context.Context, inner *
 	}
 	var producerSig string
 	if s.signer != nil {
-		producerSig, err = anscrypto.SignDetachedJWS(
-			ctx, s.signer.KeyManager, s.signer.KeyID,
-			anscrypto.JWSProtectedHeader{
-				Typ:       "JWT",
-				Timestamp: now.Unix(),
-				RAID:      s.signer.RaID,
-			},
-			innerCanonical,
-		)
+		producerSig, err = s.signer.Sign(ctx, innerCanonical, now)
 		if err != nil {
 			return nil, fmt.Errorf("sign outbox event: %w", err)
 		}

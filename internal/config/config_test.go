@@ -118,15 +118,52 @@ dns: {type: noop}
 keys: {type: file, file: {path: "`+dir+`"}}
 store: {type: sqlite, sqlite: {path: "`+dir+`/db"}}
 tl-client: {base-url: "http://x"}
+signer: {raId: "previous-run", keyId: "previous-key"}
 `), 0o600)
 
+	t.Setenv("ANS_RA_SIGNER__RAID", "current-run")
+	t.Setenv("ANS_RA_SIGNER__KEYID", "current-key")
 	t.Setenv("ANS_RA_SERVER__PORT", "19000")
 	cfg, err := LoadRA(path)
 	if err != nil {
 		t.Fatalf("LoadRA: %v", err)
 	}
+	if cfg.Signer.RaID != "current-run" || cfg.Signer.KeyID != "current-key" {
+		t.Errorf("runtime signer override ignored: %+v", cfg.Signer)
+	}
 	if cfg.Server.Port != 19000 {
 		t.Errorf("env override ignored: got port %d, want 19000", cfg.Server.Port)
+	}
+}
+
+func TestRARejectsEmptySignerEnrollment(t *testing.T) {
+	for _, signer := range []SignerCfg{{RaID: "run", KeyID: " "}, {KeyID: "key", RaID: " "}} {
+		cfg := defaultRAConfig()
+		cfg.Signer = signer
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "signer") {
+			t.Fatalf("invalid producer enrollment accepted: %v", err)
+		}
+	}
+}
+
+func TestRAEnrollmentOptIn(t *testing.T) {
+	cfg := defaultRAConfig()
+	cfg.Auth.Static.APIKey = "test"
+	cfg.Signer.KeyID = ""
+	if err := cfg.Validate(); err != nil || cfg.Signer.EnrollOnStart || cfg.Signer.KeyID != "ans-ra-signer" {
+		t.Fatalf("legacy signing configuration changed: %+v, %v", cfg.Signer, err)
+	}
+	cfg.Signer.EnrollOnStart = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("enrollment allowed without a TL credential")
+	}
+	cfg.TLClient.APIKey = "test"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TLClient.Disabled = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("enrollment allowed with a disabled TL client")
 	}
 }
 

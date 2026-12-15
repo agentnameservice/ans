@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
@@ -117,22 +118,6 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("open key manager: %w", err)
 	}
-	signerKeyID := cfg.Signer.KeyID
-	if signerKeyID == "" {
-		signerKeyID = "ans-ra-signer"
-	}
-	if _, err := km.EnsureKey(ctx, signerKeyID, port.AlgorithmECDSAP256); err != nil {
-		return fmt.Errorf("ensure signer key: %w", err)
-	}
-	signerPub, err := km.GetPublicKey(ctx, signerKeyID)
-	if err != nil {
-		return fmt.Errorf("signer pubkey: %w", err)
-	}
-	logger.Info().
-		Str("keyId", signerKeyID).
-		Str("raId", cfg.Signer.RaID).
-		Str("fingerprint", keymanager.KeyFingerprint(signerPub)).
-		Msg("RA signer ready — register the public key in the TL producer-key store")
 
 	// CA & validators.
 	identityCA, err := cert.NewSelfCA(cfg.CA.Self.DataDir, cfg.CA.Self.Org, cfg.CA.Self.ValidityDays)
@@ -241,14 +226,14 @@ func run(cfgPath string) error {
 		logger.Warn().Msg("TL client disabled — agent activation and identity verify/revoke/link operations will fail with TL_UNAVAILABLE (seal-before-success)")
 	}
 
+	signer, err := buildEventSigner(ctx, cfg.Signer, km, tlSealer, logger)
+	if err != nil {
+		return fmt.Errorf("configure event signer: %w", err)
+	}
 	// Services.
 	regSvc := service.NewRegistrationService(
 		agents, endpoints, certsStore, byoc, renewals, validator, identityCA, bus, outbox, db, discoveryReg,
-	).WithSigner(service.EventSigner{
-		KeyManager: km,
-		KeyID:      signerKeyID,
-		RaID:       cfg.Signer.RaID,
-	}).WithDNSVerifier(dnsVerifier).
+	).WithSigner(signer).WithDNSVerifier(dnsVerifier).
 		WithHTTPChallengeVerifier(challenge.NewHTTPVerifier()).
 		WithServerCertificateIssuer(serverCA).
 		WithTLPublicBaseURL(cfg.TLClient.PublicBaseURL).
@@ -270,11 +255,7 @@ func run(cfgPath string) error {
 	}
 	identitySvc := service.NewIdentityService(
 		identityStore, identityLinks, agents, didResolver, identitySealer, leiVerifier, ensVerifier, db,
-	).WithSigner(service.EventSigner{
-		KeyManager: km,
-		KeyID:      signerKeyID,
-		RaID:       cfg.Signer.RaID,
-	}).WithChallengeTTL(cfg.Identity.ChallengeTTL).
+	).WithSigner(signer).WithChallengeTTL(cfg.Identity.ChallengeTTL).
 		WithRegisterRateLimit(cfg.Identity.RegisterRateLimit).
 		WithLinkRateLimit(cfg.Identity.LinkRateLimit).
 		WithSealTimeout(cfg.Identity.SealTimeout).
@@ -543,6 +524,29 @@ func buildKeyManager(ctx context.Context, k config.Keys, logger zerolog.Logger) 
 		return nil, err
 	}
 	return km, nil
+}
+
+func buildEventSigner(ctx context.Context, cfg config.SignerCfg, km keyManager, tl *tlclient.Client, logger zerolog.Logger) (service.EventSigner, error) {
+	if _, err := km.EnsureKey(ctx, cfg.KeyID, port.AlgorithmECDSAP256); err != nil {
+		return service.EventSigner{}, fmt.Errorf("ensure signer key: %w", err)
+	}
+	pub, err := km.GetPublicKey(ctx, cfg.KeyID)
+	if err != nil {
+		return service.EventSigner{}, fmt.Errorf("signer public key: %w", err)
+	}
+	signer := service.EventSigner{KeyManager: km, KeyID: cfg.KeyID, RaID: cfg.RaID, ProducerKeyID: cfg.KeyID}
+	if cfg.EnrollOnStart {
+		run := uuid.NewString()
+		signer.RaID += "-" + run
+		signer.ProducerKeyID += "-" + run
+		if err := tl.EnrollProducer(ctx, signer.RaID, signer.ProducerKeyID, pub); err != nil {
+			return service.EventSigner{}, fmt.Errorf("enroll RA producer: %w", err)
+		}
+	}
+	logger.Info().Str("raId", signer.RaID).Str("keyId", signer.ProducerKeyID).
+		Str("fingerprint", keymanager.KeyFingerprint(pub)).Bool("enrolledOnStart", cfg.EnrollOnStart).
+		Msg("RA signer ready")
+	return signer, nil
 }
 
 // buildLogger configures zerolog per cfg.

@@ -923,15 +923,7 @@ func (s *IdentityService) sealIdentityEvent(ctx context.Context, inner *identity
 	}
 	var producerSig string
 	if s.signer != nil {
-		producerSig, err = anscrypto.SignDetachedJWS(
-			ctx, s.signer.KeyManager, s.signer.KeyID,
-			anscrypto.JWSProtectedHeader{
-				Typ:       "JWT",
-				Timestamp: now.Unix(),
-				RAID:      s.signer.RaID,
-			},
-			innerCanonical,
-		)
+		producerSig, err = s.signer.Sign(ctx, innerCanonical, now)
 		if err != nil {
 			return fmt.Errorf("sign identity event: %w", err)
 		}

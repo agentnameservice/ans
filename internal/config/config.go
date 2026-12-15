@@ -376,12 +376,25 @@ type RAConfig struct {
 	Log        Log        `koanf:"log"`
 }
 
-// SignerCfg names the KeyManager-managed key the RA uses to sign
-// outbox events before they're POSTed to the TL. The RaID identifies
-// this RA instance to the TL's producer-key trust store.
+// SignerCfg names the local signing key. With automatic enrollment the
+// configured IDs are prefixes for fresh producer identifiers on each start.
 type SignerCfg struct {
-	KeyID string `koanf:"keyId"`
-	RaID  string `koanf:"raId"`
+	KeyID         string `koanf:"keyId"`
+	RaID          string `koanf:"raId"`
+	EnrollOnStart bool   `koanf:"enroll-on-start"`
+}
+
+func (signer *SignerCfg) validate(client TLClient) error {
+	if signer.KeyID == "" {
+		signer.KeyID = defaultRAConfig().Signer.KeyID
+	}
+	if signer.EnrollOnStart && (client.Disabled || client.APIKey == "") {
+		return errors.New("signer.enroll-on-start requires an enabled TL client with a producer enrollment credential")
+	}
+	if strings.TrimSpace(signer.RaID) == "" || strings.TrimSpace(signer.KeyID) == "" {
+		return errors.New("signer.raId and signer.keyId are required for the runtime enrollment")
+	}
+	return nil
 }
 
 // TLConfig is the full configuration for ans-tl.
@@ -471,10 +484,17 @@ func loadKoanf(path, envPrefix string) (*koanf.Koanf, error) {
 	}
 	// Environment overrides: ANS_RA_SERVER__PORT -> server.port
 	envProvider := env.Provider(envPrefix, ".", func(s string) string {
-		return strings.ReplaceAll(
-			strings.ToLower(strings.TrimPrefix(s, envPrefix)),
-			"__", ".",
-		)
+		key := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(s, envPrefix)), "__", ".")
+		// Match the YAML spelling so the per-run enrollment replaces the
+		// file value before koanf unmarshals the case-sensitive keys.
+		switch key {
+		case "signer.raid":
+			return "signer.raId"
+		case "signer.keyid":
+			return "signer.keyId"
+		default:
+			return key
+		}
 	})
 	if err := k.Load(envProvider, nil); err != nil {
 		return nil, fmt.Errorf("config: load env: %w", err)
@@ -496,6 +516,9 @@ const (
 
 // Validate ensures the RA config is internally consistent.
 func (c *RAConfig) Validate() error {
+	if err := c.Signer.validate(c.TLClient); err != nil {
+		return err
+	}
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port out of range: %d", c.Server.Port)
 	}

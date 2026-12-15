@@ -158,14 +158,13 @@ tl-client:
   api-key: "tl-internal-key"
   timeout: 10s
 
-# signer: names the KeyManager key + RA identifier used to produce the
-# detached-JWS the TL will verify on ingest. The keyId is auto-created
-# on first run; the TL operator must register the matching public key
-# under producerKeys[] in tl-local.yaml (use `keymanager` tooling to
-# export the .pub file once ans-ra has started).
+# Supply a distinct TL-enrolled raId and keyId per run. If the TL client
+# has producer enrollment permission, enroll-on-start generates both IDs
+# and enrolls the public half of the configured local or KMS key.
 signer:
   keyId: "ans-ra-signer"
   raId: "ans-ra-local"
+  enroll-on-start: false
 
 log:
   level: info
