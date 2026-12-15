@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -251,39 +250,13 @@ func identityMiddleware(subject string, isAdmin bool) func(http.Handler) http.Ha
 // ----- minimal fake AgentStore for ownership tests -----
 
 type fakeAgentStore struct {
+	port.AgentStore
 	byID map[string]*domain.AgentRegistration
 }
 
-func (f *fakeAgentStore) Save(_ context.Context, _ *domain.AgentRegistration) error { return nil }
-
-func (f *fakeAgentStore) ExpireLapsedPendingValidation(_ context.Context, _ time.Time) (int64, error) {
-	return 0, nil
-}
-func (f *fakeAgentStore) FindByID(_ context.Context, _ int64) (*domain.AgentRegistration, error) {
-	return nil, domain.NewNotFoundError("AGENT_NOT_FOUND", "not found")
-}
 func (f *fakeAgentStore) FindByAgentID(_ context.Context, agentID string) (*domain.AgentRegistration, error) {
 	if a, ok := f.byID[agentID]; ok {
 		return a, nil
 	}
 	return nil, domain.NewNotFoundError("AGENT_NOT_FOUND", "not found")
 }
-func (f *fakeAgentStore) FindByAnsName(_ context.Context, _ domain.AnsName) (*domain.AgentRegistration, error) {
-	return nil, domain.NewNotFoundError("AGENT_NOT_FOUND", "not found")
-}
-func (f *fakeAgentStore) ExistsByAnsName(_ context.Context, _ domain.AnsName) (bool, error) {
-	return false, nil
-}
-func (f *fakeAgentStore) FindAllByAgentHost(_ context.Context, _ string) ([]*domain.AgentRegistration, error) {
-	return nil, nil
-}
-func (f *fakeAgentStore) FindExistingByFQDN(_ context.Context, _ string) ([]*domain.AgentRegistration, error) {
-	return nil, nil
-}
-func (f *fakeAgentStore) ListByOwner(_ context.Context, _ string, _ port.ListFilter) (*port.CursorPage[*domain.AgentRegistration], error) {
-	return nil, nil
-}
-func (f *fakeAgentStore) Delete(_ context.Context, _ int64) error { return nil }
-
-// Silence "unused" on timing imports the testbed may shed.
-var _ = time.Now

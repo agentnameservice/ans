@@ -52,7 +52,7 @@ func nextStepFor(agentID, status string) nextStep {
 		return nextStep{
 			Action:      "VALIDATE_DOMAIN",
 			Endpoint:    base + "/renewal/verify-acme",
-			Description: "Complete ACME challenges then POST to verify-acme endpoint",
+			Description: "Complete any issuer challenges, then POST to verify-acme",
 		}
 	case renewalStatusIssuingCertificate:
 		// Only re-POSTing verify-acme re-drives a pending order — GET

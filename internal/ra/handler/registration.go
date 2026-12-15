@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -248,29 +249,28 @@ func mapRegistrationResponse(resp *service.RegisterResponse, r *http.Request) *r
 	}
 	base := schemeOf(r) + "://" + r.Host + "/v2/ans/agents/" + resp.Registration.AgentID
 
-	// Register-time next-steps reflect the deferred-cert flow: certs
-	// only issue once verify-acme proves domain control, so the only
-	// step the operator can take right now is publish a challenge
-	// artifact and call verify-acme.
-	// The records surface on GET agent detail via registrationPending.dnsRecords
 	return &registrationPendingResponse{
 		AgentID:    resp.Registration.AgentID,
 		Status:     string(resp.Registration.Status),
 		AnsName:    resp.Registration.AnsName.String(),
 		Challenges: buildRegistrationChallenges(resp.Registration),
 		DNSRecords: dnsRecords,
-		NextSteps: []nextStepDTO{
-			{Action: "CONFIGURE_DNS",
-				Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath",
-				Endpoint:    base + "/verify-acme"},
-			{Action: "VALIDATE_DOMAIN",
-				Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live",
-				Endpoint:    base + "/verify-acme"},
-		},
-		ExpiresAt: rfc3339Zero(resp.Registration.CertOrder.ExpiresAt),
+		NextSteps:  registrationSteps(resp.Registration, base),
+		ExpiresAt:  rfc3339Zero(resp.Registration.CertOrder.ExpiresAt),
 		Links: []linkDTO{
 			{Rel: "self", Href: base},
 		},
+	}
+}
+
+func registrationSteps(reg *domain.AgentRegistration, base string) []nextStepDTO {
+	endpoint := base + "/verify-acme"
+	if len(reg.CertOrder.Challenges) == 0 {
+		return []nextStepDTO{{Action: "VALIDATE_DOMAIN", Description: "POST verify-acme to use the account's domain proof", Endpoint: endpoint}}
+	}
+	return []nextStepDTO{
+		{Action: "CONFIGURE_DNS", Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath", Endpoint: endpoint},
+		{Action: "VALIDATE_DOMAIN", Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live", Endpoint: endpoint},
 	}
 }
 
@@ -288,28 +288,31 @@ func buildRegistrationChallenges(reg *domain.AgentRegistration) []challengeDTO {
 	if reg.CertOrder.IsZero() {
 		return nil
 	}
-	expiresAt := rfc3339Zero(reg.CertOrder.ExpiresAt)
 	out := make([]challengeDTO, 0, len(reg.CertOrder.Challenges))
 	for _, ch := range reg.CertOrder.Challenges {
-		dto := challengeDTO{
-			Type:             string(ch.Type),
-			Token:            ch.Token,
-			KeyAuthorization: ch.KeyAuthorization,
-			ExpiresAt:        expiresAt,
-		}
-		switch ch.Type {
-		case domain.ChallengeTypeDNS01:
-			dto.DNSRecord = &challengeDNSRecordDTO{
-				Name:  ch.EffectiveDNSRecordName(reg.FQDN()),
-				Type:  "TXT",
-				Value: ch.EffectiveDNSRecordValue(),
-			}
-		case domain.ChallengeTypeHTTP01:
-			dto.HTTPPath = ch.EffectiveHTTPPath()
-		}
-		out = append(out, dto)
+		out = append(out, mapChallenge(ch, reg.FQDN(), reg.CertOrder.ExpiresAt))
 	}
 	return out
+}
+
+func mapChallenge(ch domain.Challenge, host string, expires time.Time) challengeDTO {
+	dto := challengeDTO{
+		Type:             string(ch.Type),
+		Token:            ch.Token,
+		KeyAuthorization: ch.KeyAuthorization,
+		ExpiresAt:        rfc3339Zero(expires),
+	}
+	switch ch.Type {
+	case domain.ChallengeTypeDNS01:
+		dto.DNSRecord = &challengeDNSRecordDTO{
+			Name:  ch.EffectiveDNSRecordName(host),
+			Type:  "TXT",
+			Value: ch.EffectiveDNSRecordValue(),
+		}
+	case domain.ChallengeTypeHTTP01:
+		dto.HTTPPath = ch.EffectiveHTTPPath()
+	}
+	return dto
 }
 
 // schemeOf returns "https" if the request was served over TLS or

@@ -91,7 +91,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 
 	csrSet := in.ServerCsrPEM != ""
 	byocSet := in.ServerCertificatePEM != ""
-	if csrSet == byocSet {
+	if csrSet == byocSet || (in.ServerCertificateChainPEM != "" && !byocSet) {
 		return nil, domain.NewValidationError(
 			"INVALID_RENEWAL_REQUEST",
 			"exactly one of serverCsrPEM or serverCertificatePEM must be provided")
@@ -127,7 +127,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		if err != nil {
 			return nil, certificateProviderError(err, "CERT_ORDER_FAILED", "create certificate order")
 		}
-		prepared, err := orderWithOwnerProof(order, now.Add(renewalChallengeWindow))
+		prepared, err := s.prepareOrder(ctx, reg.OwnerID, reg.FQDN(), order, now.Add(renewalChallengeWindow))
 		if err != nil {
 			return nil, domain.NewInternalError("CERT_ORDER_FAILED", "prepare renewal domain proof", err)
 		}
@@ -152,13 +152,13 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		// exists — but domain control must still be proven before the
 		// operator's cert goes live. The RA self-issues the
 		// validation challenges.
-		dns01, http01, err := generateChallengeTokens()
+		order, err := s.prepareOrder(ctx, reg.OwnerID, reg.FQDN(), &domain.CertificateOrder{State: domain.OrderStatePending}, now.Add(renewalChallengeWindow))
 		if err != nil {
-			return nil, domain.NewInternalError("CHALLENGE_GEN_FAILED", "generate challenge tokens", err)
+			return nil, err
 		}
 		renewal = domain.NewBYOCRenewal(agentID, reg.ID,
 			in.ServerCertificatePEM, in.ServerCertificateChainPEM,
-			domain.NewSelfIssuedOrder(dns01, http01, now.Add(renewalChallengeWindow)), now)
+			order, now)
 	}
 
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
@@ -332,22 +332,23 @@ func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, sc
 		return nil, err
 	}
 
+	var verified []domain.ChallengeType
 	if len(r.Validation.Challenges) == 0 {
-		s.logger.Warn().Str("agentId", agentID).Int64("renewalId", r.ID).Msg("pending renewal has no owner proof after upgrade")
-		return nil, domain.NewConflictError("CERT_ORDER_UPGRADE_REQUIRED", "renewal has no persisted owner proof; cancel it and submit a new renewal")
-	}
-	// Cached provider authorization is not proof by the current caller.
-	verified, verr := s.verifyChallengeArtifacts(ctx, reg.AnsName.FQDN(), r.Validation.Challenges)
-	if len(verified) == 0 {
-		if verr != nil {
-			return nil, fmt.Errorf("renewal acme verify: %w", verr)
+		if err := s.requireProof(ctx, reg); err != nil {
+			return nil, err
 		}
-		return nil, domain.NewValidationError(
-			"ACME_CHALLENGE_MISSING",
-			"no domain-control challenge artifact found — publish the DNS-01 TXT record or the HTTP-01 resource from challenges",
-		)
+	} else {
+		verified, err = s.verifyChallengeArtifacts(ctx, reg.FQDN(), r.Validation.Challenges)
+		if err != nil {
+			return nil, fmt.Errorf("renewal acme verify: %w", err)
+		}
+		if len(verified) == 0 {
+			return nil, domain.NewValidationError("ACME_CHALLENGE_MISSING", "no domain-control challenge artifact found")
+		}
+		if err := s.recordProof(ctx, &domain.DomainValidation{ID: fmt.Sprintf("renewal:%d", r.ID), OwnerID: reg.OwnerID, AgentID: agentID, Domain: reg.FQDN(), Challenge: domain.Challenge{Type: verified[0]}, ExpiresAt: r.Validation.ExpiresAt}); err != nil {
+			return nil, err
+		}
 	}
-
 	verifiedValidation, err := r.Validation.MarkVerified(now)
 	if err != nil {
 		return nil, err
@@ -499,6 +500,10 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if pending.ID != r.ID {
 			return domain.NewValidationError("RENEWAL_NOT_PENDING", "renewal was replaced during issuance")
 		}
+		if err := s.requireProof(txCtx, current); err != nil {
+			return err
+		}
+		reg.CertOrder = current.CertOrder
 		if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
 			return err
 		}
@@ -507,9 +512,9 @@ func (s *RegistrationService) commitCertificateRenewal(
 			if err := s.certs.SaveCSR(txCtx, reg.AgentID, signedCSR); err != nil {
 				return err
 			}
-			if err := s.agents.Save(txCtx, current); err != nil {
-				return err
-			}
+		}
+		if err := s.agents.Save(txCtx, current); err != nil {
+			return err
 		}
 		if err := s.renewals.Save(txCtx, r); err != nil {
 			return err

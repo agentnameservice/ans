@@ -64,8 +64,9 @@ func (s *RegistrationService) List(ctx context.Context, ownerID string, filter p
 // DetailResult carries everything the detail handler needs to build
 // an AgentDetails response.
 type DetailResult struct {
-	Registration *domain.AgentRegistration
-	Endpoints    []domain.AgentEndpoint
+	DomainValidation *DomainProof
+	Registration     *domain.AgentRegistration
+	Endpoints        []domain.AgentEndpoint
 }
 
 // GetByAgentID returns the agent's current state together with its
@@ -97,9 +98,15 @@ func (s *RegistrationService) GetByAgentID(ctx context.Context, agentID string) 
 	if byoc != nil {
 		reg.ServerCert = byoc
 	}
+	now := s.clock()
+	proof, err := s.agents.FindDomainProof(ctx, reg.OwnerID, reg.FQDN(), now)
+	if err != nil {
+		return nil, err
+	}
 	return &DetailResult{
-		Registration: reg,
-		Endpoints:    epSlice,
+		DomainValidation: proofResult(proof, now),
+		Registration:     reg,
+		Endpoints:        epSlice,
 	}, nil
 }
 
@@ -533,6 +540,16 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string, in
 		// Identity cert: persisted only when the agent registered with
 		// an identity CSR. SaveCSR upserts on csr_id so the same row
 		// flips PENDING → SIGNED.
+		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
+		if err != nil {
+			return err
+		}
+		if current.Status != domain.StatusPendingValidation {
+			return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration is no longer awaiting validation")
+		}
+		if err := s.requireProof(txCtx, reg); err != nil {
+			return err
+		}
 		if signedID != nil {
 			if err := s.certs.SaveCSR(txCtx, reg.AgentID, signedID); err != nil {
 				return err
@@ -591,11 +608,8 @@ func (s *RegistrationService) gateOrderChallenges(
 	case order.IsZero():
 		return nil, domain.NewValidationError("ACME_CHALLENGE_MISSING",
 			"registration has no persisted domain-control proof; register a new version")
-	case len(order.Challenges) == 0 && !order.VerifiedChallenge.IsValid():
-		s.logger.Warn().Str("agentId", reg.AgentID).Msg("legacy certificate order lacks persisted owner proof")
-		return nil, domain.NewConflictError("CERT_ORDER_UPGRADE_REQUIRED", "registration has no reusable owner proof; cancel where supported or let it expire, then register a new version")
 	case order.State == domain.OrderStateIssuing && order.VerifiedChallenge.IsValid():
-		return nil, nil
+		return nil, s.requireProof(ctx, reg)
 	case order.State == domain.OrderStateFailed:
 		// 422 (validation), not 409: the spec documents only 422 on
 		// verify-acme. Recovery is to cancel (POST /revoke — cancel
@@ -615,6 +629,15 @@ func (s *RegistrationService) gateOrderChallenges(
 		return nil, domain.NewValidationError("ACME_CHALLENGE_EXPIRED",
 			"the domain-control challenge window has expired; this registration will auto-expire — register a new version to retry")
 	}
+	if len(order.Challenges) == 0 {
+		return nil, s.requireProof(ctx, reg)
+	}
+	if order.OrderRef == "" {
+		err := s.requireProof(ctx, reg)
+		if err == nil || !errors.Is(err, domain.ErrConflict) {
+			return nil, err
+		}
+	}
 	verified, verr := s.verifyChallengeArtifacts(ctx, reg.FQDN(), order.Challenges)
 	if len(verified) > 0 {
 		// Record which challenge type satisfied the gate on the order
@@ -622,6 +645,9 @@ func (s *RegistrationService) gateOrderChallenges(
 		// validation method, but it is built in a later call
 		// (verify-dns) where this gate result is out of scope — without
 		// persisting it here the event builder could only guess.
+		if err := s.recordProof(ctx, &domain.DomainValidation{ID: "registration:" + reg.AgentID, OwnerID: reg.OwnerID, AgentID: reg.AgentID, Domain: reg.FQDN(), Challenge: domain.Challenge{Type: verified[0]}, ExpiresAt: order.ExpiresAt}); err != nil {
+			return nil, err
+		}
 		reg.CertOrder.RecordVerifiedChallenge(verified[0])
 		s.logger.Info().
 			Str("agentId", reg.AgentID).

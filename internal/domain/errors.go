@@ -27,6 +27,7 @@ var (
 // It wraps a sentinel error for type-based classification and
 // carries a machine-readable code and human-readable message.
 type Error struct {
+	Details    map[string]string
 	RetryAfter string // Optional upstream retry hint, emitted only as an HTTP header.
 	// Code is a machine-readable error code (e.g., "INVALID_ANS_NAME").
 	Code string

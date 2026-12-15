@@ -368,6 +368,9 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterReq
 
 	// Conflict preflight before heavy cert work: exact-name uniqueness
 	// and FQDN exclusivity (one-host-one-owner).
+	if err := checkProofScope(req.AnsName.FQDN(), req.AnsName.FQDN(), domain.ChallengeTypeDNS01); err != nil {
+		return nil, err
+	}
 	if err := s.preflightRegistrationConflicts(ctx, req.AnsName, req.OwnerID); err != nil {
 		return nil, err
 	}
@@ -427,6 +430,9 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterReq
 	// the server CSR (CSR path); BYOC is already a cert and doesn't
 	// need signing here.
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
+		if err := s.preflightRegistrationConflicts(txCtx, reg.AnsName, reg.OwnerID); err != nil {
+			return err
+		}
 		if err := s.agents.Save(txCtx, reg); err != nil {
 			return err
 		}
@@ -511,7 +517,7 @@ func (s *RegistrationService) resolveServerCertInput(
 ) (serverCertInput, error) {
 	csrSet := req.ServerCsrPEM != ""
 	byocSet := req.ServerCertificatePEM != ""
-	if csrSet == byocSet {
+	if csrSet == byocSet || (req.ServerCertificateChainPEM != "" && !byocSet) {
 		return serverCertInput{}, domain.NewValidationError(
 			"INVALID_SERVER_CERT_INPUT",
 			"exactly one of serverCsrPEM or serverCertificatePEM must be provided",
@@ -524,11 +530,9 @@ func (s *RegistrationService) resolveServerCertInput(
 		if err != nil {
 			return serverCertInput{}, domain.NewCertificateError("INVALID_SERVER_CERT", err.Error())
 		}
-		dns01, http01, err := generateChallengeTokens()
+		order, err := s.prepareOrder(ctx, req.OwnerID, req.AnsName.FQDN(), &domain.CertificateOrder{State: domain.OrderStatePending}, now.Add(registrationChallengeWindow))
 		if err != nil {
-			return serverCertInput{}, domain.NewInternalError(
-				"CHALLENGE_GEN_FAILED", "generate ACME challenge", err,
-			)
+			return serverCertInput{}, err
 		}
 		return serverCertInput{
 			byocCert: &domain.ByocServerCertificate{
@@ -541,7 +545,7 @@ func (s *RegistrationService) resolveServerCertInput(
 				ValidToTimestamp:        v.ValidTo,
 				Fingerprint:             v.Fingerprint,
 			},
-			order: domain.NewSelfIssuedOrder(dns01, http01, now.Add(registrationChallengeWindow)),
+			order: order,
 		}, nil
 	}
 
@@ -558,7 +562,7 @@ func (s *RegistrationService) resolveServerCertInput(
 	if err != nil {
 		return serverCertInput{}, certificateProviderError(err, "CERT_ORDER_FAILED", "create certificate order")
 	}
-	order, err := orderWithOwnerProof(created, now.Add(registrationChallengeWindow))
+	order, err := s.prepareOrder(ctx, req.OwnerID, req.AnsName.FQDN(), created, now.Add(registrationChallengeWindow))
 	if err != nil {
 		return serverCertInput{}, domain.NewInternalError("CERT_ORDER_FAILED", "prepare domain-control proof", err)
 	}
@@ -566,20 +570,7 @@ func (s *RegistrationService) resolveServerCertInput(
 	return serverCertInput{serverCSR: &srvCSR, order: order}, nil
 }
 
-// preflightRegistrationConflicts rejects a registration that collides with
-// an existing one before any certificate work: the exact versioned ANS
-// name is already registered (ANS_NAME_TAKEN), or the FQDN is held live by
-// a different owner (AGENT_HOST_TAKEN — the one-host-one-owner rule). The
-// host rule is checked at every progression step (register, verify-acme,
-// verify-dns) via ensureHostNotTakenByOther as a cheap fast-fail; the
-// AUTHORITATIVE decision is commitActivation's in-tx re-check, which
-// under the store's single writer deterministically aborts whichever
-// racer commits second (and refuses to resurrect a row a rival
-// conflict-cancelled mid-seal). A racer that loses after sealing leaves
-// an orphaned AGENT_REGISTERED leaf — the same benign residue the
-// seal/commit crash window accepts. A pre-seal host claim (cf. the
-// identity lane's nonce claim) would avoid spending that seal at all and
-// can land as a later optimization; correctness does not depend on it.
+// Check before opening an order and again in the transaction that reserves the name.
 func (s *RegistrationService) preflightRegistrationConflicts(ctx context.Context, ansName domain.AnsName, ownerID string) error {
 	exists, err := s.agents.ExistsByAnsName(ctx, ansName)
 	if err != nil {
@@ -915,6 +906,9 @@ func (s *RegistrationService) buildActivationLeaf(
 	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
 	schemaVersion string, now time.Time,
 ) (string, []byte, error) {
+	if err := s.requireProof(ctx, reg); err != nil {
+		return "", nil, err
+	}
 	// Replaying an already signed activation must not depend on a fresh
 	// certificate lookup. Check validity when preparing the original event.
 	cert, err := s.loadServerCert(ctx, reg.AgentID)

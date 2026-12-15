@@ -177,6 +177,7 @@ func TestBYOCRenewal_ChallengeAndCancellationDoNotChangeLiveCertificate(t *testi
 	ctx := context.Background()
 	fx := newRegFixture(t)
 	id := registerAndActivate(t, fx, fx.svc)
+	invalidateProofs(t, fx)
 	before, err := fx.byoc.FindLatestValidByAgentID(ctx, id)
 	if err != nil {
 		t.Fatal(err)

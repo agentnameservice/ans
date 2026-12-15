@@ -16,17 +16,12 @@ func (s *RegistrationService) createServerOrder(ctx context.Context, ownerID, fq
 		s.logger.Warn().Err(err).Str("fqdn", fqdn).Msg("certificate order creation unavailable")
 		return nil, err
 	}
-	if order != nil && len(order.Challenges) == 0 {
-		s.logger.Info().Str("fqdn", fqdn).Msg("provider authorization has no challenge; fresh RA owner proof required")
-	}
 	return order, nil
 }
 
-// orderWithOwnerProof separates provider authorization from this registration's
-// proof. A shared CA account's cached authorization is not proof by its caller.
-// Already-authorized orders therefore receive fresh, persisted RA challenges;
-// the provider handle is retained for finalization after that proof succeeds.
-func orderWithOwnerProof(created *domain.CertificateOrder, deadline time.Time) (domain.CertificateOrder, error) {
+// prepareOrder always relays issuer challenges. When the issuer requires
+// none, an eligible account proof can satisfy the RA independently.
+func (s *RegistrationService) prepareOrder(ctx context.Context, ownerID, host string, created *domain.CertificateOrder, deadline time.Time) (domain.CertificateOrder, error) {
 	if created == nil {
 		return domain.CertificateOrder{}, errors.New("certificate issuer returned no order")
 	}
@@ -39,6 +34,15 @@ func orderWithOwnerProof(created *domain.CertificateOrder, deadline time.Time) (
 		order.ExpiresAt = deadline
 	}
 	if len(order.Challenges) == 0 {
+		now := s.clock()
+		proof, err := s.agents.FindDomainProof(ctx, ownerID, host, now)
+		if err != nil {
+			return domain.CertificateOrder{}, err
+		}
+		if proof.Reusable(now) {
+			order.State = domain.OrderStatePending
+			return order, nil
+		}
 		dns01, http01, err := generateChallengeTokens()
 		if err != nil {
 			return domain.CertificateOrder{}, err

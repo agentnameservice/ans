@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -114,6 +115,7 @@ func (h *LifecycleHandler) Detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	details := mapAgentDetails(res, r, h.svc)
+	details.DomainValidation = res.DomainValidation
 	if h.identities != nil {
 		linked, lerr := h.identities.LinkedIdentitiesForAgent(r.Context(), agentID)
 		if lerr != nil {
@@ -311,15 +313,57 @@ func (h *LifecycleHandler) VerifyRenewalACME(w http.ResponseWriter, r *http.Requ
 	WriteJSON(w, status, mapRenewalVerification(agentID, res))
 }
 
-// ----- POST /v2/ans/agents/{agentId}/verify-acme -----
+// StartDomainValidation provides a challenge without starting an issuance order.
+func (h *LifecycleHandler) StartDomainValidation(w http.ResponseWriter, r *http.Request) {
+	id, ok := identityFromRequest(r)
+	if !ok {
+		h.writeError(w, domain.NewUnauthorizedError("NO_IDENTITY", "authentication required"))
+		return
+	}
+	var req struct {
+		Domain string               `json:"domain"`
+		Method domain.ChallengeType `json:"method"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && err != io.EOF {
+		h.writeError(w, domain.NewValidationError("BAD_JSON", "invalid domain validation request"))
+		return
+	}
+	v, err := h.svc.StartDomainValidation(r.Context(), id.Subject, chi.URLParam(r, "agentId"), req.Domain, req.Method)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusAccepted, struct {
+		ValidationID string       `json:"validationId"`
+		Domain       string       `json:"domain"`
+		Challenge    challengeDTO `json:"challenge"`
+	}{v.ID, v.Domain, mapChallenge(v.Challenge, v.Domain, v.ExpiresAt)})
+}
 
-// VerifyACME handles POST .../verify-acme. No request body. Always
-// 202: domain validation succeeded and certificates are either issued
-// (status PENDING_DNS, phase DNS_PROVISIONING) or still being
-// finalized by an asynchronous issuer (status PENDING_VALIDATION,
-// phase CERTIFICATE_ISSUANCE — the caller re-POSTs to re-drive).
+// VerifyACME completes either a standalone challenge or the registration order.
 func (h *LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
+	var req struct {
+		ValidationID string `json:"validationId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != io.EOF {
+		if err != nil || req.ValidationID == "" {
+			h.writeError(w, domain.NewValidationError("INVALID_VALIDATION", "expected a validationId or no body"))
+			return
+		}
+		id, ok := identityFromRequest(r)
+		if !ok {
+			h.writeError(w, domain.NewUnauthorizedError("NO_IDENTITY", "authentication required"))
+			return
+		}
+		proof, err := h.svc.CompleteDomainValidation(r.Context(), id.Subject, agentID, req.ValidationID)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, proof)
+		return
+	}
 	res, err := h.svc.VerifyACME(r.Context(), agentID, service.VerifyInput{})
 	if err != nil {
 		h.writeError(w, err)

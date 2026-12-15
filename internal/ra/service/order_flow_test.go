@@ -862,6 +862,7 @@ func TestRenewal_BornReadyOrder_RequiresOwnerProof(t *testing.T) {
 	fx := newRegFixture(t)
 	activateSvc := rebuildWithIssuer(fx, fx.serverCA, dns.NewNoopVerifier(), nil)
 	agentID := registerAndActivate(t, fx, activateSvc)
+	invalidateProofs(t, fx)
 
 	svc := rebuildWithIssuer(fx, bornReadyIssuer{real: fx.serverCA}, failingDNSVerifier{}, nil)
 	sub, err := svc.SubmitServerCertRenewal(context.Background(), agentID, service.SubmitRenewalInput{
@@ -977,11 +978,6 @@ func TestGetServerCertRenewal_CompletionIndependentOfCertificateLookup(t *testin
 	}
 }
 
-// TestSubmitRenewal_BYOC_HappyPath pins the bring-your-own-cert
-// renewal branch: no provider order is created (the operator supplies
-// the cert), the validated leaf is persisted to the BYOC store, and
-// the RA self-issues domain-control challenges the operator must prove
-// before the new cert goes live.
 func TestSubmitRenewal_BYOC_HappyPath(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
@@ -999,14 +995,15 @@ func TestSubmitRenewal_BYOC_HappyPath(t *testing.T) {
 	if res.CsrID != "" {
 		t.Errorf("BYOC renewal must not mint a CSR id, got %q", res.CsrID)
 	}
-	if res.Renewal == nil || len(res.Renewal.Validation.Challenges) == 0 {
-		t.Fatalf("BYOC renewal must self-issue challenges: %+v", res.Renewal)
+	if res.Renewal == nil || len(res.Renewal.Validation.Challenges) != 0 {
+		t.Fatalf("BYOC renewal can reuse the activation proof: %+v", res.Renewal)
 	}
-	// The validated cert must be persisted to the BYOC store before the
-	// renewal completes.
-	stored, err := fx.byoc.FindLatestValidByAgentID(context.Background(), agentID)
-	if err != nil || stored == nil {
-		t.Fatalf("BYOC cert not persisted at submit: cert=%v err=%v", stored, err)
+	if _, err := svc.VerifyRenewalACME(t.Context(), agentID); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := fx.byoc.FindByAgentID(t.Context(), agentID)
+	if err != nil || len(stored) != 2 {
+		t.Fatalf("expected both server bindings: %v, %v", stored, err)
 	}
 }
 
@@ -1276,14 +1273,7 @@ func TestVerifyDNS_DNS01Gate_SealsACMEDNS01(t *testing.T) {
 	}
 }
 
-// TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation covers rows
-// that predate verified-challenge recording (pre-migration-012 rows
-// mid-flow during a deploy): with no recorded method the builder must
-// OMIT domainValidation from the sealed attestation rather than
-// fabricate one — the log is append-only and a wrong method token can
-// never be corrected. Omission is valid: the field is optional in
-// both lanes' attestation schemas.
-func TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation(t *testing.T) {
+func TestVerifyDNS_MethodAloneDoesNotAuthorizeActivation(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
 
@@ -1295,24 +1285,9 @@ func TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation(t *testing.T) {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
-	// Simulate a row written before recording existed: strip the
-	// recorded method the gate just persisted.
-	stored, err := fx.agents.FindByAgentID(context.Background(), agentID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored.CertOrder.VerifiedChallenge = ""
-	if err := fx.agents.Save(context.Background(), stored); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-dns: %v", err)
-	}
-	raw := claimAgentRegistered(t, fx, event.SchemaVersion)
-	if strings.Contains(string(raw), `"domainValidation"`) {
-		t.Fatalf("domainValidation must be omitted when the gate method was never recorded; canonical event: %s", raw)
-	}
+	invalidateProofs(t, fx)
+	_, err := fx.svc.VerifyDNS(t.Context(), agentID, service.VerifyInput{})
+	mustErrCode(t, err, "DOMAIN_VALIDATION_REQUIRED")
 }
 
 // Compile-time interface checks for the fakes and the ACME adapter.

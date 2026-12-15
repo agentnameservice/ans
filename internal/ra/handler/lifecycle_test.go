@@ -1152,6 +1152,7 @@ func newHandlerFixture(t *testing.T) *handlerFixture {
 	r.With(readOwn).Get("/v2/ans/agents/{agentId}/certificates/identity", lifeH.GetIdentityCerts)
 	r.With(readOwn).Get("/v2/ans/agents/{agentId}/certificates/server", lifeH.GetServerCerts)
 	r.With(readOwn).Get("/v2/ans/agents/{agentId}/csrs/{csrId}/status", lifeH.GetCSRStatus)
+	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/domain-validation", lifeH.StartDomainValidation)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/verify-acme", lifeH.VerifyACME)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/verify-dns", lifeH.VerifyDNS)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/revoke", lifeH.Revoke)

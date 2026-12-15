@@ -73,6 +73,7 @@ func mapListResponse(res *service.ListResult) listResponse {
 // ----- Detail DTO (matches V2 spec AgentDetails §1086) -----
 
 type agentDetails struct {
+	DomainValidation      *service.DomainProof         `json:"domainValidation,omitempty"`
 	AgentID               string                       `json:"agentId"`
 	AgentDisplayName      string                       `json:"agentDisplayName"`
 	AgentDescription      string                       `json:"agentDescription,omitempty"`
@@ -214,15 +215,8 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 			AnsName:    reg.AnsName.String(),
 			Challenges: buildRegistrationChallenges(reg),
 			DNSRecords: nil,
-			NextSteps: []nextStepDTO{
-				{Action: "CONFIGURE_DNS",
-					Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath",
-					Endpoint:    base + "/verify-acme"},
-				{Action: "VALIDATE_DOMAIN",
-					Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live",
-					Endpoint:    base + "/verify-acme"},
-			},
-			ExpiresAt: rfc3339Zero(reg.CertOrder.ExpiresAt),
+			NextSteps:  registrationSteps(reg, base),
+			ExpiresAt:  rfc3339Zero(reg.CertOrder.ExpiresAt),
 			Links: []linkDTO{
 				{Rel: "self", Href: base},
 			},
