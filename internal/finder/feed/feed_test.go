@@ -51,6 +51,10 @@ func TestEventItem_VersionMatchesName(t *testing.T) {
 	if err := it.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	it.Version = "2.0.0"
+	if err := it.Validate(); err == nil {
+		t.Fatal("accepted version inconsistent with name")
+	}
 	it.AnsName = "ans://" + it.AgentHost
 	if err := it.Validate(); err == nil {
 		t.Fatal("unexpected version on a versionless name")

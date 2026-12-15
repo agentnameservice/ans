@@ -227,28 +227,22 @@ honestly in the adapter).
 stateDiagram-v2
     [*] --> Active: REGISTERED applies<br/>(replace full row set for ansName)
     Active --> Active: RENEWED applies —<br/>delete all rows for ansName,<br/>insert new set (endpoint sets<br/>can shrink or change)
-    Active --> Tombstoned: REVOKED / DEPRECATED<br/>(suppression keyed by ansName,<br/>guarded by created_at ordering)
-    Tombstoned --> Active: later REGISTERED<br/>(re-registration revives)
-    Active --> Hidden: expiresAt passes<br/>(serve-time policy)
+    Active --> Tombstoned: REVOKED / DEPRECATED by registration ID
+    Active --> Hidden: expiresAt passes
+    Hidden --> Active: RENEWED restores eligibility
     Tombstoned --> [*]
 ```
 
-Two correctness rules earned the hard way in review:
+An active projection replaces the full endpoint set for its ANS name.
+Changing or dropping a URL removes the stale index entry. An empty
+projection leaves the previous set intact.
 
-1. **Replace-by-registration, not upsert-by-key.** An Active event's
-   projection is the *complete* row set for its `ansName` at that log
-   position. Apply deletes every row for the name, then inserts the new
-   batch (duplicate `(type,url)` within one event — legal when two
-   same-protocol endpoints share the well-known fallback — is deduped
-   last-write-wins). Without this, a renamed artifact URL would leave
-   the stale row discoverable forever.
-2. **Ordering guards both directions.** A tombstone only suppresses
-   rows with `created_at <=` its own (a stale replayed revoke cannot
-   bury a newer registration), and an Active apply skips when a newer
-   tombstone exists (a cursor-reset replay cannot transiently
-   un-revoke). A tombstone that suppresses zero rows while Active rows
-   exist logs a WARN — silence is not an acceptable failure mode for
-   revocation.
+The index retains revocation and deprecation by registration ID and
+name across feed replays. A renewal cannot undo either. A producer
+clock step-back triggers a warning and the registration stays hidden.
+A new ID can claim a released versionless name, even if both events
+have the same timestamp. Replaying the earlier registration or its
+revocation leaves the new holder's entries intact.
 
 Search scores map bm25 onto 0–100 — **relevance, never trust** (ARD
 §3.4). Facets (`/v1/explore`) are real `GROUP BY` aggregations over

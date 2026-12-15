@@ -98,6 +98,7 @@ func FromEvent(item feed.EventItem, opts Options) (Projection, error) {
 	case feed.EventTypeAgentDeprecated:
 		return tombstone(item, LifecycleDeprecated), nil
 	case feed.EventTypeAgentRegistered, feed.EventTypeAgentRenewed:
+		item.Version = sanitizeText(item.Version)
 		if err := item.Validate(); err != nil {
 			return Projection{}, err
 		}
@@ -173,7 +174,7 @@ func projectActive(item feed.EventItem, opts Options) Projection {
 		urn:         urn,
 		displayName: displayName,
 		description: sanitizeText(item.AgentDescription),
-		version:     sanitizeText(item.Version),
+		version:     item.Version,
 		trust:       buildTrustManifest(host, item.AgentID, opts),
 	}
 

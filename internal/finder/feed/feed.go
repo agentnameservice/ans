@@ -191,8 +191,8 @@ func (e EventItem) validateIdentityKeys(checkVersion bool) error {
 		)
 	}
 
-	if checkVersion && parsed.HasVersion() != (strings.TrimSpace(e.Version) != "") {
-		return fmt.Errorf("feed: EventItem version %q is inconsistent with the name form", e.Version)
+	if checkVersion && e.Version != parsed.VersionString() && e.Version != parsed.VersionSegment() {
+		return fmt.Errorf("feed: EventItem version %q does not match ansName", e.Version)
 	}
 	return nil
 }
