@@ -216,7 +216,7 @@ func applyTombstone(ctx context.Context, tx *sqlx.Tx, pe project.ProjectedEntry)
 		return false, fmt.Errorf("sqlitefinder: record registration tombstone: %w", err)
 	}
 	var rows []struct {
-		ID        int64
+		ID        int64  `db:"id"`
 		CreatedAt string `db:"created_at"`
 	}
 	if err := tx.SelectContext(ctx, &rows, `SELECT id, created_at FROM finder_entries
