@@ -6,11 +6,6 @@ import (
 	"time"
 )
 
-// The wrapper parser is the schema-agnostic boundary the badge/audit
-// read path depends on — it must stay tolerant of both V1 and V2
-// payload shapes (which differ in the inner `event` block) and must
-// refuse malformed JSON at the outer layer.
-
 func TestParseEnvelopeWrapper_V2Shape(t *testing.T) {
 	t.Parallel()
 	// V2 attestations use unified `identityCerts[]` / `serverCerts[]`
@@ -60,7 +55,7 @@ func TestParseEnvelopeWrapper_V2Shape(t *testing.T) {
 	}
 	// min(identity=2027-04, server=2027-01) = 2027-01.
 	want, _ := time.Parse(time.RFC3339, "2027-01-01T00:00:00Z")
-	if got := w.certExpiresAt(); !got.Equal(want) {
+	if got := w.expiry; !got.Equal(want) {
 		t.Errorf("certExpiresAt: got %v, want %v", got, want)
 	}
 }
@@ -103,7 +98,7 @@ func TestParseEnvelopeWrapper_V1Shape(t *testing.T) {
 		t.Errorf("Status: expected empty, got %q", w.Status)
 	}
 	want, _ := time.Parse(time.RFC3339, "2028-01-01T00:00:00Z")
-	if got := w.certExpiresAt(); !got.Equal(want) {
+	if got := w.expiry; !got.Equal(want) {
 		t.Errorf("certExpiresAt: got %v, want %v", got, want)
 	}
 }
@@ -127,7 +122,7 @@ func TestEnvelopeWrapper_CertificateOverlapUsesLatestInEachFamily(t *testing.T) 
 				t.Fatal(err)
 			}
 			want := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
-			if got := w.certExpiresAt(); !got.Equal(want) {
+			if got := w.expiry; !got.Equal(want) {
 				t.Fatalf("overlap expires at %v, want %v", got, want)
 			}
 		})
@@ -156,7 +151,7 @@ func TestEnvelopeWrapper_CertExpiresAt_MissingPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseEnvelopeWrapper(%q): %v", raw, err)
 		}
-		if got := w.certExpiresAt(); !got.IsZero() {
+		if got := w.expiry; !got.IsZero() {
 			t.Errorf("certExpiresAt(%q): got %v, want zero", raw, got)
 		}
 	}
@@ -166,11 +161,40 @@ func TestEnvelopeWrapper_CertExpiresAt_MalformedPayload(t *testing.T) {
 	t.Parallel()
 	for _, raw := range []string{
 		`{"payload":"not-an-object"}`,
+		`{"payload":{"producer":{"event":{"expiresAt":"invalid"}}}}`,
+		`{"payload":{"producer":{"event":{"attestations":{"serverCert":{"notAfter":"invalid"}}}}}}`,
 		`{"payload":{"producer":{"event":{"attestations":{"identityCerts":[{"notAfter":"invalid"}]}}}}}`,
 		`{"payload":{"producer":{"event":{"attestations":{"validServerCerts":[{"notAfter":"invalid"}]}}}}}`,
 	} {
 		if _, err := parseEnvelopeWrapper(raw); err == nil {
 			t.Fatalf("malformed certificate evidence accepted: %s", raw)
 		}
+	}
+}
+
+func TestEnvelopeWrapper_LegacyDatesAndEmptyRoles(t *testing.T) {
+	const early = "2027-01-01T00:00:00Z"
+	const late = "2028-01-01T00:00:00Z"
+	for _, tc := range []struct {
+		name, schema, declared, attest, want string
+		noServer                             bool
+	}{
+		{"singleton", "V1", "", `{"serverCert":{"notAfter":"2027-01-01T00:00:00Z"}}`, early, false},
+		{"empty rotation", "V1", late, `{"validServerCerts":[],"serverCert":{"notAfter":"2027-01-01T00:00:00Z"}}`, late, false},
+		{"event cap", "V2", early, `{"serverCerts":[{"notAfter":"2028-01-01T00:00:00Z"}]}`, early, false},
+		{"undated overlap", "V2", late, `{"serverCerts":[{},{"notAfter":"2027-01-01T00:00:00Z"}]}`, late, false},
+		{"no caller", "V3", late, `{"identityCerts":[],"serverCerts":[{"notAfter":"2028-01-01T00:00:00Z"}]}`, late, false},
+		{"no server", "V3", late, `{"identityCerts":[],"serverCerts":[]}`, late, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{"schemaVersion":%q,"payload":{"producer":{"event":{"expiresAt":%q,"attestations":%s}}}}`, tc.schema, tc.declared, tc.attest)
+			w, err := parseEnvelopeWrapper(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.expiry.Format(time.RFC3339) != tc.want || w.noServer != tc.noServer {
+				t.Fatalf("expiry %s, noServer %t, want %s and %t", w.expiry, w.noServer, tc.want, tc.noServer)
+			}
+		})
 	}
 }
