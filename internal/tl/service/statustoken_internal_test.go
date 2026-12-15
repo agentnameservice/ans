@@ -37,37 +37,6 @@ func envelopeJSON(t *testing.T, attestations any) string {
 	return string(raw)
 }
 
-// Current lifecycle status is shared by badge and status-token services.
-func TestCurrentAgentStatus_LifecycleStates(t *testing.T) {
-	for ev, want := range map[string]BadgeStatus{
-		"AGENT_REGISTERED": BadgeActive, "AGENT_RENEWED": BadgeActive,
-		"AGENT_REVOKED": BadgeRevoked, "AGENT_DEPRECATED": BadgeDeprecated,
-	} {
-		if got := currentAgentStatus(&sqlitetl.EventRecord{EventType: ev}, time.Time{}, time.Now(), 30*24*time.Hour); got != want {
-			t.Errorf("status of %s = %s, want %s", ev, got, want)
-		}
-	}
-}
-
-// ----- isTerminal -----
-//
-// REVOKED / EXPIRED are the only terminal statuses; DEPRECATED is
-// not terminal because the agent is still reachable. Pin every case.
-func TestIsTerminal_Cases(t *testing.T) {
-	cases := map[string]bool{
-		"REVOKED":    true,
-		"EXPIRED":    true,
-		"ACTIVE":     false,
-		"DEPRECATED": false,
-		"":           false,
-	}
-	for status, want := range cases {
-		if got := isTerminal(status); got != want {
-			t.Errorf("isTerminal(%q): got %v want %v", status, got, want)
-		}
-	}
-}
-
 // ----- drillAttestations -----
 //
 // Each cast in drillAttestations is a defensive guard against a

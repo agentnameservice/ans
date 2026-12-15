@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
 )
@@ -45,13 +44,8 @@ import (
 // The handler-side conversion (toDomainDiscoveryProfiles) preserves
 // the nil-vs-empty distinction, but both nil and empty normalize to the
 // default here so the distinction no longer changes the outcome.
-//
-// V1 detection routes through isV1Lane (lifecycle.go) so a future
-// schema-version evolution updates one site, not several. The error
-// message references ValidDiscoveryProfiles() so adding a third profile
-// is a one-place change.
 func applyDiscoveryProfiles(reg *domain.AgentRegistration, req RegisterRequest) error {
-	if isV1Lane(req.SchemaVersion) {
+	if req.SchemaVersion == "V1" {
 		reg.DiscoveryProfiles = []domain.DiscoveryProfile{domain.DiscoveryProfileANSTXT}
 		return nil
 	}
@@ -80,25 +74,14 @@ func applyDiscoveryProfiles(reg *domain.AgentRegistration, req RegisterRequest) 
 	return nil
 }
 
-// loadServerCert returns the agent's latest valid server certificate,
-// or (nil, nil) when none is on file. A genuinely-absent cert
-// (ErrNotFound) is normal — CSR-path registrations may not have one
-// yet, and ComputeRequiredDNSRecords simply omits the TLSA record.
-//
-// Any OTHER store error is propagated. Callers fold this cert into
-// terminal, immutable artifacts — the TLSA record an operator
-// publishes, and the serverCerts[] of the signed AGENT_REGISTERED leaf
-// in the append-only log. Swallowing a transient store failure (busy
-// timeout, I/O) would silently drop the cert and emit a permanently
-// wrong attestation from a recoverable fault, so absence and failure
-// must never be conflated here.
+// loadServerCert returns nil when the order has no current server certificate.
 func (s *RegistrationService) loadServerCert(
 	ctx context.Context, agentID string,
 ) (*domain.ByocServerCertificate, error) {
 	cert, err := s.byoc.FindLatestValidByAgentID(ctx, agentID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil //nolint:nilnil // (nil, nil) signals "no server cert on file"; callers distinguish via the nil pointer and skip the TLSA record
+			return nil, nil //nolint:nilnil // (nil, nil) signals "no server cert on file"; callers distinguish via the nil pointer
 		}
 		return nil, err
 	}
@@ -138,43 +121,6 @@ func fingerprintOf(pemStr string) (string, error) {
 	}
 	sum := sha256.Sum256(block.Bytes)
 	return "SHA256:" + hex.EncodeToString(sum[:]), nil
-}
-
-// agentCertExpiry returns the effective `expiresAt` value for a
-// lifecycle event: the earlier of the latest attested identity and server
-// expirations. A lapsed family's retained certificate keeps that expiry in the
-// past; old overlap certificates do not expire their valid replacements.
-// Formatted as RFC3339 UTC. Returns
-// "" when no cert is attested — callers can decide whether to surface
-// that case (e.g., post-revocation events may have no live certs).
-//
-// Required at the event level by the reference TL spec
-// (`payload.producer.event.expiresAt`); the badge service derives
-// WARNING / EXPIRED transitions from this value.
-func agentCertExpiry(stored []*domain.StoredCertificate, servers []*domain.ByocServerCertificate, now time.Time) string {
-	var identityExpiry, serverExpiry time.Time
-	for _, c := range stored {
-		if c == nil || c.Status != domain.CertStatusValid || now.Before(c.IssueTimestamp) {
-			continue
-		}
-		t := c.ExpirationTimestamp
-		if t.After(identityExpiry) {
-			identityExpiry = t
-		}
-	}
-	for _, c := range servers {
-		if c != nil && !now.Before(c.ValidFromTimestamp) && c.ValidToTimestamp.After(serverExpiry) {
-			serverExpiry = c.ValidToTimestamp
-		}
-	}
-	earliest := identityExpiry
-	if earliest.IsZero() || (!serverExpiry.IsZero() && serverExpiry.Before(earliest)) {
-		earliest = serverExpiry
-	}
-	if earliest.IsZero() {
-		return ""
-	}
-	return earliest.UTC().Format(time.RFC3339)
 }
 
 // metadataHashesFromEndpoints builds the per-protocol metadata-hash

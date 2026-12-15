@@ -106,7 +106,7 @@ func TestIdentityCodec_RejectsAgentBody(t *testing.T) {
 // eventType for the closed agent enums + missing ansId).
 func TestAgentCodecs_RejectIdentityBody(t *testing.T) {
 	t.Parallel()
-	if _, _, err := (v2Codec{}).ParseAndBuild(
+	if _, _, err := (agentCodec{}).ParseAndBuild(
 		[]byte(validIdentityBody), "ra-test", "k", "s", "l"); err == nil {
 		t.Fatal("identity body must fail the V2 agent codec")
 	}

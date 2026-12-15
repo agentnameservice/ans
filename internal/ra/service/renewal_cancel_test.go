@@ -53,7 +53,7 @@ func TestCancelRenewal_ConcurrentCompletionPreservesPublishedRenewal(t *testing.
 			if err != nil || completed.CompletedAt.IsZero() {
 				t.Fatalf("cancellation removed the completed renewal: %+v err=%v", completed, err)
 			}
-			assertRenewalSnapshot(t, fx, "V2", 1, 2)
+			assertRenewalSnapshot(t, fx, "V3", 1, 2)
 		})
 	}
 }

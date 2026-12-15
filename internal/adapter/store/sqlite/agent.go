@@ -33,6 +33,9 @@ func NewAgentStore(db *DB) *AgentStore { return &AgentStore{db: db} }
 // generations — its semantic (challenge-window expiry) is unchanged,
 // so it stores the order expiry.
 type agentRow struct {
+	CancelledForHost         bool           `db:"cancelled_for_host"`
+	CancellationReason       string         `db:"cancellation_reason"`
+	NameReleased             bool           `db:"name_released"`
 	ID                       int64          `db:"id"`
 	AgentID                  string         `db:"agent_id"`
 	OwnerID                  string         `db:"owner_id"`
@@ -63,11 +66,13 @@ func (r agentRow) toDomain() (*domain.AgentRegistration, error) {
 	}
 
 	reg := &domain.AgentRegistration{
-		ID:      r.ID,
-		AgentID: r.AgentID,
-		OwnerID: r.OwnerID,
-		AnsName: ansName,
-		Status:  domain.RegistrationStatus(r.Status),
+		ID:                 r.ID,
+		AgentID:            r.AgentID,
+		OwnerID:            r.OwnerID,
+		AnsName:            ansName,
+		Status:             domain.RegistrationStatus(r.Status),
+		CancelledForHost:   r.CancelledForHost,
+		CancellationReason: domain.RevocationReason(r.CancellationReason),
 		Details: domain.RegistrationDetails{
 			RegistrationTimestamp: msToTime(r.RegistrationTimestampMs),
 			DisplayName:           r.DisplayName,
@@ -239,7 +244,7 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
 			agent.OwnerID,
 			agent.AnsName.String(),
 			agent.AnsName.FQDN(),
-			agent.AnsName.Version().String(),
+			agent.AnsName.VersionString(),
 			string(agent.Status),
 			agent.Details.DisplayName,
 			agent.Details.Description,
@@ -266,6 +271,8 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
 	const q = `
         UPDATE agent_registrations SET
             status = ?,
+            cancelled_for_host = ?,
+            cancellation_reason = ?,
             display_name = ?,
             description = ?,
             last_renewal_timestamp_ms = ?,
@@ -277,10 +284,11 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
             acme_challenge_expires_at_ms = ?,
             discovery_profiles = ?,
             updated_at_ms = ?
-        WHERE id = ? AND (status != 'REVOKED' OR ? = 'REVOKED')
+        WHERE id = ? AND (status NOT IN ('REVOKED','EXPIRED','FAILED') OR ? = status)
           AND (status != 'DEPRECATED' OR ? IN ('DEPRECATED', 'REVOKED'))`
 	res, err := s.db.extx(ctx).ExecContext(ctx, q,
 		string(agent.Status),
+		agent.CancelledForHost, string(agent.CancellationReason),
 		agent.Details.DisplayName,
 		agent.Details.Description,
 		nullableMs(agent.Details.LastRenewalTimestamp),
@@ -325,20 +333,20 @@ func (s *AgentStore) FindByAgentID(ctx context.Context, agentID string) (*domain
 	return r.toDomain()
 }
 
-// FindByAnsName looks up a registration by versioned ANS name.
+// FindByAnsName looks up the current reservation for a name.
 func (s *AgentStore) FindByAnsName(ctx context.Context, ansName domain.AnsName) (*domain.AgentRegistration, error) {
 	var r agentRow
-	const q = `SELECT * FROM agent_registrations WHERE ans_name = ?`
+	const q = `SELECT * FROM agent_registrations WHERE ans_name = ? AND name_released = 0`
 	if err := s.db.extx(ctx).GetContext(ctx, &r, q, ansName.String()); err != nil {
 		return nil, mapSQLErr(err)
 	}
 	return r.toDomain()
 }
 
-// ExistsByAnsName returns true if any row uses the given ANS name.
+// ExistsByAnsName reports whether the name is reserved.
 func (s *AgentStore) ExistsByAnsName(ctx context.Context, ansName domain.AnsName) (bool, error) {
 	var n int
-	const q = `SELECT COUNT(1) FROM agent_registrations WHERE ans_name = ?`
+	const q = `SELECT COUNT(1) FROM agent_registrations WHERE ans_name = ? AND name_released = 0`
 	if err := s.db.extx(ctx).GetContext(ctx, &n, q, ansName.String()); err != nil {
 		return false, err
 	}
@@ -361,7 +369,7 @@ func (s *AgentStore) FindExistingByFQDN(ctx context.Context, fqdn string) ([]*do
 	const q = `
         SELECT * FROM agent_registrations
         WHERE agent_host = ?
-          AND status IN ('ACTIVE', 'PENDING_VALIDATION', 'PENDING_CERTS', 'PENDING_DNS')
+          AND status IN ('ACTIVE', 'DEPRECATED', 'PENDING_VALIDATION', 'PENDING_CERTS', 'PENDING_DNS')
         ORDER BY id DESC`
 	if err := s.db.extx(ctx).SelectContext(ctx, &rows, q, fqdn); err != nil {
 		return nil, err

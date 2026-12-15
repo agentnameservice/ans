@@ -118,6 +118,14 @@ func (d *DB) migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("sqlite: read %s: %w", f, err)
 		}
+		// SQLite otherwise cascades DROP TABLE to the registration's children.
+		// Open holds one connection and closes it on any migration failure.
+		rebuild := f == "016_registration_names.sql"
+		if rebuild {
+			if _, err := d.db.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+				return fmt.Errorf("sqlite: prepare registration migration: %w", err)
+			}
+		}
 		tx, err := d.db.BeginTxx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("sqlite: begin tx for %s: %w", f, err)
@@ -125,6 +133,23 @@ func (d *DB) migrate(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("sqlite: apply %s: %w", f, err)
+		}
+		if f == "018_certificate_bindings.sql" {
+			if err := indexIdentityKeys(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: index identity keys: %w", err)
+			}
+		}
+		if rebuild {
+			var violations int
+			if err := tx.GetContext(ctx, &violations, "SELECT count(*) FROM pragma_foreign_key_check"); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: registration migration foreign key check: %w", err)
+			}
+			if violations != 0 {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: registration migration failed foreign key check (%d violations)", violations)
+			}
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations(version, applied_at_ms) VALUES(?, strftime('%s','now')*1000)`,
@@ -135,21 +160,14 @@ func (d *DB) migrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("sqlite: commit %s: %w", f, err)
 		}
+		if rebuild {
+			if _, err := d.db.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+				return fmt.Errorf("sqlite: restore foreign keys: %w", err)
+			}
+		}
 	}
 
-	// Seed the query planner's statistics table (sqlite_stat1). Without
-	// it, SQLite has no cardinality data and falls back to "prefer the
-	// integer primary key" for any query offering both a rowid range
-	// and a secondary-index range — which would make the agent-events
-	// feed's no-cursor read a primary-key scan that walks (and discards)
-	// every retention-aged-out row, a cost that grows unbounded with
-	// deployment age on an unauthenticated route. Running ANALYZE once
-	// here (cheap: the table set is empty or small at migration time)
-	// makes sqlite_stat1 exist, after which the planner uses the partial
-	// `idx_outbox_feed (created_at_ms, id)` index to SEARCH the
-	// retention floor instead. The choice persists as the table grows;
-	// stat1 presence — not its exact row counts — is what flips the
-	// planner off the rowid default.
+	// The public feed needs statistics to seek past expired rows.
 	if _, err := d.db.ExecContext(ctx, `ANALYZE`); err != nil {
 		return fmt.Errorf("sqlite: analyze: %w", err)
 	}

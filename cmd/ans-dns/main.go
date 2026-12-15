@@ -9,9 +9,8 @@
 //
 // `serve` runs a miekg/dns authoritative server backed by a JSON zone
 // file on disk (reloaded on each request so `install`/`clear`
-// subcommands take effect without a restart). With `--dnssec`, the
-// server answers TLSA queries with the AD bit set so the RA's
-// verifier surfaces DNSSECVerified=true on the resulting attestation.
+// subcommands take effect without a restart). With --dnssec the server
+// simulates a validating resolver by setting the AD bit on responses.
 // There is no chain-of-trust to any root; the DO bit is honored for
 // completeness but signatures aren't validated against a parent zone.
 //
@@ -79,8 +78,7 @@ Usage:
 Flags:
   --addr     Listen address for the DNS server (default 127.0.0.1:15353).
   --zone     Path to the JSON zone file (default ./data/ans-dns.zone.json).
-  --dnssec   Reply with the AD bit so the RA verifier surfaces
-             DNSSECVerified=true on TLSA attestations (dev-only).
+  --dnssec   Set the AD bit on replies for local DNSSEC simulation.
   --api-key  Static API key for the RA; only needed if the RA requires it.
 `)
 }

@@ -72,64 +72,111 @@ func (s *LogService) duplicateResult(ctx context.Context, rec *sqlitetl.EventRec
 	}, nil
 }
 
-// checkAgentState protects versioned-name ownership and terminal lifecycle
-// state. Deduplication uses only the canonical producer-event hash; activation
-// retries replay persisted bytes rather than treating fresh timestamps as equal.
+// Admission runs under the writer gate after authenticated retry detection.
 func (s *LogService) checkAgentState(ctx context.Context, env event.Signable, canonical []byte) error {
 	if _, ok := env.(*identityevent.Envelope); ok {
 		return nil
 	}
+	incoming, err := event.DecodeAgentEvent(env.Version(), canonical)
+	if err != nil {
+		return domain.NewValidationError("INVALID_EVENT", err.Error())
+	}
 	name, err := domain.ParseAnsName(env.AnsName())
-	if err != nil || name.String() != env.AnsName() ||
-		name.FQDN() != strings.TrimSuffix(strings.ToLower(env.AgentFQDN()), ".") {
-		return domain.NewValidationError("INVALID_EVENT", "agent host must match the canonical versioned ANS name")
+	if err != nil || name.String() != env.AnsName() || incoming.Agent == nil ||
+		name.FQDN() != strings.TrimSuffix(strings.ToLower(env.AgentFQDN()), ".") ||
+		name.VersionString() != incoming.Agent.Version {
+		return domain.NewValidationError("INVALID_EVENT", "agent host and version must match the canonical ANS name")
 	}
-	var incoming struct {
-		RaID  string `json:"raId"`
-		Agent struct {
-			Version string `json:"version"`
-		} `json:"agent"`
+	v3 := env.Version() == event.SchemaVersionV3
+	if !v3 && (!name.HasVersion() || incoming.EventType == event.TypeAgentUpdated) {
+		return domain.NewValidationError("INVALID_EVENT", "this registration requires V3")
 	}
-	if err := json.Unmarshal(canonical, &incoming); err != nil {
-		return err
+	if v3 && !name.HasVersion() {
+		var raw struct {
+			Agent struct {
+				Version json.RawMessage `json:"version"`
+			} `json:"agent"`
+		}
+		if err := json.Unmarshal(canonical, &raw); err != nil || raw.Agent.Version != nil {
+			return domain.NewValidationError("INVALID_EVENT", "versionless registrations omit agent.version")
+		}
 	}
-	if incoming.Agent.Version != name.Version().String() {
-		return domain.NewValidationError("INVALID_EVENT", "agent version must match the versioned ANS name")
-	}
-	rec, err := s.events.LatestAgentState(ctx, env.AnsName(), env.AgentID())
-	if errors.Is(err, domain.ErrNotFound) {
-		return nil
-	}
+
+	previous, err := s.priorEvidence(ctx, incoming, name, v3)
 	if err != nil {
 		return err
 	}
-	if rec.AnsName != env.AnsName() || rec.AgentID != env.AgentID() || strings.TrimSuffix(strings.ToLower(rec.AgentFQDN), ".") != strings.TrimSuffix(strings.ToLower(env.AgentFQDN()), ".") {
-		return domain.NewConflictError("AGENT_STATE_CONFLICT", "versioned FQDN is already bound to a different agent")
+	if v3 {
+		err = incoming.ValidateV3(previous)
+	} else if incoming.EventType == event.TypeAgentRenewed {
+		err = incoming.ValidateSnapshot(env.Version(), previous)
 	}
-	previous, err := innerEventBytes([]byte(rec.RawEvent))
+	if err != nil {
+		// Under the writer gate, the verified event is absent from the
+		// recovered index and has failed admission before append.
+		rejection := domain.NewValidationError("INVALID_EVENT", err.Error())
+		rejection.Details = map[string]string{"unsealedEventHash": sqlitetl.ComputeEventHash(canonical)}
+		return rejection
+	}
+	return nil
+}
+
+func (s *LogService) priorEvidence(ctx context.Context, incoming *event.Event, name domain.AnsName, v3 bool) (*event.Attestations, error) {
+	rec, err := s.events.LatestAgentState(ctx, incoming.AnsName, incoming.AnsID)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		if incoming.EventType != event.TypeAgentRegistered && (v3 || incoming.EventType == event.TypeAgentRenewed) {
+			return nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "registration has no activation")
+		}
+	case err != nil:
+		return nil, err
+	case rec.AgentID != incoming.AnsID:
+		if name.HasVersion() || rec.EventType != string(event.TypeAgentRevoked) || incoming.EventType != event.TypeAgentRegistered {
+			return nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "ANS name belongs to another registration")
+		}
+	default:
+		if err := checkTransition(rec, incoming, v3); err != nil {
+			return nil, err
+		}
+		if incoming.EventType != event.TypeAgentRevoked {
+			_, previous, err := s.eligibleSnapshot(ctx, rec)
+			return previous, err
+		}
+	}
+	return nil, nil //nolint:nilnil // First activation and terminal revocation require no preceding evidence.
+}
+
+func checkTransition(rec *sqlitetl.EventRecord, incoming *event.Event, v3 bool) error {
+	if rec.AnsName != incoming.AnsName || !strings.EqualFold(strings.TrimSuffix(rec.AgentFQDN, "."), strings.TrimSuffix(incoming.Agent.Host, ".")) {
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "an assigned registration cannot change its name or host")
+	}
+	if rec.SchemaVersion == event.SchemaVersionV3 && !v3 {
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration already uses V3")
+	}
+	if !agentEventTransitionAllowed(rec.EventType, string(incoming.EventType)) ||
+		(rec.Deprecated && incoming.EventType == event.TypeAgentDeprecated) {
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "event duplicates or reverses an existing lifecycle state")
+	}
+	raw, err := innerEventBytes([]byte(rec.RawEvent))
 	if err != nil {
 		return err
 	}
 	var prior struct {
-		RaID      string `json:"raId"`
-		Timestamp string `json:"timestamp"`
+		RaID      string    `json:"raId"`
+		Timestamp time.Time `json:"timestamp"`
 	}
-	if err := json.Unmarshal(previous, &prior); err != nil {
+	if err := json.Unmarshal(raw, &prior); err != nil {
 		return err
 	}
-	if incoming.RaID != prior.RaID {
-		return domain.NewConflictError("AGENT_STATE_CONFLICT", "agent lifecycle belongs to a different producer")
+	// V3 identifies an enrolled RA instance per event, not per stream.
+	if !v3 && incoming.RaID != prior.RaID {
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "legacy agent lifecycle belongs to a different producer")
 	}
-	if !agentEventTransitionAllowed(rec.EventType, env.EventType()) {
-		return domain.NewConflictError("AGENT_STATE_CONFLICT", "event duplicates or reverses an existing lifecycle state")
+	at, err := time.Parse(time.RFC3339, incoming.Timestamp)
+	if err != nil {
+		return domain.NewValidationError("INVALID_EVENT", "invalid timestamp")
 	}
-	oldTime, oldErr := time.Parse(time.RFC3339, prior.Timestamp)
-	newTime, newErr := time.Parse(time.RFC3339, env.Timestamp())
-	if oldErr != nil || newErr != nil {
-		return domain.NewValidationError("INVALID_EVENT", "event timestamp is invalid")
-	}
-	// Revocation is terminal even when the producer clock moved backwards.
-	if env.EventType() != string(event.TypeAgentRevoked) && newTime.Before(oldTime) {
+	if incoming.EventType != event.TypeAgentRevoked && at.Before(prior.Timestamp) {
 		return domain.NewConflictError("STALE_AGENT_EVENT", "event predates the current agent state")
 	}
 	return nil
@@ -264,7 +311,7 @@ func decodeStoredEnvelope(raw []byte) (event.Signable, error) {
 	switch {
 	case strings.HasPrefix(header.Payload.Producer.Event.EventType, "IDENTITY_"):
 		env = &identityevent.Envelope{}
-	case header.SchemaVersion == event.SchemaVersion:
+	case header.SchemaVersion == event.SchemaVersion || header.SchemaVersion == event.SchemaVersionV3:
 		env = &event.Envelope{}
 	case header.SchemaVersion == eventv1.SchemaVersion:
 		env = &eventv1.Envelope{}
@@ -273,6 +320,13 @@ func decodeStoredEnvelope(raw []byte) (event.Signable, error) {
 	}
 	if err := json.Unmarshal(raw, env); err != nil {
 		return nil, err
+	}
+	if e, ok := env.(*event.Envelope); ok && e.SchemaVersion == event.SchemaVersionV3 && e.Payload != nil && e.Payload.Producer != nil {
+		inner, err := innerEventBytes(raw)
+		if err != nil {
+			return nil, err
+		}
+		e.Payload.Producer.SignedEvent = inner
 	}
 	if err := env.Validate(); err != nil {
 		return nil, err

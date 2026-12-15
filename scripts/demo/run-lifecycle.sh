@@ -5,7 +5,7 @@
 #   1. POST   /v2/ans/agents                                    (register)
 #   2. GET    /v2/ans/agents/{id}                               (detail, PENDING_VALIDATION — challenges[] only, no dnsRecords yet)
 #   3. POST   /v2/ans/agents/{id}/verify-acme                   (→ PENDING_DNS — issues identity + server certs)
-#   4. GET    /v2/ans/agents/{id}                               (detail, PENDING_DNS — production dnsRecords with real TLSA fingerprint)
+#   4. GET    /v2/ans/agents/{id}                               (detail, PENDING_DNS — production dnsRecords)
 #   5. POST   /v2/ans/agents/{id}/verify-dns                    (→ ACTIVE)
 #   6. GET    /v2/ans/agents/{id}                               (detail, now ACTIVE)
 #   7. GET    /v2/ans/agents?status=ALL                         (list mine)
@@ -188,9 +188,7 @@ curl_json GET "/v2/ans/agents/$AGENT_ID" >/dev/null
 # Cert issuance happens here, NOT at register: the RA only signs the
 # identity + server CSRs once the operator has proven domain control
 # via the ACME DNS-01 challenge. This is also when production DNS
-# records (TRUST/BADGE/DISCOVERY/TLSA) become computable — TLSA's
-# value is `3 0 1 SHA-256(full server-cert DER)`, so it can't exist
-# before the server cert does.
+# records are returned to the operator.
 #
 # When ans-dns is bundled (start.sh --with-dns), publish the ACME
 # DNS-01 challenge TXT into the local authoritative zone first —
@@ -218,9 +216,7 @@ assert_2xx "verify-acme"
 #
 # Now that verify-acme has issued the server cert, the GET detail
 # response surfaces the full production record set the operator must
-# publish before verify-dns will succeed: DISCOVERY (TXT routing
-# pointer), BADGE (TXT public discovery hint), and TLSA (cert
-# binding, fingerprint pinned to the just-issued server leaf).
+# publish before verify-dns will succeed.
 # Calling out this step explicitly so a demo viewer can see exactly
 # which records to publish — production agents' SDKs do the same
 # read between verify-acme and verify-dns.
@@ -275,7 +271,10 @@ curl_tl GET "/v1/agents/$AGENT_ID/audit" >/dev/null
 
 # ----- 11. TL badge -----
 header "11. TL: GET /v1/agents/$AGENT_ID (badge)"
-curl_tl GET "/v1/agents/$AGENT_ID" >/dev/null
+BADGE=$(curl_tl GET "/v1/agents/$AGENT_ID")
+printf '%s' "$BADGE" | jq -e '.schemaVersion == "V3" and
+    (.payload.producer.event.attestations.dnsRecordsProvisioned | all(.type != "TLSA"))' >/dev/null \
+  || fail "expected a V3 badge without operator-managed TLSA records"
 
 # ----- 12. TL root keys -----
 #
@@ -380,8 +379,8 @@ fi
 #       static API key, which maps to IsAdmin=true);
 #   (b) the bootstrapped RA signer is actually in SQLite;
 #   (c) the list response is the shape admin tooling will consume.
-header "16. TL: GET /internal/v1/producer-keys/ra/ans-ra-local  (admin)"
-curl_tl GET "/internal/v1/producer-keys/ra/ans-ra-local" >/dev/null
+header "16. TL: GET /internal/v1/producer-keys/ra/$RA_ID  (admin)"
+curl_tl GET "/internal/v1/producer-keys/ra/$RA_ID" >/dev/null
 
 # ----- 17-20. Verified identity (the WHO behind this agent) -----
 #

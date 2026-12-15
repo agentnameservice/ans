@@ -152,7 +152,7 @@ func (p *Poller) RunOnce(ctx context.Context) {
 			p.recordFailure(cursor.LastLogID)
 			return
 		}
-		p.logTombstoneNoOps(report)
+		p.logBackdatedTombstones(report)
 
 		lastLogID := nextCursorLogID(cursor.LastLogID, page)
 
@@ -239,19 +239,13 @@ func (p *Poller) clearFailure() {
 	p.failStreak = 0
 }
 
-// logTombstoneNoOps surfaces revocations that suppressed nothing while
-// Active rows remain — the agent stays discoverable, so each is a WARN.
-// Two causes produce this: a producer clock step-back (the revoke's
-// created_at is older than the active registration it should bury), or a
-// duplicate/replayed older revoke arriving after the agent was
-// re-registered. Either way the operator should reconcile against the TL.
-func (p *Poller) logTombstoneNoOps(report index.ApplyReport) {
-	for _, t := range report.TombstoneNoOps {
+func (p *Poller) logBackdatedTombstones(report index.ApplyReport) {
+	for _, t := range report.BackdatedTombstones {
 		p.log.Warn().
 			Str("ansName", t.AnsName).
 			Str("logId", t.LogID).
 			Str("createdAt", t.CreatedAt).
-			Msg("finder poller: revocation suppressed no rows but the agent is still active (stale/replayed revoke or clock step-back)")
+			Msg("finder poller: registration suppressed despite earlier producer timestamp (possible clock step-back)")
 	}
 }
 

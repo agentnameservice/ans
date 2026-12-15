@@ -41,7 +41,7 @@ func registerRival(t *testing.T, fx *regFixture, ownerID, version string) string
 	if err != nil {
 		t.Fatalf("register rival: %v", err)
 	}
-	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID); err != nil {
 		t.Fatalf("rival verify-acme: %v", err)
 	}
 	return resp.Registration.AgentID
@@ -56,7 +56,7 @@ func driveToPendingDNS(t *testing.T, fx *regFixture) string {
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 	return resp.Registration.AgentID
@@ -71,13 +71,7 @@ func mustHostTaken(t *testing.T, err error) {
 	}
 }
 
-// TestVerifyDNS_RivalActivatedMidSeal_LoserAborts covers the two-owner
-// activation race: both pass the pre-seal check, the rival commits ACTIVE
-// while this racer is inside its seal round trip. commitActivation's
-// in-tx re-check must abort THIS racer with AGENT_HOST_TAKEN — never
-// commit a second ACTIVE holder (which would wedge the host: every later
-// call 409ing each owner against the other with no API path out). The
-// loser's already-sealed leaf is the accepted benign residue.
+// A rival can commit between the preflight check and the log reply.
 func TestVerifyDNS_RivalActivatedMidSeal_LoserAborts(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
@@ -103,15 +97,15 @@ func TestVerifyDNS_RivalActivatedMidSeal_LoserAborts(t *testing.T) {
 		}
 	}
 
-	_, err := fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	_, err := fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 
 	loser, err := fx.agents.FindByAgentID(ctx, loserID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loser.Status != domain.StatusPendingDNS {
-		t.Fatalf("loser must stay PENDING_DNS after aborting, got %q", loser.Status)
+	if loser.Status != domain.StatusRevoked || !loser.CancelledForHost {
+		t.Fatalf("loser must be cancelled for host conflict, got %q", loser.Status)
 	}
 	rival, err := fx.agents.FindByAgentID(ctx, rivalID)
 	if err != nil {
@@ -121,9 +115,16 @@ func TestVerifyDNS_RivalActivatedMidSeal_LoserAborts(t *testing.T) {
 		t.Fatalf("rival must remain the sole ACTIVE holder, got %q", rival.Status)
 	}
 
-	// No wedge: the loser's retry gets the same clean 409 (the host is
-	// genuinely held), not a mutual-409 deadlock.
-	_, err = fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	rows, err := fx.outboxStore.Ready(ctx, 10)
+	if err != nil || len(rows) != 1 || rows[0].EventType != "AGENT_REVOKED" || rows[0].AgentID != loserID {
+		t.Fatalf("sealed loser needs one revocation: rows=%d err=%v", len(rows), err)
+	}
+	if _, err := fx.svc.Revoke(ctx, rivalID, service.RevokeInput{Reason: domain.RevocationCessationOfOperation}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = fx.svc.VerifyACME(ctx, loserID)
+	mustHostTaken(t, err)
+	_, err = fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 }
 
@@ -171,7 +172,7 @@ func TestVerifyDNS_ConflictCancelledMidSeal_NotResurrected(t *testing.T) {
 		}
 	}
 
-	_, err := fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	_, err := fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 
 	loser, err := fx.agents.FindByAgentID(ctx, loserID)
@@ -207,7 +208,7 @@ func TestVerifyDNS_ConflictCancelRevokesLoserCerts(t *testing.T) {
 	}
 
 	winnerID := registerRival(t, fx, "owner-2", "2.0.0")
-	if _, err := fx.svc.VerifyDNS(ctx, winnerID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, winnerID); err != nil {
 		t.Fatalf("winner verify-dns: %v", err)
 	}
 
@@ -217,6 +218,13 @@ func TestVerifyDNS_ConflictCancelRevokesLoserCerts(t *testing.T) {
 	}
 	if loser.Status != domain.StatusRevoked {
 		t.Fatalf("loser must be conflict-cancelled, got %q", loser.Status)
+	}
+	if !selfCAOf(t, fx).IsRevoked(preCerts[0].SerialNumber) {
+		t.Fatal("loser credential is still live at its issuer")
+	}
+	winnerCerts, err := fx.certs.FindIdentityCertificatesByAgent(ctx, winnerID)
+	if err != nil || len(winnerCerts) != 1 || selfCAOf(t, fx).IsRevoked(winnerCerts[0].SerialNumber) {
+		t.Fatalf("winning credential must remain usable: %v", err)
 	}
 	postCerts, err := fx.certs.FindIdentityCertificatesByAgent(ctx, loserID)
 	if err != nil {

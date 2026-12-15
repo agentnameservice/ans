@@ -45,6 +45,26 @@ func TestEventItem_Validate_Success(t *testing.T) {
 	}
 }
 
+func TestEventItem_VersionMatchesName(t *testing.T) {
+	it := validItem()
+	it.Version = "v1.0.0"
+	if err := it.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	it.Version = "2.0.0"
+	if err := it.Validate(); err == nil {
+		t.Fatal("accepted version inconsistent with name")
+	}
+	it.AnsName = "ans://" + it.AgentHost
+	if err := it.Validate(); err == nil {
+		t.Fatal("unexpected version on a versionless name")
+	}
+	it.Version = ""
+	if err := it.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEventItem_Validate_HostCaseInsensitive(t *testing.T) {
 	t.Parallel()
 	// agentHost differing only in case from the ansName FQDN must pass:

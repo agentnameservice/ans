@@ -15,11 +15,12 @@ import (
 
 // Problem is the RFC 7807 response body for errors.
 type Problem struct {
-	Type   string `json:"type"`
-	Title  string `json:"title"`
-	Status int    `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	Code   string `json:"code,omitempty"`
+	Details map[string]string `json:"details,omitempty"`
+	Type    string            `json:"type"`
+	Title   string            `json:"title"`
+	Status  int               `json:"status"`
+	Detail  string            `json:"detail,omitempty"`
+	Code    string            `json:"code,omitempty"`
 }
 
 // responder is the shared error/JSON response seam embedded by every RA
@@ -108,11 +109,12 @@ func mapError(err error) Problem {
 	var de *domain.Error
 	if errors.As(err, &de) {
 		return Problem{
-			Type:   "about:blank",
-			Title:  titleForCause(de.Cause),
-			Status: statusForCause(de.Cause),
-			Detail: de.Message,
-			Code:   de.Code,
+			Type:    "about:blank",
+			Title:   titleForCause(de.Cause),
+			Status:  statusForCause(de.Cause),
+			Detail:  de.Message,
+			Code:    de.Code,
+			Details: de.Details,
 		}
 	}
 	return Problem{

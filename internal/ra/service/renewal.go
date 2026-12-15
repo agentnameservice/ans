@@ -10,10 +10,10 @@ import (
 
 	"github.com/google/uuid"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // renewalChallengeWindow is how long the operator has to publish a
@@ -47,7 +47,7 @@ type SubmitRenewalResult struct {
 // `CertificateRenewalOperationsHandler.submitServerCertificateRenewal`
 // with the following rules:
 //
-//   - Agent must be ACTIVE.
+//   - Agent must be activated.
 //   - At most one pending renewal per agent.
 //   - Exactly one of serverCsrPEM / serverCertificatePEM must be set;
 //     both or neither → 422.
@@ -69,7 +69,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 	if err != nil {
 		return nil, err
 	}
-	if reg.Status != domain.StatusActive {
+	if !reg.Status.IsActivated() {
 		return nil, domain.NewInvalidStateError(
 			"AGENT_NOT_ACTIVE",
 			fmt.Sprintf("Agent must be ACTIVE to initiate renewal. Current status: %s", reg.Status),
@@ -91,7 +91,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 
 	csrSet := in.ServerCsrPEM != ""
 	byocSet := in.ServerCertificatePEM != ""
-	if csrSet == byocSet {
+	if csrSet == byocSet || (in.ServerCertificateChainPEM != "" && !byocSet) {
 		return nil, domain.NewValidationError(
 			"INVALID_RENEWAL_REQUEST",
 			"exactly one of serverCsrPEM or serverCertificatePEM must be provided")
@@ -103,9 +103,6 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 
 	switch {
 	case csrSet:
-		// Server CSRs must carry the agent FQDN as a DNS SAN — TLS
-		// server-auth convention, distinct from the identity CSR's
-		// URI SAN shape.
 		if err := s.validator.ValidateServerCSR(ctx, in.ServerCsrPEM, reg.AnsName.FQDN()); err != nil {
 			return nil, domain.NewValidationError("INVALID_SERVER_CSR",
 				"Server CSR validation failed: "+err.Error())
@@ -127,7 +124,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		if err != nil {
 			return nil, certificateProviderError(err, "CERT_ORDER_FAILED", "create certificate order")
 		}
-		prepared, err := orderWithOwnerProof(order, now.Add(renewalChallengeWindow))
+		prepared, err := s.prepareOrder(ctx, reg.OwnerID, reg.FQDN(), order, now.Add(renewalChallengeWindow))
 		if err != nil {
 			return nil, domain.NewInternalError("CERT_ORDER_FAILED", "prepare renewal domain proof", err)
 		}
@@ -152,13 +149,13 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		// exists — but domain control must still be proven before the
 		// operator's cert goes live. The RA self-issues the
 		// validation challenges.
-		dns01, http01, err := generateChallengeTokens()
+		order, err := s.prepareOrder(ctx, reg.OwnerID, reg.FQDN(), &domain.CertificateOrder{State: domain.OrderStatePending}, now.Add(renewalChallengeWindow))
 		if err != nil {
-			return nil, domain.NewInternalError("CHALLENGE_GEN_FAILED", "generate challenge tokens", err)
+			return nil, err
 		}
 		renewal = domain.NewBYOCRenewal(agentID, reg.ID,
 			in.ServerCertificatePEM, in.ServerCertificateChainPEM,
-			domain.NewSelfIssuedOrder(dns01, http01, now.Add(renewalChallengeWindow)), now)
+			order, now)
 	}
 
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
@@ -166,8 +163,8 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		if err != nil {
 			return err
 		}
-		if current.Status != domain.StatusActive {
-			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent must remain ACTIVE to initiate renewal")
+		if !current.Status.IsActivated() {
+			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent must remain activated to initiate renewal")
 		}
 		if pending, err := s.renewals.FindPendingByAgentID(txCtx, agentID); err == nil && pending != nil {
 			return domain.NewConflictError("PENDING_RENEWAL_EXISTS", "a renewal was submitted concurrently")
@@ -191,15 +188,9 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 	return &SubmitRenewalResult{Renewal: renewal, CsrID: csrID, FQDN: reg.AnsName.FQDN()}, nil
 }
 
-// GetRenewalResult is returned from GetServerCertRenewal. FQDN lets
-// the handler render challenge record names; TLSARecord is the
-// DANE-EE record for the renewal's new certificate, set once the
-// renewal completed — it is the artifact the WAIT next-step tells the
-// operator to poll for.
 type GetRenewalResult struct {
-	Renewal    *domain.ServerCertificateRenewal
-	FQDN       string
-	TLSARecord *domain.ExpectedDNSRecord
+	Renewal *domain.ServerCertificateRenewal
+	FQDN    string
 }
 
 // GetServerCertRenewal returns the most-recent renewal for the agent
@@ -216,22 +207,7 @@ func (s *RegistrationService) GetServerCertRenewal(ctx context.Context, agentID 
 	if err != nil {
 		return nil, err
 	}
-	res := &GetRenewalResult{Renewal: r, FQDN: reg.AnsName.FQDN()}
-	// Completed renewals surface the TLSA record for the new leaf —
-	// the operator updates DNS with it to finish the rollover. A
-	// transient store error must propagate rather than silently drop
-	// the record the WAIT next-step tells the operator to poll for.
-	if !r.CompletedAt.IsZero() && r.FailureReason == "" {
-		cert, cerr := s.loadServerCert(ctx, agentID)
-		if cerr != nil {
-			return nil, cerr
-		}
-		if cert != nil {
-			rec := domain.TLSARecordForCert(res.FQDN, cert.Fingerprint)
-			res.TLSARecord = &rec
-		}
-	}
-	return res, nil
+	return &GetRenewalResult{Renewal: r, FQDN: reg.AnsName.FQDN()}, nil
 }
 
 // CancelServerCertRenewal cancels the most recent renewal for the
@@ -290,7 +266,7 @@ func (s *RegistrationService) rejectRenewalCSR(ctx context.Context, agentID stri
 }
 
 // VerifyRenewalACMEResult is returned to the handler so it can shape
-// the response (HTTP 200 vs 202, status string, tlsaDnsRecord).
+// the response (HTTP 200 vs 202, status string).
 type VerifyRenewalACMEResult struct {
 	Renewal *domain.ServerCertificateRenewal
 	// Sync is true when the renewal reached COMPLETED in this call —
@@ -299,10 +275,6 @@ type VerifyRenewalACMEResult struct {
 	// (ISSUING_CERTIFICATE); the operator re-POSTs verify-acme to
 	// drive the order to completion.
 	Sync bool
-	// TLSARecord is the DANE-EE record for the renewal's new leaf
-	// certificate; set when the renewal completed in this call so the
-	// operator can update DNS immediately.
-	TLSARecord *domain.ExpectedDNSRecord
 }
 
 // VerifyRenewalACME verifies that the operator published one of the
@@ -319,15 +291,6 @@ type VerifyRenewalACMEResult struct {
 // re-driven calls skip the gate only after the RA's successful domain
 // proof has been persisted.
 func (s *RegistrationService) VerifyRenewalACME(ctx context.Context, agentID string) (*VerifyRenewalACMEResult, error) {
-	return s.verifyRenewalACME(ctx, agentID, event.SchemaVersion)
-}
-
-// VerifyRenewalACMEV1 completes a renewal and publishes on the V1 event lane.
-func (s *RegistrationService) VerifyRenewalACMEV1(ctx context.Context, agentID string) (*VerifyRenewalACMEResult, error) {
-	return s.verifyRenewalACME(ctx, agentID, eventv1.SchemaVersion)
-}
-
-func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, schemaVersion string) (*VerifyRenewalACMEResult, error) {
 	now := s.clock()
 
 	r, err := s.renewals.FindPendingByAgentID(ctx, agentID)
@@ -349,7 +312,7 @@ func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, sc
 			return nil, domain.NewValidationError("RENEWAL_NOT_PENDING",
 				"renewal validation has already been verified")
 		}
-		return s.finalizeCSRRenewal(ctx, agentID, r, nil, schemaVersion, now)
+		return s.finalizeCSRRenewal(ctx, agentID, r, nil, now)
 	}
 
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
@@ -357,22 +320,10 @@ func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, sc
 		return nil, err
 	}
 
-	if len(r.Validation.Challenges) == 0 {
-		s.logger.Warn().Str("agentId", agentID).Int64("renewalId", r.ID).Msg("pending renewal has no owner proof after upgrade")
-		return nil, domain.NewConflictError("CERT_ORDER_UPGRADE_REQUIRED", "renewal has no persisted owner proof; cancel it and submit a new renewal")
+	verified, err := s.verifyOrderProof(ctx, reg, fmt.Sprintf("renewal:%d", r.ID), r.Validation.OrderRef, r.Validation.Challenges, r.Validation.ExpiresAt)
+	if err != nil {
+		return nil, err
 	}
-	// Cached provider authorization is not proof by the current caller.
-	verified, verr := s.verifyChallengeArtifacts(ctx, reg.AnsName.FQDN(), r.Validation.Challenges)
-	if len(verified) == 0 {
-		if verr != nil {
-			return nil, fmt.Errorf("renewal acme verify: %w", verr)
-		}
-		return nil, domain.NewValidationError(
-			"ACME_CHALLENGE_MISSING",
-			"no domain-control challenge artifact found — publish the DNS-01 TXT record or the HTTP-01 resource from challenges",
-		)
-	}
-
 	verifiedValidation, err := r.Validation.MarkVerified(now)
 	if err != nil {
 		return nil, err
@@ -383,10 +334,10 @@ func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, sc
 	// cert becomes the agent's live ServerCert, and the renewal is
 	// marked completed.
 	if r.RenewalType == domain.RenewalTypeBYOC {
-		return s.finalizeBYOCRenewal(ctx, reg, r, schemaVersion, now)
+		return s.finalizeBYOCRenewal(ctx, reg, r, now)
 	}
 
-	return s.finalizeCSRRenewal(ctx, agentID, r, verified, schemaVersion, now)
+	return s.finalizeCSRRenewal(ctx, agentID, r, verified, now)
 }
 
 // finalizeCSRRenewal completes the CSR-path renewal flow: fetch the
@@ -403,7 +354,7 @@ func (s *RegistrationService) verifyRenewalACME(ctx context.Context, agentID, sc
 // reason.
 func (s *RegistrationService) finalizeCSRRenewal(
 	ctx context.Context, agentID string,
-	r *domain.ServerCertificateRenewal, verified []domain.ChallengeType, schemaVersion string, now time.Time,
+	r *domain.ServerCertificateRenewal, verified []domain.ChallengeType, now time.Time,
 ) (*VerifyRenewalACMEResult, error) {
 	if s.serverCA == nil {
 		return nil, domain.NewInternalError("SERVER_CA_DISABLED",
@@ -414,10 +365,6 @@ func (s *RegistrationService) finalizeCSRRenewal(
 		return nil, err
 	}
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
-	if err != nil {
-		return nil, err
-	}
-	evidence, err := s.observeRenewalDNS(ctx, reg)
 	if err != nil {
 		return nil, err
 	}
@@ -455,6 +402,9 @@ func (s *RegistrationService) finalizeCSRRenewal(
 		return nil, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED",
 			"issued renewal cert failed self-validation", err)
 	}
+	if err := anscrypto.CheckIssuedKey(csr.CSRContent, v.PublicKeyHash); err != nil {
+		return nil, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED", "unexpected issued key", err)
+	}
 	newCert := &domain.ByocServerCertificate{
 		LeafCertificatePEM:      v.LeafPEM,
 		ChainCertificatesPEM:    v.ChainPEM,
@@ -469,21 +419,16 @@ func (s *RegistrationService) finalizeCSRRenewal(
 	if err != nil {
 		return nil, err
 	}
-	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, &signedCSR, evidence, schemaVersion, now); err != nil {
+	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, &signedCSR, now); err != nil {
 		return nil, err
 	}
-	tlsa := domain.TLSARecordForCert(reg.AnsName.FQDN(), v.Fingerprint)
-	return &VerifyRenewalACMEResult{Renewal: r, Sync: true, TLSARecord: &tlsa}, nil
+	return &VerifyRenewalACMEResult{Renewal: r, Sync: true}, nil
 }
 
 func (s *RegistrationService) finalizeBYOCRenewal(
 	ctx context.Context, reg *domain.AgentRegistration, r *domain.ServerCertificateRenewal,
-	schemaVersion string, now time.Time,
+	now time.Time,
 ) (*VerifyRenewalACMEResult, error) {
-	evidence, err := s.observeRenewalDNS(ctx, reg)
-	if err != nil {
-		return nil, err
-	}
 	v, err := s.validator.ValidateServerCertificate(ctx, r.ByocCertPEM, r.ByocChainPEM, reg.FQDN())
 	if err != nil {
 		return nil, domain.NewCertificateError("INVALID_BYOC_CERT", "renewal certificate validation failed: "+err.Error())
@@ -494,19 +439,17 @@ func (s *RegistrationService) finalizeBYOCRenewal(
 		IssuerDN: v.IssuerDN, ValidFromTimestamp: v.ValidFrom,
 		ValidToTimestamp: v.ValidTo, Fingerprint: v.Fingerprint,
 	}
-	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, nil, evidence, schemaVersion, now); err != nil {
+	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, nil, now); err != nil {
 		return nil, err
 	}
-	tlsa := domain.TLSARecordForCert(reg.FQDN(), v.Fingerprint)
-	return &VerifyRenewalACMEResult{Renewal: r, Sync: true, TLSARecord: &tlsa}, nil
+	return &VerifyRenewalACMEResult{Renewal: r, Sync: true}, nil
 }
 
-// commitCertificateRenewal stores the complete valid-certificate event in the
-// same transaction as the certificate and completed renewal.
+// Commit the signed snapshot, certificate and completed renewal together.
 func (s *RegistrationService) commitCertificateRenewal(
 	ctx context.Context, reg *domain.AgentRegistration, r *domain.ServerCertificateRenewal,
 	cert *domain.ByocServerCertificate, signedCSR *domain.AgentCSR,
-	evidence *renewalEvidence, schemaVersion string, now time.Time,
+	now time.Time,
 ) error {
 	if err := r.MarkCompleted(now); err != nil {
 		return err
@@ -516,8 +459,8 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if err != nil {
 			return err
 		}
-		if current.Status != domain.StatusActive {
-			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be ACTIVE during renewal")
+		if !current.Status.IsActivated() {
+			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be active during renewal")
 		}
 		pending, err := s.renewals.FindPendingByAgentID(txCtx, reg.AgentID)
 		if err != nil {
@@ -526,31 +469,45 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if pending.ID != r.ID {
 			return domain.NewValidationError("RENEWAL_NOT_PENDING", "renewal was replaced during issuance")
 		}
-		if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
+		if err := s.requireProof(txCtx, current); err != nil {
 			return err
+		}
+		status, err := s.byoc.BindingStatus(txCtx, reg.AgentID, cert.Fingerprint)
+		if err != nil {
+			return err
+		}
+		if status == domain.CertStatusRevoked {
+			return domain.NewConflictError("CERTIFICATE_RETIRED", "this server binding has been retired")
+		}
+		if status != domain.CertStatusValid {
+			if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
+				return err
+			}
 		}
 		if signedCSR != nil {
 			current.ServerCSR = signedCSR
 			if err := s.certs.SaveCSR(txCtx, reg.AgentID, signedCSR); err != nil {
 				return err
 			}
-			if err := s.agents.Save(txCtx, current); err != nil {
-				return err
-			}
+		}
+		if err := s.agents.Save(txCtx, current); err != nil {
+			return err
 		}
 		if err := s.renewals.Save(txCtx, r); err != nil {
 			return err
 		}
-		return s.enqueueCertificateRenewal(txCtx, reg, evidence, schemaVersion)
+		if status == domain.CertStatusValid {
+			return nil
+		}
+		return s.enqueueCertificateRenewal(txCtx, current, false)
 	})
 	if err != nil {
-		s.logCertificateFailure(err, reg.AgentID, r.ID, schemaVersion, "certificate renewal transaction failed")
+		s.logCertificateFailure(err, reg.AgentID, r.ID, event.SchemaVersionV3, "certificate renewal transaction failed")
 		return err
 	}
 	s.logger.Info().Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
 		Int64("renewalId", r.ID).Str("fingerprint", cert.Fingerprint).
-		Time("notAfter", cert.ValidToTimestamp).Str("schemaVersion", schemaVersion).
-		Int("dnsRecordsAttested", len(evidence.records)).
+		Time("notAfter", cert.ValidToTimestamp).Str("schemaVersion", event.SchemaVersionV3).
 		Msg("certificate renewal and publication event committed")
 	return nil
 }

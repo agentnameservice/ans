@@ -341,11 +341,9 @@ func (alwaysErrClient) FetchEvents(_ context.Context, _ string, _ int) (feed.Eve
 	return feed.EventPageResponse{}, errors.New("feed down")
 }
 
-func TestPoller_TombstoneNoOpLogsWarn(t *testing.T) {
+func TestPoller_BackdatedTombstoneSuppressesAndWarns(t *testing.T) {
 	t.Parallel()
 	idx := newIndex(t)
-	// Seed an Active registration dated AFTER the revoke that will follow,
-	// so the revoke suppresses zero rows (clock step-back) → WARN.
 	reg := registeredItem("a.example.com", "alpha")
 	reg.CreatedAt = "2025-03-01T00:00:00Z"
 	rev := feed.EventItem{
@@ -366,14 +364,13 @@ func TestPoller_TombstoneNoOpLogsWarn(t *testing.T) {
 
 	runRound(t, p)
 
-	if !strings.Contains(buf.String(), "revocation suppressed no rows") {
-		t.Errorf("expected tombstone no-op WARN; log was:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "possible clock step-back") {
+		t.Errorf("expected clock step-back WARN; log was:\n%s", buf.String())
 	}
-	// The agent is indeed still discoverable (the WARN is justified).
 	res, _ := idx.Search(context.Background(), index.SearchQuery{Text: "alpha", Limit: 10},
 		time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))
-	if len(res.Results) != 1 {
-		t.Errorf("expected the agent to remain active, got %d", len(res.Results))
+	if len(res.Results) != 0 {
+		t.Errorf("expected the revoked agent to be hidden, got %d", len(res.Results))
 	}
 }
 

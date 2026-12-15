@@ -50,6 +50,7 @@ tl-client:
 signer:
   keyId: "ans-ra-example-signer"
   raId: "ans-ra-example"
+  enroll-on-start: true
 log:
   level: info
   format: json

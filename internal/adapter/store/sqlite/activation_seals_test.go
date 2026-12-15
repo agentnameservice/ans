@@ -7,12 +7,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/agentnameservice/ans/internal/adapter/store/sqlite"
+	"github.com/agentnameservice/ans/internal/domain"
 )
 
 func TestActivationSealPersistsFirstSignedPayloadAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ra.db")
 	db, err := sqlite.Open(t.Context(), path)
 	require.NoError(t, err)
+	name, err := domain.NewVersionlessAnsName("agent.example.com")
+	require.NoError(t, err)
+	require.NoError(t, sqlite.NewAgentStore(db).Save(t.Context(), &domain.AgentRegistration{
+		AgentID: "agent", OwnerID: "owner", Status: domain.StatusPendingDNS, AnsName: name,
+	}))
 	store := sqlite.NewOutboxStore(db)
 	first := []byte(`{"innerEventCanonical":{"timestamp":"original"},"producerSignature":"original-signature"}`)
 	lane, saved, err := store.PrepareActivationSeal(t.Context(), "agent", "V1", first)

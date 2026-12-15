@@ -68,7 +68,7 @@ type FeedEventItem struct {
 	AgentHost        string         `json:"agentHost"`
 	AgentDisplayName string         `json:"agentDisplayName,omitempty"`
 	AgentDescription string         `json:"agentDescription,omitempty"`
-	Version          string         `json:"version"`
+	Version          string         `json:"version,omitempty"`
 	ProviderID       string         `json:"providerId,omitempty"`
 	Endpoints        []FeedEndpoint `json:"endpoints,omitempty"`
 }
@@ -198,10 +198,7 @@ func (s *EventsService) ListEvents(ctx context.Context, in EventsInput) (EventPa
 	return page, nil
 }
 
-// innerEvent is the minimal subset of the producer event (V1 or V2
-// share these field names) the feed reads. The outbox payload's
-// innerEventCanonical is JCS bytes of this shape; we parse it to lift
-// the producer's authoritative createdAt/expiresAt and identity.
+// All agent event versions share these signed identity and timestamp fields.
 type innerEvent struct {
 	AnsName   string `json:"ansName"`
 	ExpiresAt string `json:"expiresAt"`

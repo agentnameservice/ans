@@ -21,6 +21,7 @@ import (
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
 	identityevent "github.com/agentnameservice/ans/internal/tl/event/identity"
@@ -148,18 +149,17 @@ func (s *LogService) WithClock(fn func() time.Time) { s.nowFn = fn }
 // WithUUIDFn overrides the logId generator (for tests).
 func (s *LogService) WithUUIDFn(fn func() (string, error)) { s.uuidFn = fn }
 
-// AppendV2 ingests a V2-schema producer event. Wired to the
-// `POST /v2/internal/agents/event` route. The RA's V2 routes
-// (`/v2/ans/agents/*`) sign and submit events in this shape.
+// AppendV2 retains the original route for V2 submissions and retries.
 func (s *LogService) AppendV2(ctx context.Context, in AppendInput) (*AppendResult, error) {
-	return s.append(ctx, in, v2Codec{})
+	return s.append(ctx, in, agentCodec{})
 }
 
-// AppendV1 ingests a V1-schema producer event. Wired to the
-// `POST /v1/internal/agents/event` route — the reference TL's
-// original ingest path, still the only shape the reference RA emits.
-// The RA's V1 routes (`/v1/agents/*`) sign and submit events in this
-// shape to match the reference byte-for-byte.
+// AppendV3 ingests new agent lifecycle events from both management APIs.
+func (s *LogService) AppendV3(ctx context.Context, in AppendInput) (*AppendResult, error) {
+	return s.append(ctx, in, agentCodec{v3: true})
+}
+
+// AppendV1 retains the original route for V1 submissions and retries.
 func (s *LogService) AppendV1(ctx context.Context, in AppendInput) (*AppendResult, error) {
 	return s.append(ctx, in, v1Codec{})
 }
@@ -174,11 +174,8 @@ func (s *LogService) AppendIdentity(ctx context.Context, in AppendInput) (*Appen
 	return s.append(ctx, in, identityCodec{})
 }
 
-// append is the schema-agnostic ingest pipeline. The only per-version
-// steps (parse, canonicalize, wrap) are delegated to the codec; every
-// other step — producer-signature verify, dedup, TL attestation sign,
-// Tessera append, SQLite mirror, checkpoint cache refresh — runs
-// identically for V1 and V2.
+// All event schemas share the same signature, deduplication and append path.
+// The codec parses, canonicalizes and wraps the event.
 func (s *LogService) append(ctx context.Context, in AppendInput, codec envelopeCodec) (*AppendResult, error) {
 	// 1. Verify producer signature over the raw body.
 	raID, keyID, err := s.producerSig.Verify(ctx, in.ProducerSignature, in.RawBody)
@@ -234,22 +231,10 @@ func (s *LogService) append(ctx context.Context, in AppendInput, codec envelopeC
 		if gerr != nil {
 			return nil, gerr
 		}
-		lh, lerr := rec.LeafHashBytes()
-		if lerr != nil {
-			return nil, lerr
+		if rec.SchemaVersion != env.Version() {
+			return nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "retry a sealed event on its original route")
 		}
-		// TreeSize on a duplicate is the *current* tree size, not
-		// `existingIdx + 1`. If N events were appended after this
-		// leaf, existingIdx + 1 understates the real tree, which
-		// would lie to a client trying to fetch a receipt against a
-		// specific size. Read from the mirrored checkpoint cache.
-		return &AppendResult{
-			LogID:     rec.LogID,
-			LeafIndex: existingIdx,
-			LeafHash:  lh,
-			Duplicate: true,
-			TreeSize:  s.currentTreeSize(ctx, existingIdx),
-		}, nil
+		return s.duplicateResult(ctx, rec)
 	}
 	if err := s.checkAgentState(ctx, env, innerCanonical); err != nil {
 		s.logger.Warn().Err(err).Str("ansName", env.AnsName()).Str("eventType", env.EventType()).Msg("agent event rejected")
@@ -341,11 +326,7 @@ func (s *LogService) completeAppend(ctx context.Context, env event.Signable, eve
 	return &AppendResult{LogID: logID, LeafIndex: res.LeafIndex, LeafHash: res.LeafHash, TreeSize: res.LeafIndex + 1}, nil
 }
 
-// setOuterSignature populates the envelope's outer TL-attestation
-// signature. Both V1 and V2 envelopes expose a public `Signature`
-// field, so we type-switch once here rather than widening
-// `event.Signable` with a `SetSignature(string)` method that would
-// leak a write-side concern into every read-side consumer of View.
+// Attach the TL signature only after signing the envelope without it.
 func setOuterSignature(env event.Signable, sig string) error {
 	switch e := env.(type) {
 	case *event.Envelope:

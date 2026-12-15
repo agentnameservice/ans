@@ -22,17 +22,7 @@ import (
 //     reference spec exactly — field names, optional vs required,
 //     enum values. A V1 SDK compiled against the reference will
 //     decode our responses without a single tag fix.
-//   - The handlers share business logic with V2 via the same
-//     `*service.RegistrationService`. The service-layer branch
-//     between V1 and V2 happens only at the outbox-emit step
-//     (different envelope shape, different TL ingest lane — see
-//     `internal/ra/service/v1event.go`).
-//   - TL leaf emission on POST /register is deliberately deferred to
-//     the verify-dns / verify-acme handlers. The V1 reference only
-//     writes the AGENT_REGISTERED leaf when the full registration
-//     completes (domain validated + certs issued + DNS live); the
-//     initial POST returns a 202 with pending state and emits
-//     nothing to the TL.
+//   - Registration uses ANS_TXT and the shared activation and publication path.
 //
 // ans deviations from the reference that apply here:
 //
@@ -160,7 +150,7 @@ type v1AgentDetailResponse struct {
 	AnsName               string                         `json:"ansName"`
 	AgentDisplayName      string                         `json:"agentDisplayName"`
 	AgentDescription      string                         `json:"agentDescription,omitempty"`
-	Version               string                         `json:"version"`
+	Version               string                         `json:"version,omitempty"`
 	AgentHost             string                         `json:"agentHost"`
 	AgentStatus           string                         `json:"agentStatus"`
 	Endpoints             []v1EndpointDTO                `json:"endpoints"`
@@ -170,11 +160,7 @@ type v1AgentDetailResponse struct {
 	Links                 []v1LinkDTO                    `json:"links,omitempty"`
 }
 
-// Register is the handler for POST /v1/agents/register. Produces an
-// AgentRegistrationPending response (202). Does NOT emit a TL event —
-// the V1 AGENT_REGISTERED leaf is written only once the registration
-// completes (domain validated + DNS live), which happens in the
-// verify-dns / verify-acme handlers.
+// Register creates a pending versioned registration on the V1 management API.
 func (h *V1RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB
 
@@ -217,9 +203,7 @@ func (h *V1RegistrationHandler) Register(w http.ResponseWriter, r *http.Request)
 		ServerCsrPEM:              req.ServerCSRPEM,
 		ServerCertificatePEM:      req.ServerCertificatePEM,
 		ServerCertificateChainPEM: req.ServerCertificateChainPEM,
-		// V1 route ⇒ V1 outbox lane. The service stamps
-		// `schema_version = "V1"` on the outbox row so the worker
-		// POSTs to /v1/internal/agents/event on the TL.
+		// The management API selects the ANS_TXT discovery profile.
 		SchemaVersion: "V1",
 	})
 	if err != nil {
@@ -308,7 +292,7 @@ func mapV1RegistrationResponse(resp *service.RegisterResponse, r *http.Request) 
 	// only issue after verify-acme proves domain control, so the only
 	// action the operator can take right now is publish the ACME
 	// challenge TXT and call verify-acme. Production DNS records
-	// (TRUST/BADGE/DISCOVERY/TLSA) only materialize on the verify-acme
+	// (BADGE/DISCOVERY) only materialize on the verify-acme
 	// 202 response, where they're paired with VERIFY_DNS as the next
 	// step. Mirrors the reference's PENDING_VALIDATION handling
 	// (RegistrationApiDelegateImpl emits CONFIGURE_DNS + CONFIGURE_HTTP
@@ -409,7 +393,7 @@ func mapV1AgentDetail(reg *domain.AgentRegistration, endpoints []domain.AgentEnd
 	}
 	// Stamp endpoints onto the aggregate so the buildV1RegistrationPending
 	// helper's call to svc.ComputeRequiredDNSRecords produces the
-	// full TRUST / BADGE / DISCOVERY / TLSA record set. The service
+	// full BADGE / DISCOVERY record set. The service
 	// layer returns endpoints as a sibling slice (they live in their
 	// own table); the pending block builder needs them on the
 	// aggregate to compute the record set correctly.
@@ -419,7 +403,7 @@ func mapV1AgentDetail(reg *domain.AgentRegistration, endpoints []domain.AgentEnd
 		AnsName:               reg.AnsName.String(),
 		AgentDisplayName:      reg.Details.DisplayName,
 		AgentDescription:      reg.Details.Description,
-		Version:               reg.AnsName.Version().String(),
+		Version:               reg.AnsName.VersionString(),
 		AgentHost:             reg.FQDN(),
 		AgentStatus:           string(reg.Status),
 		Endpoints:             eps,
@@ -489,8 +473,7 @@ func buildV1RegistrationPending(reg *domain.AgentRegistration, r *http.Request, 
 			}
 		}
 		// PENDING_VALIDATION carries no production DNS records — those
-		// don't materialize until verify-acme issues the certs that the
-		// TLSA record fingerprints. The only record the operator needs
+		// are published after verification. The only record the operator needs
 		// at this stage is the ACME challenge TXT, which the
 		// `challenges[]` array already exposes in its proper RFC8555
 		// representation.

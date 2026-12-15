@@ -23,7 +23,7 @@ type listItem struct {
 	AgentID               string        `json:"agentId"`
 	AgentDisplayName      string        `json:"agentDisplayName"`
 	AgentDescription      string        `json:"agentDescription,omitempty"`
-	Version               string        `json:"version"`
+	Version               string        `json:"version,omitempty"`
 	AgentHost             string        `json:"agentHost"`
 	AnsName               string        `json:"ansName"`
 	Status                string        `json:"status"`
@@ -44,7 +44,7 @@ func mapListResponse(res *service.ListResult) listResponse {
 			AgentID:               reg.AgentID,
 			AgentDisplayName:      reg.Details.DisplayName,
 			AgentDescription:      reg.Details.Description,
-			Version:               reg.AnsName.Version().String(),
+			Version:               reg.AnsName.VersionString(),
 			AgentHost:             reg.AnsName.FQDN(),
 			AnsName:               reg.AnsName.String(),
 			Status:                string(reg.Status),
@@ -73,10 +73,11 @@ func mapListResponse(res *service.ListResult) listResponse {
 // ----- Detail DTO (matches V2 spec AgentDetails §1086) -----
 
 type agentDetails struct {
+	DomainValidation      *service.DomainProof         `json:"domainValidation,omitempty"`
 	AgentID               string                       `json:"agentId"`
 	AgentDisplayName      string                       `json:"agentDisplayName"`
 	AgentDescription      string                       `json:"agentDescription,omitempty"`
-	Version               string                       `json:"version"`
+	Version               string                       `json:"version,omitempty"`
 	AgentHost             string                       `json:"agentHost"`
 	AnsName               string                       `json:"ansName"`
 	AgentStatus           string                       `json:"agentStatus"`
@@ -130,7 +131,7 @@ func mapAgentDetails(res *service.DetailResult, r *http.Request, svc *service.Re
 		AgentID:               reg.AgentID,
 		AgentDisplayName:      reg.Details.DisplayName,
 		AgentDescription:      reg.Details.Description,
-		Version:               reg.AnsName.Version().String(),
+		Version:               reg.AnsName.VersionString(),
 		AgentHost:             reg.AnsName.FQDN(),
 		AnsName:               reg.AnsName.String(),
 		AgentStatus:           string(reg.Status),
@@ -162,19 +163,14 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 	case domain.StatusPendingValidation:
 		base := schemeOf(r) + "://" + r.Host + "/v2/ans/agents/" + reg.AgentID
 		if reg.CertOrder.State == domain.OrderStateFailed {
-			// Terminal provider failure. The dead challenges are not
-			// worth relaying, and CONFIGURE_DNS/VALIDATE_DOMAIN would
-			// loop the operator into a verify-acme that only returns
-			// CERT_ORDER_FAILED. The actionable step is to cancel and
-			// register a new version (the ANS name is immutable once
-			// used).
+			// A terminal issuer failure leaves no challenge the owner can complete.
 			return &registrationPendingResponse{
 				AgentID: reg.AgentID,
 				Status:  registrationStatusPendingCerts,
 				AnsName: reg.AnsName.String(),
 				NextSteps: []nextStepDTO{
 					{Action: "CANCEL",
-						Description: "Certificate issuance failed — cancel this registration (POST /revoke) and register a new version",
+						Description: "Certificate issuance failed. Cancel this registration with POST /revoke before registering again.",
 						Endpoint:    base + "/revoke"},
 				},
 				ExpiresAt: rfc3339Zero(reg.CertOrder.ExpiresAt),
@@ -186,7 +182,7 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 		if reg.CertOrder.State == domain.OrderStateIssuing {
 			// Domain control proven; the issuer is still finalizing.
 			// No challenges (already answered), no production DNS
-			// records (the TLSA value needs the cert).
+			// records until issuance completes.
 			return &registrationPendingResponse{
 				AgentID: reg.AgentID,
 				Status:  registrationStatusPendingCerts,
@@ -203,8 +199,7 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 			}
 		}
 		// PENDING_VALIDATION carries no production DNS records — those
-		// only materialize after verify-acme issues the certs that the
-		// TLSA record fingerprints. The ACME challenge itself rides in
+		// are published after verification. The ACME challenge rides in
 		// challenges[] in its RFC8555 representation; surfacing it
 		// again here as a generic dnsRecord would imply the operator
 		// should publish production records too, which they can't
@@ -215,15 +210,8 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 			AnsName:    reg.AnsName.String(),
 			Challenges: buildRegistrationChallenges(reg),
 			DNSRecords: nil,
-			NextSteps: []nextStepDTO{
-				{Action: "CONFIGURE_DNS",
-					Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath",
-					Endpoint:    base + "/verify-acme"},
-				{Action: "VALIDATE_DOMAIN",
-					Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live",
-					Endpoint:    base + "/verify-acme"},
-			},
-			ExpiresAt: rfc3339Zero(reg.CertOrder.ExpiresAt),
+			NextSteps:  registrationSteps(reg, base),
+			ExpiresAt:  rfc3339Zero(reg.CertOrder.ExpiresAt),
 			Links: []linkDTO{
 				{Rel: "self", Href: base},
 			},
@@ -329,9 +317,6 @@ type certInfo struct {
 
 // ----- CSR submission / status (matches V2 spec §1362-1407) -----
 
-// csrSubmissionRequest is the POST body for both
-// /certificates/identity and /certificates/server. Mirrors V2
-// `CsrSubmissionRequest` (§1362).
 type csrSubmissionRequest struct {
 	CsrPEM string `json:"csrPEM"`
 }
@@ -582,7 +567,7 @@ func dnsIncorrectFrom(mismatches []service.DNSMismatch) []incorrectRecordDTO {
 	var out []incorrectRecordDTO
 	for _, m := range mismatches {
 		// Incorrect = present but wrong: a plain value MISMATCH, or
-		// DNSSEC-authenticated tampering on a TLSA/SVCB/HTTPS record
+		// DNSSEC-authenticated tampering on a SVCB/HTTPS record
 		// (<RECORD_TYPE>_DNSSEC_MISMATCH, signed-zone tampering). All
 		// surface here as incorrect records — same DTO shape; missing
 		// records go to dnsMissingFrom.

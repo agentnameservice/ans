@@ -17,7 +17,7 @@ func TestRegression_ACMEReuseRequiresNewOwnerProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.svc.VerifyACME(ctx, first.Registration.AgentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, first.Registration.AgentID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -38,7 +38,7 @@ func TestRegression_ACMEReuseRequiresNewOwnerProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := svc.VerifyACME(ctx, second.Registration.AgentID, service.VerifyInput{})
+	result, err := svc.VerifyACME(ctx, second.Registration.AgentID)
 	if err == nil {
 		certs, certErr := fx.certs.FindIdentityCertificatesByAgent(ctx, second.Registration.AgentID)
 		if certErr != nil {
@@ -57,10 +57,10 @@ func TestRegression_ServerRenewalPublishesUpdatedBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := registration.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, agentID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, agentID); err != nil {
 		t.Fatal(err)
 	}
 	before, err := fx.byoc.FindLatestValidByAgentID(ctx, agentID)
@@ -89,7 +89,7 @@ func TestRegression_ServerRenewalPublishesUpdatedBinding(t *testing.T) {
 	}
 	// Re-driving verify-dns on the active agent must not be assumed to
 	// repair the missing renewal event: exercise that path as well.
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, agentID); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := fx.outboxStore.Ready(ctx, 100)

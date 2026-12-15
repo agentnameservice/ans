@@ -1,8 +1,8 @@
 package domain
 
 import (
+	"crypto/x509"
 	"fmt"
-	"slices"
 	"time"
 )
 
@@ -101,10 +101,15 @@ type StoredCertificate struct {
 	// certificate (cloud-CA resource name/ARN, ACME certificate URL).
 	// Empty for the in-process self-signed CAs, which revoke by
 	// serial alone.
-	CertificateRef      string            `json:"certificateRef,omitempty"`
-	Status              CertificateStatus `json:"status"`
-	ExpirationTimestamp time.Time         `json:"expirationTimestamp"`
-	IssueTimestamp      time.Time         `json:"issueTimestamp"`
+	CertificateRef         string            `json:"certificateRef,omitempty"`
+	Fingerprint            string            `json:"-"`
+	PublicKeyHash          string            `json:"-"`
+	External               bool              `json:"-"`
+	SharedKey              *bool             `json:"-"`
+	IssuerRevocationStatus string            `json:"-"`
+	Status                 CertificateStatus `json:"status"`
+	ExpirationTimestamp    time.Time         `json:"expirationTimestamp"`
+	IssueTimestamp         time.Time         `json:"issueTimestamp"`
 }
 
 // StoredCertificateFromByoc converts a BYOC server certificate into
@@ -132,7 +137,7 @@ func StoredCertificateFromByoc(byoc *ByocServerCertificate) *StoredCertificate {
 
 // IsValid returns true if the certificate is valid (VALID status and not expired).
 func (c StoredCertificate) IsValid(now time.Time) bool {
-	return c.Status == CertStatusValid && now.Before(c.ExpirationTimestamp)
+	return c.Status == CertStatusValid && !now.Before(c.IssueTimestamp) && !now.After(c.ExpirationTimestamp)
 }
 
 // Revoke returns a copy with REVOKED status.
@@ -155,7 +160,7 @@ type ByocServerCertificate struct {
 
 // IsValid returns true if the certificate is within its validity period.
 func (c ByocServerCertificate) IsValid(now time.Time) bool {
-	return !now.Before(c.ValidFromTimestamp) && now.Before(c.ValidToTimestamp)
+	return !now.Before(c.ValidFromTimestamp) && !now.After(c.ValidToTimestamp)
 }
 
 // GetFullChain returns the leaf certificate concatenated with the chain.
@@ -166,10 +171,8 @@ func (c ByocServerCertificate) GetFullChain() string {
 	return c.LeafCertificatePEM + "\n" + c.ChainCertificatesPEM
 }
 
-// MatchesFQDN returns true if the certificate CN or SANs include the expected FQDN.
+// MatchesFQDN requires DNS SAN coverage of the registered host.
 func (c ByocServerCertificate) MatchesFQDN(fqdn string) bool {
-	if c.SubjectCommonName == fqdn {
-		return true
-	}
-	return slices.Contains(c.SubjectAlternativeNames, fqdn)
+	leaf := x509.Certificate{DNSNames: c.SubjectAlternativeNames}
+	return fqdn != "" && leaf.VerifyHostname(fqdn) == nil
 }

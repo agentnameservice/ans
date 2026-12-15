@@ -15,7 +15,7 @@
 #                       resource), then run scripts/demo/acme-verify.sh
 #   PENDING_CERTS       nothing to publish — certificate issuance is in
 #                       flight (or failed); shows the next step
-#   PENDING_DNS         the production record set (SVCB / TXT / TLSA /
+#   PENDING_DNS         the production record set (SVCB / TXT /
 #                       HTTPS per the registration's discoveryProfiles),
 #                       plus copy-pasteable dig commands to spot-check
 #   ACTIVE              nothing pending — records were already verified
@@ -27,6 +27,7 @@
 #   scripts/demo/dns-records.sh                             # agent from data/demo/last-agent-id
 #   scripts/demo/dns-records.sh <agent-uuid>                # explicit agent
 #   scripts/demo/dns-records.sh agent.example.com           # resolve by host (V2 list)
+#   scripts/demo/dns-records.sh ans://agent.example.com      # exact versionless name
 #   scripts/demo/dns-records.sh ans://v1.0.0.agent.example.com
 #   scripts/demo/dns-records.sh --verify [...]              # also POST verify-dns (PENDING_DNS only)
 #   scripts/demo/dns-records.sh --json [...]                # raw JSON records on stdout
@@ -90,17 +91,13 @@ is_uuid() {
 }
 
 resolve_by_name() {
-  local input="$1" host ver=""
+  local input="$1" host="$1" name=""
   if [[ "$input" == ans://* ]]; then
-    local rest="${input#ans://}"
-    if [[ "$rest" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)\.(.+)$ ]]; then
-      ver="${BASH_REMATCH[1]}"
-      host="${BASH_REMATCH[2]}"
-    else
-      fail "ANS name must be ans://vMAJOR.MINOR.PATCH.host; got $input"
+    name="$input"
+    host="${input#ans://}"
+    if [[ "$host" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.(.+)$ ]]; then
+      host="${BASH_REMATCH[1]}"
     fi
-  else
-    host="$input"
   fi
   [ "$LANE" = "v2" ] || fail "name resolution needs the V2 list endpoint; pass a UUID with --v1"
 
@@ -113,11 +110,11 @@ resolve_by_name() {
   # registration found".
   err_code=$(printf '%s' "$list" | jq -r '.code // empty')
   [ -z "$err_code" ] || fail "agent list failed ($err_code): $(printf '%s' "$list" | jq -r '.detail // empty')"
-  matches=$(printf '%s' "$list" | jq -c --arg v "$ver" \
-    '[.items[]? | select($v == "" or .version == $v)]')
+  matches=$(printf '%s' "$list" | jq -c --arg name "$name" \
+    '[.items[]? | select($name == "" or .ansName == $name)]')
   count=$(printf '%s' "$matches" | jq 'length')
   case "$count" in
-    0) fail "no registration found for host '$host'${ver:+ version $ver} (owned by this API key)" ;;
+    0) fail "no registration found for '$input' (owned by this API key)" ;;
     1) printf '%s' "$matches" | jq -r '.[0].agentId' ;;
     *)
       warn "host '$host' has $count registrations — disambiguate with the full ans:// name or a UUID:"

@@ -8,15 +8,7 @@ import (
 	"time"
 )
 
-// OutboxEvent represents a row from the outbox_events table.
-// It is not a port type (the outbox is an internal adapter concept)
-// but it is used by the RA→TL client worker.
-//
-// SchemaVersion names the envelope schema the RA serialized the
-// inner-event payload for ("V1" or "V2"). The worker uses it to
-// route to the matching TL ingest lane. Both the column and this
-// field were added together (migration 003) so the worker never
-// sees an empty value.
+// OutboxEvent retains the original delivery route and signed payload across restarts.
 type OutboxEvent struct {
 	ID                int64
 	EventType         string
@@ -39,18 +31,8 @@ type OutboxStore struct{ db *DB }
 // NewOutboxStore returns a new OutboxStore.
 func NewOutboxStore(db *DB) *OutboxStore { return &OutboxStore{db: db} }
 
-// Enqueue appends a new outbox event. When the caller wraps this
-// call inside `port.UnitOfWork.Run`, the row is written through the
-// active transaction (via the context-threaded tx in `extx`) and
-// commits or rolls back atomically with whatever domain-state writes
-// preceded it — that's how we guarantee at-least-once delivery
-// without a dual-write window.
-//
-// schemaVersion must be "V1" or "V2"; the worker reads this value to
-// pick the matching TL ingest lane. An empty value is rejected.
-// Identity events do NOT ride the outbox — they seal synchronously
-// (design §5.6.1: seal-before-success), so there is no "IDENTITY"
-// lane here.
+// Enqueue joins the caller's transaction. The schema version selects
+// the original ingest route for every delivery attempt.
 func (s *OutboxStore) Enqueue(
 	ctx context.Context,
 	eventType, agentID, schemaVersion string,
@@ -61,9 +43,9 @@ func (s *OutboxStore) Enqueue(
 		return 0, errors.New("sqlite/outbox: payload is empty")
 	}
 	switch schemaVersion {
-	case "V1", "V2":
+	case "V1", "V2", "V3":
 	default:
-		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1 or V2)", schemaVersion)
+		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1, V2 or V3)", schemaVersion)
 	}
 	const q = `
         INSERT INTO outbox_events(event_type, agent_id, schema_version, payload_json,
@@ -106,9 +88,9 @@ func (s *OutboxStore) RecordSealed(
 		return 0, errors.New("sqlite/outbox: logID is empty — a sealed row must carry the TL ack's logId")
 	}
 	switch schemaVersion {
-	case "V1", "V2":
+	case "V1", "V2", "V3":
 	default:
-		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1 or V2)", schemaVersion)
+		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1, V2 or V3)", schemaVersion)
 	}
 	const q = `
         INSERT INTO outbox_events(event_type, agent_id, schema_version, payload_json,
@@ -127,9 +109,15 @@ func (s *OutboxStore) RecordSealed(
 	return id, nil
 }
 
-// Ready lists eligible rows without reserving them. Workers must Acquire each
-// row immediately before sending. Revocations bypass earlier modifications;
-// ordinary events retain per-agent ordering across retries and active claims.
+// Parked changes remain committed and must be resolved before any later
+// modification. A terminal revocation can always supersede them.
+const inDeliveryOrder = `(candidate.event_type = 'AGENT_REVOKED' OR NOT EXISTS (
+    SELECT 1 FROM outbox_events AS earlier
+    WHERE earlier.agent_id = candidate.agent_id AND earlier.id < candidate.id
+      AND earlier.sent_at_ms IS NULL AND earlier.cancelled_at_ms IS NULL
+))`
+
+// Ready lists eligible rows. Workers must Acquire each row before sending.
 func (s *OutboxStore) Ready(ctx context.Context, batchSize int) ([]OutboxEvent, error) {
 	if batchSize <= 0 {
 		batchSize = 10
@@ -141,13 +129,7 @@ func (s *OutboxStore) Ready(ctx context.Context, batchSize int) ([]OutboxEvent, 
         FROM outbox_events AS candidate
         WHERE sent_at_ms IS NULL AND dead_at_ms IS NULL AND cancelled_at_ms IS NULL
           AND next_attempt_at_ms <= ? AND COALESCE(claimed_until_ms, 0) <= ?
-          AND (candidate.event_type = 'AGENT_REVOKED' OR NOT EXISTS (
-              SELECT 1 FROM outbox_events AS earlier
-              WHERE earlier.agent_id = candidate.agent_id
-                AND earlier.id < candidate.id
-                AND earlier.sent_at_ms IS NULL
-                AND earlier.dead_at_ms IS NULL AND earlier.cancelled_at_ms IS NULL
-          ))
+          AND ` + inDeliveryOrder + `
         ORDER BY (event_type = 'AGENT_REVOKED') DESC, id ASC
         LIMIT ?`
 	rows, err := s.db.db.QueryContext(ctx, q, time.Now().UnixMilli(), time.Now().UnixMilli(), batchSize)
@@ -226,13 +208,10 @@ func (s *OutboxStore) Acquire(ctx context.Context, id int64, attempts int, token
 		return false, errors.New("sqlite/outbox: invalid claim")
 	}
 	now := time.Now()
-	res, err := s.db.db.ExecContext(ctx, `UPDATE outbox_events SET claim_token = ?, claimed_until_ms = ?
+	res, err := s.db.db.ExecContext(ctx, `UPDATE outbox_events AS candidate SET claim_token = ?, claimed_until_ms = ?
  WHERE id = ? AND attempts = ? AND sent_at_ms IS NULL AND dead_at_ms IS NULL AND cancelled_at_ms IS NULL
    AND next_attempt_at_ms <= ? AND COALESCE(claimed_until_ms, 0) <= ?
-   AND (event_type = 'AGENT_REVOKED' OR NOT EXISTS (
-       SELECT 1 FROM outbox_events earlier WHERE earlier.agent_id = outbox_events.agent_id
-       AND earlier.id < outbox_events.id AND earlier.sent_at_ms IS NULL
-       AND earlier.dead_at_ms IS NULL AND earlier.cancelled_at_ms IS NULL))`,
+   AND `+inDeliveryOrder,
 		token, now.Add(lease).UnixMilli(), id, attempts, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return false, mapSQLErr(err)
@@ -252,8 +231,26 @@ func (s *OutboxStore) CancelPending(ctx context.Context, agentID string) error {
 	return mapSQLErr(err)
 }
 
-// MarkDead parks an undeliverable modification without blocking later snapshots.
-// Revocation is deliberately excluded: it must remain deliverable indefinitely.
+// CancelRejectedRenewal keeps the original signature for audit. Rebuilding
+// from current bindings is safe only for the last change to this registration.
+// The caller must enqueue the correction in the same transaction.
+func (s *OutboxStore) CancelRejectedRenewal(ctx context.Context, agentID string, id int64, token string) error {
+	res, err := s.db.extx(ctx).ExecContext(ctx, `UPDATE outbox_events
+ SET cancelled_at_ms = ?, last_error = 'TL rejected unsealed renewal, replaced by V3',
+     claim_token = NULL, claimed_until_ms = NULL
+ WHERE id = ? AND agent_id = ? AND claim_token = ?
+   AND sent_at_ms IS NULL AND dead_at_ms IS NULL AND cancelled_at_ms IS NULL
+   AND event_type = 'AGENT_RENEWED' AND schema_version IN ('V1', 'V2')
+   AND json_extract(payload_json, '$.innerEventCanonical.eventType') = event_type
+   AND json_extract(payload_json, '$.innerEventCanonical.ansId') = agent_id
+   AND json_extract(payload_json, '$.innerEventCanonical.renewalStatus') = 'SUCCESS'
+   AND NOT EXISTS (SELECT 1 FROM outbox_events later
+     WHERE later.agent_id = outbox_events.agent_id AND later.id > outbox_events.id
+       AND later.cancelled_at_ms IS NULL)`, time.Now().UnixMilli(), id, agentID, token)
+	return claimResult(res, err)
+}
+
+// MarkDead parks an undeliverable modification for operator repair.
 func (s *OutboxStore) MarkDead(ctx context.Context, id int64, token, reason string) error {
 	res, err := s.db.db.ExecContext(ctx, `UPDATE outbox_events SET dead_at_ms = ?,
  last_error = ?, attempts = attempts + 1, claim_token = NULL, claimed_until_ms = NULL
@@ -291,4 +288,22 @@ func (s *OutboxStore) Backlog(ctx context.Context) (Backlog, error) {
  COALESCE(MIN(CASE WHEN dead_at_ms IS NULL THEN created_at_ms END), 0) AS oldest_ms
  FROM outbox_events WHERE sent_at_ms IS NULL AND cancelled_at_ms IS NULL`)
 	return b, mapSQLErr(err)
+}
+
+// LatestAgentSnapshot includes accepted changes waiting for delivery. The
+// outbox publishes them in commit order, so each new snapshot follows these facts.
+func (s *OutboxStore) LatestAgentSnapshot(ctx context.Context, agentID string) (string, []byte, error) {
+	var row struct {
+		Lane    string `db:"schema_version"`
+		Payload []byte `db:"payload_json"`
+	}
+	err := s.db.extx(ctx).GetContext(ctx, &row, `SELECT schema_version,payload_json FROM outbox_events
+		WHERE agent_id=? AND cancelled_at_ms IS NULL
+		  AND (event_type IN ('AGENT_REGISTERED','AGENT_UPDATED','AGENT_DEPRECATED')
+		       OR (event_type='AGENT_RENEWED' AND json_extract(payload_json,'$.innerEventCanonical.renewalStatus')='SUCCESS'))
+		ORDER BY id DESC LIMIT 1`, agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.LoadActivationSeal(ctx, agentID)
+	}
+	return row.Lane, row.Payload, err
 }

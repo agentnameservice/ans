@@ -1,95 +1,90 @@
 package main
 
 import (
-	"strings"
+	"crypto/ecdsa"
 	"testing"
+	"time"
+
+	"github.com/agentnameservice/ans/internal/adapter/keymanager"
+	"github.com/agentnameservice/ans/internal/port"
+	"github.com/agentnameservice/ans/internal/tl/receipt"
 )
 
-// These tests pin the -fqdn binding reported in review on #131: the
-// signature checks prove a registration was signed by the log, not that
-// it is the registration for the hostname the caller asked about.
-// `_ans-badge` is a TXT record under the queried name, so a name with no
-// registration of its own can publish a badge pointing at another host's
-// agentId — every signature then verifies while the receipt names a
-// different host throughout.
-
-func TestBindRequestedFQDN_RejectsAnotherHostsRegistration(t *testing.T) {
+func TestBadgeBindsSignedRegistration(t *testing.T) {
 	t.Parallel()
-	// The reported case: _ans-badge.unregistered.example points at a
-	// valid registration for registered.example.
-	payload := makeEnvelope("ans://v1.0.0.registered.example", "registered.example", "AGENT_REGISTERED")
-
-	err := bindRequestedFQDN("unregistered.example", payload)
-	if err == nil {
-		t.Fatal("an unregistered host must not borrow another registration's proof")
-	}
-	for _, want := range []string{"unregistered.example", "registered.example"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q should name %q so the operator can see the substitution", err, want)
-		}
-	}
-}
-
-func TestBindRequestedFQDN_AcceptsTheRequestedHost(t *testing.T) {
-	t.Parallel()
-	payload := makeEnvelope("ans://v1.0.0.agent.example.com", "agent.example.com", "AGENT_REGISTERED")
-
-	for _, requested := range []string{
-		"agent.example.com",
-		"agent.example.com.", // rooted input normalizes to the same name
-		"AGENT.Example.COM",  // DNS names are case-insensitive
+	const host = "agent.example.com"
+	for _, tc := range []struct {
+		label, version, id, name, eventHost string
+		want                                bool
+	}{
+		{"exact", "v1.0.0", testAgentID, "ans://v1.0.0." + host, host, true},
+		{"ansName alone", "v1.0.0", testAgentID, "ans://v1.0.0." + host, "", true},
+		{"versionless", "", testAgentID, "ans://" + host, host, true},
+		{"zero", "v0.0.0", testAgentID, "ans://v0.0.0." + host, host, true},
+		{"missing version", "", testAgentID, "ans://v0.0.0." + host, host, false},
+		{"extra version", "v0.0.0", testAgentID, "ans://" + host, host, false},
+		{"sibling", "v1.0.0", testAgentID, "ans://v1.0.1." + host, host, false},
+		{"reassigned", "", "11111111-2222-3333-4444-555555555555", "ans://" + host, host, false},
+		{"no id", "", "", "ans://" + host, host, false},
+		{"no name", "", testAgentID, "", host, false},
+		{"other name", "", testAgentID, "ans://sub." + host, host, false},
+		{"other host", "", testAgentID, "ans://" + host, "sub." + host, false},
+		{"other registration", "", testAgentID, "ans://example.com", "example.com", false},
+		{"malformed name", "", testAgentID, "invalid", host, false},
 	} {
-		if err := bindRequestedFQDN(requested, payload); err != nil {
-			t.Errorf("bindRequestedFQDN(%q): %v", requested, err)
-		}
+		t.Run(tc.label, func(t *testing.T) {
+			b := badge{Version: tc.version, AgentID: testAgentID}
+			payload := makeEnvelopeWithID(tc.id, tc.name, tc.eventHost, "AGENT_REGISTERED")
+			_, err := b.bind("AGENT.Example.COM.", payload)
+			if (err == nil) != tc.want {
+				t.Errorf("binding checked as %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
 
-// A sibling of the requested name is a different registration. Guards
-// against a suffix or prefix comparison creeping in later.
-func TestBindRequestedFQDN_RejectsRelatedNames(t *testing.T) {
+func TestStatusTokenMatchesSignedReceipt(t *testing.T) {
 	t.Parallel()
-	payload := makeEnvelope("ans://v1.0.0.agent.example.com", "agent.example.com", "AGENT_REGISTERED")
-
-	for _, requested := range []string{
-		"sub.agent.example.com",
-		"example.com",
-		"notagent.example.com",
+	km, err := keymanager.NewFileKeyManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid, err := km.CreateKey(t.Context(), port.AlgorithmECDSAP256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := receipt.NewKeyManagerStatusTokenGenerator(t.Context(), km, kid, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []*ecdsa.PublicKey{g.PublicKey()}
+	claims := &receipt.StatusTokenClaims{AgentID: testAgentID, Status: "ACTIVE", ANSName: "ans://agent.example.com"}
+	signed := agentIdentity{AgentID: testAgentID, AnsName: "ans://AGENT.example.com"}
+	token, err := g.GenerateStatusToken(t.Context(), claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyStatusToken(token, keys, nil, signed); err != nil {
+		t.Fatal(err)
+	}
+	byKid := map[string]*ecdsa.PublicKey{kidFromReceipt(token): g.PublicKey()}
+	for _, other := range []agentIdentity{
+		{AgentID: testAgentID, AnsName: "ans://v0.0.0.agent.example.com"},
+		{AgentID: "11111111-2222-3333-4444-555555555555", AnsName: claims.ANSName},
 	} {
-		if err := bindRequestedFQDN(requested, payload); err == nil {
-			t.Errorf("bindRequestedFQDN(%q) accepted a different host's registration", requested)
+		if err := verifyStatusToken(token, keys, byKid, other); err == nil {
+			t.Errorf("accepted token for different registration %+v", other)
 		}
 	}
-}
-
-// With agent.host absent the ansName carries the host, and it must be
-// read with the registry's parser: the version segment holds dots, so a
-// naive split on the first label would mis-slice v1.0.0 and compare the
-// wrong name.
-func TestBindRequestedFQDN_FallsBackToAnsName(t *testing.T) {
-	t.Parallel()
-	payload := makeEnvelope("ans://v1.0.0.agent.example.com", "", "AGENT_REGISTERED")
-
-	if err := bindRequestedFQDN("agent.example.com", payload); err != nil {
-		t.Errorf("ansName fallback should bind the host: %v", err)
+	if err := verifyStatusToken(token, nil, nil, signed); err == nil {
+		t.Error("accepted untrusted token")
 	}
-	if err := bindRequestedFQDN("0.agent.example.com", payload); err == nil {
-		t.Error("a mis-sliced version segment must not be treated as part of the host")
+	g.WithClock(func() time.Time { return time.Now().Add(-2 * time.Hour) })
+	expired, err := g.GenerateStatusToken(t.Context(), claims)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// Naming no host at all is a refusal, not a pass. An event the tool
-// cannot bind is one it cannot report VERIFIED for in -fqdn mode.
-func TestBindRequestedFQDN_RefusesWhenNoHostIsNamed(t *testing.T) {
-	t.Parallel()
-	for name, payload := range map[string][]byte{
-		"neither field":   makeEnvelope("", "", "AGENT_REGISTERED"),
-		"unparsable ans":  makeEnvelope("not-an-ans-name", "", "AGENT_REGISTERED"),
-		"not an envelope": []byte(`{"payload":{}}`),
-		"not json":        []byte("{"),
-	} {
-		if err := bindRequestedFQDN("agent.example.com", payload); err == nil {
-			t.Errorf("%s: want a refusal, got nil", name)
-		}
+	if err := verifyStatusToken(expired, keys, byKid, signed); err == nil {
+		t.Error("accepted expired token")
 	}
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
@@ -117,22 +118,6 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("open key manager: %w", err)
 	}
-	signerKeyID := cfg.Signer.KeyID
-	if signerKeyID == "" {
-		signerKeyID = "ans-ra-signer"
-	}
-	if _, err := km.EnsureKey(ctx, signerKeyID, port.AlgorithmECDSAP256); err != nil {
-		return fmt.Errorf("ensure signer key: %w", err)
-	}
-	signerPub, err := km.GetPublicKey(ctx, signerKeyID)
-	if err != nil {
-		return fmt.Errorf("signer pubkey: %w", err)
-	}
-	logger.Info().
-		Str("keyId", signerKeyID).
-		Str("raId", cfg.Signer.RaID).
-		Str("fingerprint", keymanager.KeyFingerprint(signerPub)).
-		Msg("RA signer ready — register the public key in the TL producer-key store")
 
 	// CA & validators.
 	identityCA, err := cert.NewSelfCA(cfg.CA.Self.DataDir, cfg.CA.Self.Org, cfg.CA.Self.ValidityDays)
@@ -155,7 +140,7 @@ func run(cfgPath string) error {
 	} else {
 		logger.Info().Msg("no server issuer configured — serverCsrPEM path disabled (BYOC-only)")
 	}
-	validator, err := buildCertificateValidator(ctx, cfg.CA, serverCA)
+	validator, err := buildCertificateValidator(ctx, cfg.CA, serverCA, identityCA)
 	if err != nil {
 		return fmt.Errorf("init certificate validator: %w", err)
 	}
@@ -210,7 +195,7 @@ func run(cfgPath string) error {
 	// adapters (ANS_TXT, ANS_DNSAID) the V2 register / verify-dns paths walk
 	// to compute `dnsRecordsProvisioned[]`. Insertion order here pins the
 	// canonical-bytes emission order for the §4.4.2 union case
-	// (`[TXT×N, HTTPS, SVCB×N, badge, TLSA]`).
+	// (`[TXT×N, HTTPS, SVCB×N, badge]`).
 	discoveryReg, err := service.NewDefaultProfileRegistry(cfg.TLClient.PublicBaseURL)
 	if err != nil {
 		return fmt.Errorf("init discovery registry: %w", err)
@@ -229,7 +214,7 @@ func run(cfgPath string) error {
 	// outbox. A disabled TL client leaves the sealer nil and both lanes
 	// fail closed with TL_UNAVAILABLE — there is no "seal later" mode for
 	// an ACTIVE transition. (Revocation still rides the async outbox; the
-	// worker below holds its own client.)
+	// worker shares the thread-safe client.)
 	//
 	// The sealer is kept as a concrete *tlclient.Client and only assigned
 	// into the interfaces when non-nil, so the services' `sealer == nil`
@@ -241,14 +226,14 @@ func run(cfgPath string) error {
 		logger.Warn().Msg("TL client disabled — agent activation and identity verify/revoke/link operations will fail with TL_UNAVAILABLE (seal-before-success)")
 	}
 
+	signer, err := buildEventSigner(ctx, cfg.Signer, km, tlSealer, logger)
+	if err != nil {
+		return fmt.Errorf("configure event signer: %w", err)
+	}
 	// Services.
 	regSvc := service.NewRegistrationService(
 		agents, endpoints, certsStore, byoc, renewals, validator, identityCA, bus, outbox, db, discoveryReg,
-	).WithSigner(service.EventSigner{
-		KeyManager: km,
-		KeyID:      signerKeyID,
-		RaID:       cfg.Signer.RaID,
-	}).WithDNSVerifier(dnsVerifier).
+	).WithSigner(signer).WithDNSVerifier(dnsVerifier).
 		WithHTTPChallengeVerifier(challenge.NewHTTPVerifier()).
 		WithServerCertificateIssuer(serverCA).
 		WithTLPublicBaseURL(cfg.TLClient.PublicBaseURL).
@@ -270,11 +255,7 @@ func run(cfgPath string) error {
 	}
 	identitySvc := service.NewIdentityService(
 		identityStore, identityLinks, agents, didResolver, identitySealer, leiVerifier, ensVerifier, db,
-	).WithSigner(service.EventSigner{
-		KeyManager: km,
-		KeyID:      signerKeyID,
-		RaID:       cfg.Signer.RaID,
-	}).WithChallengeTTL(cfg.Identity.ChallengeTTL).
+	).WithSigner(signer).WithChallengeTTL(cfg.Identity.ChallengeTTL).
 		WithRegisterRateLimit(cfg.Identity.RegisterRateLimit).
 		WithLinkRateLimit(cfg.Identity.LinkRateLimit).
 		WithSealTimeout(cfg.Identity.SealTimeout).
@@ -347,10 +328,13 @@ func run(cfgPath string) error {
 	r.With(readOwnership).Get("/v2/ans/agents/{agentId}/certificates/server", lifeH.GetServerCerts)
 	r.With(readOwnership).Get("/v2/ans/agents/{agentId}/csrs/{csrId}/status", lifeH.GetCSRStatus)
 
+	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/domain-validation", lifeH.StartDomainValidation)
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/verify-acme", lifeH.VerifyACME)
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/verify-dns", lifeH.VerifyDNS)
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/revoke", lifeH.Revoke)
-	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCSR)
+	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCertificate)
+	r.With(writeOwnership).Delete("/v2/ans/agents/{agentId}/certificates/identity/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeIdentity))
+	r.With(writeOwnership).Delete("/v2/ans/agents/{agentId}/certificates/server/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeServer))
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/server", lifeH.SubmitServerCSR)
 
 	// Server certificate renewal routes.
@@ -382,9 +366,6 @@ func run(cfgPath string) error {
 	r.Post("/v1/agents/register", v1regH.Register)
 	r.With(readOwnership).Get("/v1/agents/{agentId}", v1regH.Detail)
 
-	// V1 lifecycle (verify-acme, verify-dns, revoke). V1 TL emits
-	// AGENT_REGISTERED on successful verify-dns and AGENT_REVOKED on
-	// revoke — the two terminal leaves V1 agents ever receive.
 	v1lifeH := handler.NewV1LifecycleHandler(regSvc, logger)
 	r.With(writeOwnership).Post("/v1/agents/{agentId}/verify-acme", v1lifeH.VerifyACME)
 	r.With(writeOwnership).Post("/v1/agents/{agentId}/verify-dns", v1lifeH.VerifyDNS)
@@ -429,8 +410,11 @@ func run(cfgPath string) error {
 	// the worker as a separate process).
 	var workerCancel context.CancelFunc
 	if !cfg.TLClient.Disabled {
-		tlc := tlclient.New(cfg.TLClient.BaseURL, cfg.TLClient.APIKey, cfg.TLClient.Timeout)
-		worker := raoutbox.NewWorker(outbox, tlc, logger, raoutbox.Options{
+		worker := raoutbox.NewWorker(outbox, tlSealer, logger, raoutbox.Options{
+			CorrectRejectedRenewal: regSvc.CorrectRejectedRenewal,
+			ReconcileActivation: func(ctx context.Context) error {
+				return regSvc.ReconcileCancelledActivation(ctx, tlSealer.ConfirmActivation)
+			},
 			BatchSize:    cfg.TLClient.BatchSize,
 			PollInterval: cfg.TLClient.PollInterval,
 			MaxBackoff:   cfg.TLClient.MaxBackoff,
@@ -541,6 +525,29 @@ func buildKeyManager(ctx context.Context, k config.Keys, logger zerolog.Logger) 
 		return nil, err
 	}
 	return km, nil
+}
+
+func buildEventSigner(ctx context.Context, cfg config.SignerCfg, km keyManager, tl *tlclient.Client, logger zerolog.Logger) (service.EventSigner, error) {
+	if _, err := km.EnsureKey(ctx, cfg.KeyID, port.AlgorithmECDSAP256); err != nil {
+		return service.EventSigner{}, fmt.Errorf("ensure signer key: %w", err)
+	}
+	pub, err := km.GetPublicKey(ctx, cfg.KeyID)
+	if err != nil {
+		return service.EventSigner{}, fmt.Errorf("signer public key: %w", err)
+	}
+	signer := service.EventSigner{KeyManager: km, KeyID: cfg.KeyID, RaID: cfg.RaID, ProducerKeyID: cfg.KeyID}
+	if cfg.EnrollOnStart {
+		run := uuid.NewString()
+		signer.RaID += "-" + run
+		signer.ProducerKeyID += "-" + run
+		if err := tl.EnrollProducer(ctx, signer.RaID, signer.ProducerKeyID, pub); err != nil {
+			return service.EventSigner{}, fmt.Errorf("enroll RA producer: %w", err)
+		}
+	}
+	logger.Info().Str("raId", signer.RaID).Str("keyId", signer.ProducerKeyID).
+		Str("fingerprint", keymanager.KeyFingerprint(pub)).Bool("enrolledOnStart", cfg.EnrollOnStart).
+		Msg("RA signer ready")
+	return signer, nil
 }
 
 // buildLogger configures zerolog per cfg.

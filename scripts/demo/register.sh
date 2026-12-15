@@ -12,6 +12,7 @@
 # Usage:
 #   scripts/demo/register.sh --v1                            # random host, V1 lane
 #   scripts/demo/register.sh --v2                            # random host, V2 lane
+#   scripts/demo/register.sh --v2 --versionless myagent.example.com
 #   scripts/demo/register.sh --v1 myagent.example.com        # specific host
 #   scripts/demo/register.sh --v2 myagent.example.com 2.1.0  # specific host + version
 #   scripts/demo/register.sh --v1 --register-only            # stop after POST /register (don't activate)
@@ -34,11 +35,13 @@ source "$SCRIPT_DIR/common.sh"
 # ----- arg parsing -----
 LANE=""
 REGISTER_ONLY=0
+VERSIONLESS=0
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --v1) LANE="v1"; shift ;;
     --v2) LANE="v2"; shift ;;
+    --versionless) VERSIONLESS=1; shift ;;
     --register-only) REGISTER_ONLY=1; shift ;;
     --help|-h)
       grep '^#' "$0" | sed 's/^# \?//' >&2
@@ -61,18 +64,24 @@ elif [ -n "$ARG_HOST" ]; then
 else
   AGENT_HOST="${LANE}demo-$(openssl rand -hex 4).example.com"
 fi
-ANS_NAME="ans://v${AGENT_VERSION}.${AGENT_HOST}"
+if [ "$VERSIONLESS" = 1 ]; then
+  [ "$LANE" = v2 ] && [ -z "$ARG_VERSION" ] || fail "--versionless requires --v2 and no version argument"
+  AGENT_VERSION=""
+  ANS_NAME="ans://$AGENT_HOST"
+else
+  ANS_NAME="ans://v$AGENT_VERSION.$AGENT_HOST"
+fi
 
 header "Register on lane $LANE"
 printf "  ansName   %s\n" "$ANS_NAME" >&2
 printf "  host      %s\n" "$AGENT_HOST" >&2
-printf "  version   %s\n" "$AGENT_VERSION" >&2
+printf "  version   %s\n" "${AGENT_VERSION:-omitted}" >&2
 
 if ! curl -sSf "$RA_URL/v2/admin/ready" >/dev/null 2>&1; then
   fail "ans-ra isn't reachable at $RA_URL — run scripts/demo/start.sh first"
 fi
 
-# ----- Generate identity CSR (URI SAN = ANS name) -----
+# ----- Generate identity CSR -----
 CSR_DIR="$DATA/csr"
 rm -rf "$CSR_DIR"
 mkdir -p "$CSR_DIR"
@@ -84,7 +93,7 @@ prompt             = no
 [req_dn]
 CN = $ANS_NAME
 [v3_req]
-subjectAltName = URI:$ANS_NAME
+subjectAltName = DNS:$AGENT_HOST,URI:$ANS_NAME
 CNF
 openssl ecparam -name prime256v1 -genkey -noout -out "$CSR_DIR/identity.key" 2>/dev/null
 openssl req -new -key "$CSR_DIR/identity.key" \
@@ -155,7 +164,6 @@ REG_REQ=$(jq -n \
   {
     agentDisplayName: $display,
     agentDescription: $desc,
-    version:          $version,
     agentHost:        $host,
     endpoints: [{
       agentUrl:    ("https://" + $host + "/mcp"),
@@ -166,6 +174,7 @@ REG_REQ=$(jq -n \
     identityCsrPEM: $idCsr,
     serverCsrPEM:   $srvCsr
   }
+  | if $version != "" then . + {version: $version} else . end
   | if $profiles != "" then . + {discoveryProfiles: ($profiles | split(","))} else . end')
 REG_RESP=$(curl_json POST "$REGISTER_PATH" "$REG_REQ")
 AGENT_ID=$(printf '%s' "$REG_RESP" | jq -r '.agentId // empty')
@@ -194,9 +203,6 @@ fi
 
 # ----- Drive to ACTIVE (verify-acme → verify-dns) -----
 #
-# V1 skips the intermediate DOMAIN_VALIDATION TL emit but still
-# advances the state machine; V2 emits DOMAIN_VALIDATION at this
-# step. The RA's response shape is identical on both lanes.
 header "POST $AGENT_BASE/$AGENT_ID/verify-acme  (→ PENDING_DNS)"
 curl_json POST "$AGENT_BASE/$AGENT_ID/verify-acme" >/dev/null
 

@@ -15,8 +15,7 @@ import (
 
 // DNSAIDProfile implements port.ProfileEmitter for the DNS-AID-aligned
 // SVCB shape (ANS_DNSAID). It emits one SVCB row per protocol endpoint at
-// the agent's bare FQDN, plus the ANS-family trust records (`_ans-badge`
-// TXT and TLSA) so the profile is self-contained when registered alone.
+// the agent's bare FQDN, plus the shared `_ans-badge` TXT record so the profile is self-contained when registered alone.
 //
 // Records always returns SVCB rows with Required=true. The service walker
 // post-processes the slice to flip Required=false on these rows when
@@ -75,10 +74,6 @@ import (
 //   - ipv4hint/ipv6hint: the RA knows endpoint URLs, not addresses;
 //     registry-sourced address hints go stale and are out of scope.
 type DNSAIDProfile struct {
-	// tlPublicBaseURL feeds the family `_ans-badge` url= via BadgeRecord
-	// (empty falls the badge back to the agent's own endpoint URL). Set
-	// once by NewDNSAIDProfile; profiles are immutable after wiring, so
-	// Records stays a pure function of reg.
 	tlPublicBaseURL string
 }
 
@@ -105,9 +100,7 @@ const (
 // "x-http", a distinct value — see protocolToDNSAIDValue.)
 const schemeHTTP = "http"
 
-// NewDNSAIDProfile builds an ANS_DNSAID profile whose family `_ans-badge`
-// record points at the transparency log at tlPublicBaseURL. Empty
-// tlPublicBaseURL falls the badge back to the agent's own endpoint URL.
+// NewDNSAIDProfile uses the configured log for badge records.
 func NewDNSAIDProfile(tlPublicBaseURL string) DNSAIDProfile {
 	return DNSAIDProfile{tlPublicBaseURL: tlPublicBaseURL}
 }
@@ -119,9 +112,7 @@ func (DNSAIDProfile) ID() domain.DiscoveryProfile { return domain.DiscoveryProfi
 // needs an operator to publish.
 func (s DNSAIDProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
 	fqdn := reg.FQDN()
-	// Capacity: N SVCB rows + badge + up to N TLSA (one per distinct TLS
-	// port, see TLSARecord/Fix B).
-	records := make([]domain.ExpectedDNSRecord, 0, 2*len(reg.Endpoints)+1)
+	records := make([]domain.ExpectedDNSRecord, 0, len(reg.Endpoints)+1)
 	for _, ep := range reg.Endpoints {
 		alpn := protocolToDNSAIDValue(ep.Protocol)
 		port := svcbPortFor(ep.AgentURL)
@@ -156,7 +147,6 @@ func (s DNSAIDProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedD
 		})
 	}
 	records = append(records, BadgeRecord(reg, s.tlPublicBaseURL)...)
-	records = append(records, TLSARecord(reg)...)
 	return records
 }
 

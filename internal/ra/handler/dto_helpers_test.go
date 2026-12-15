@@ -40,12 +40,6 @@ func TestDNSMissingFrom_FiltersMissingOnly(t *testing.T) {
 	}
 }
 
-// The incorrect-record mappers must surface present-but-wrong records: a
-// plain value MISMATCH and DNSSEC-authenticated tampering on EVERY
-// DNSSEC-bearing record type (TLSA, SVCB, HTTPS) — not just TLSA, which
-// was the original gap. MISSING records are excluded (they belong in the
-// missing-records array). V2 and V1 classify identically, so one table
-// drives both lanes.
 func TestDNSIncorrectMappers_SurfaceMismatchAndAllDNSSEC(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -53,7 +47,7 @@ func TestDNSIncorrectMappers_SurfaceMismatchAndAllDNSSEC(t *testing.T) {
 		wantSurface bool
 	}{
 		{"plain_value_mismatch", "MISMATCH", true},
-		{"tlsa_dnssec_tampering", "TLSA_DNSSEC_MISMATCH", true},
+		{"legacy_tlsa_dnssec", "TLSA_DNSSEC_MISMATCH", true},
 		{"svcb_dnssec_tampering", "SVCB_DNSSEC_MISMATCH", true},
 		{"https_dnssec_tampering", "HTTPS_DNSSEC_MISMATCH", true},
 		{"missing_is_excluded", "MISSING", false},

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -13,6 +14,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 )
 
@@ -46,23 +48,42 @@ const (
 	DefaultStatusTokenTTL = 1 * time.Hour
 )
 
-// CertFingerprint identifies a certificate inside the status-token
-// payload. Matches reference `receipt.CertFingerprint` byte-for-byte
-// (CBOR keyasint 1 = fingerprint, 2 = cert type).
+// CertFingerprint identifies a leaf certificate in one role of a status token.
 type CertFingerprint struct {
-	Fingerprint string `cbor:"1,keyasint"` // "SHA256:<hex>"
-	CertType    string `cbor:"2,keyasint"` // "X509-OV-CLIENT" / "X509-TLSA" / etc.
+	Fingerprint string `cbor:"1,keyasint"`
+	CertType    string `cbor:"2,keyasint"`
 }
 
-// StatusTokenPayload is the CBOR payload inside the COSE_Sign1
-// status token. Short keyasint keys minimize token size. Mirrors
-// reference `receipt.StatusTokenPayload` byte-for-byte.
+// UnmarshalCBOR also accepts the 32-byte digest used by older logs (ANS-6 section 4.4).
+func (c *CertFingerprint) UnmarshalCBOR(data []byte) error {
+	var entry struct {
+		Fingerprint any    `cbor:"1,keyasint"`
+		CertType    string `cbor:"2,keyasint"`
+	}
+	if err := cbor.Unmarshal(data, &entry); err != nil {
+		return err
+	}
+	var fingerprint string
+	switch value := entry.Fingerprint.(type) {
+	case string:
+		fingerprint = value
+	case []byte:
+		fingerprint = "SHA256:" + hex.EncodeToString(value)
+	}
+	if !domain.ValidSHA256Digest(fingerprint) {
+		return errors.New("invalid certificate fingerprint in status token")
+	}
+	*c = CertFingerprint{Fingerprint: fingerprint, CertType: entry.CertType}
+	return nil
+}
+
+// StatusTokenPayload is the signed CBOR map with integer keys from ANS-6.
 type StatusTokenPayload struct {
 	AgentID            string            `cbor:"1,keyasint"`           // Agent UUID
 	Status             string            `cbor:"2,keyasint"`           // ACTIVE, DEPRECATED, REVOKED, ...
 	IAT                int64             `cbor:"3,keyasint"`           // Issued-at (unix seconds)
 	EXP                int64             `cbor:"4,keyasint"`           // Expires (unix seconds)
-	ANSName            string            `cbor:"5,keyasint,omitempty"` // ans://v{ver}.{host}
+	ANSName            string            `cbor:"5,keyasint,omitempty"` // Canonical versioned or versionless name
 	ValidIdentityCerts []CertFingerprint `cbor:"6,keyasint,omitempty"` // All valid identity certs
 	ValidServerCerts   []CertFingerprint `cbor:"7,keyasint,omitempty"` // All valid server certs
 	MetadataHashes     map[string]string `cbor:"8,keyasint,omitempty"` // protocol → SHA256 hash
@@ -166,7 +187,13 @@ func (g *KeyManagerStatusTokenGenerator) GenerateStatusToken(
 		return nil, errors.New("status-token: claims have no remaining validity")
 	}
 
-	// --- Payload ---
+	for _, role := range [][]CertFingerprint{claims.ValidIdentityCerts, claims.ValidServerCerts} {
+		for _, cert := range role {
+			if !domain.ValidSHA256Digest(cert.Fingerprint) {
+				return nil, errors.New("status-token: invalid certificate fingerprint")
+			}
+		}
+	}
 	payload := StatusTokenPayload{
 		AgentID:            claims.AgentID,
 		Status:             claims.Status,

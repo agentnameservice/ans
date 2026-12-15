@@ -16,90 +16,78 @@ const (
 // RFC 1123 hostname label: alphanumeric, hyphens allowed (not at start/end), max 63 chars.
 var labelPattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-// AnsName represents an Agent Name Service name in the format:
-// ans://v{MAJOR.MINOR.PATCH}.{agentHost}
-//
-// Example: ans://v1.2.0.myagent.example.com
+// A prefix is reserved even if one of its components has leading zeros.
+var versionPrefix = regexp.MustCompile(`(?i)^v([0-9]+\.[0-9]+\.[0-9]+)\.`)
+
+// AnsName identifies a registration. An omitted version is distinct from v0.0.0.
 type AnsName struct {
 	version   SimplifiedSemVer
-	agentHost string // lowercase FQDN
+	versioned bool
+	agentHost string
 }
 
-// NewAnsName creates an AnsName from a version and agent host.
+// NewAnsName constructs a versioned name.
 func NewAnsName(version SimplifiedSemVer, agentHost string) (AnsName, error) {
 	host := strings.ToLower(strings.TrimSpace(agentHost))
 	if err := validateAgentHost(host); err != nil {
 		return AnsName{}, err
 	}
-	return AnsName{version: version, agentHost: host}, nil
+	return AnsName{version: version, versioned: true, agentHost: host}, nil
 }
 
-// ParseAnsName parses an ANS name string like "ans://v1.2.0.myagent.example.com".
+// NewVersionlessAnsName rejects hosts that would be parsed as versioned names.
+func NewVersionlessAnsName(agentHost string) (AnsName, error) {
+	host := strings.ToLower(strings.TrimSpace(agentHost))
+	if err := validateAgentHost(host); err != nil {
+		return AnsName{}, err
+	}
+	if versionPrefix.MatchString(host) {
+		return AnsName{}, NewValidationError("INVALID_AGENT_HOST", "a host with a reserved version prefix requires an explicit version")
+	}
+	return AnsName{agentHost: host}, nil
+}
+
+// ParseAnsName accepts both ANS-2 forms. Only three numeric components
+// followed by a dot select the versioned form.
 func ParseAnsName(s string) (AnsName, error) {
-	s = strings.TrimSpace(s)
-
-	if !strings.HasPrefix(s, ansProtocolPrefix) {
-		return AnsName{}, NewValidationError(
-			"INVALID_ANS_PROTOCOL",
-			fmt.Sprintf("ANS name must start with %q: %q", ansProtocolPrefix, s),
-		)
+	if len(s) < len(ansProtocolPrefix) || !strings.EqualFold(s[:len(ansProtocolPrefix)], ansProtocolPrefix) {
+		return AnsName{}, NewValidationError("INVALID_ANS_PROTOCOL", "ANS name must start with ans://")
 	}
-
-	remainder := s[len(ansProtocolPrefix):]
-
-	if !strings.HasPrefix(remainder, "v") {
-		return AnsName{}, NewValidationError(
-			"INVALID_ANS_VERSION",
-			fmt.Sprintf("ANS name version segment must start with 'v': %q", s),
-		)
+	host := s[len(ansProtocolPrefix):]
+	if strings.ContainsAny(host, " \t\r\n") {
+		return AnsName{}, NewValidationError("INVALID_AGENT_HOST", "ANS name contains whitespace")
 	}
-
-	// Find where the version ends and the host begins.
-	// Format: v{MAJOR.MINOR.PATCH}.{host}
-	// The version has exactly two dots, then the third dot separates version from host.
-	remainder = remainder[1:] // strip the 'v'
-
-	dotCount := 0
-	hostStart := -1
-	for i, ch := range remainder {
-		if ch == '.' {
-			dotCount++
-			if dotCount == 3 {
-				hostStart = i + 1
-				break
-			}
-		}
+	prefix := versionPrefix.FindStringSubmatch(host)
+	if prefix == nil {
+		return NewVersionlessAnsName(host)
 	}
-
-	if hostStart < 0 || hostStart >= len(remainder) {
-		return AnsName{}, NewValidationError(
-			"MALFORMED_ANS_NAME",
-			fmt.Sprintf("ANS name must have format ans://v{M.N.P}.{host}: %q", s),
-		)
-	}
-
-	versionStr := remainder[:hostStart-1] // everything before the third dot
-	hostStr := remainder[hostStart:]
-
-	version, err := ParseSemVer(versionStr)
+	version, err := ParseSemVer(prefix[1])
 	if err != nil {
-		return AnsName{}, NewValidationError(
-			"INVALID_ANS_VERSION",
-			fmt.Sprintf("invalid version in ANS name %q: %v", s, err),
-		)
+		return AnsName{}, err
 	}
-
-	return NewAnsName(version, hostStr)
+	return NewAnsName(version, host[len(prefix[0]):])
 }
 
-// Version returns the semantic version component.
+// Version returns the numeric version. Check HasVersion before comparing versions.
 func (n AnsName) Version() SimplifiedSemVer { return n.version }
 
-// VersionSegment returns the ANS-2 version segment: the v-prefixed
-// semver form ("v1.2.0") that appears as the leading hostname label of
-// the ANS name and as the `version=` value in the `_ans`/`_ans-badge`
-// TXT records (ANS-3 §6.3, ans-txt profile §2).
-func (n AnsName) VersionSegment() string { return "v" + n.version.String() }
+func (n AnsName) HasVersion() bool { return n.versioned }
+
+// VersionString is the bare version for storage and management APIs.
+func (n AnsName) VersionString() string {
+	if !n.versioned {
+		return ""
+	}
+	return n.version.String()
+}
+
+// VersionSegment is the optional prefix shared by the name and TXT records.
+func (n AnsName) VersionSegment() string {
+	if !n.versioned {
+		return ""
+	}
+	return "v" + n.version.String()
+}
 
 // AgentHost returns the FQDN component (lowercase).
 func (n AnsName) AgentHost() string { return n.agentHost }
@@ -107,15 +95,14 @@ func (n AnsName) AgentHost() string { return n.agentHost }
 // FQDN is an alias for AgentHost.
 func (n AnsName) FQDN() string { return n.agentHost }
 
-// String returns the full ANS name: ans://v1.2.0.myagent.example.com.
 func (n AnsName) String() string {
-	return fmt.Sprintf("%s%s.%s", ansProtocolPrefix, n.VersionSegment(), n.agentHost)
+	if !n.versioned {
+		return ansProtocolPrefix + n.agentHost
+	}
+	return ansProtocolPrefix + n.VersionSegment() + "." + n.agentHost
 }
 
-// IsZero returns true if the AnsName is uninitialized.
-func (n AnsName) IsZero() bool {
-	return n.agentHost == "" && n.version.IsZero()
-}
+func (n AnsName) IsZero() bool { return n.agentHost == "" }
 
 // validateAgentHost validates a hostname per RFC 1123.
 func validateAgentHost(host string) error {

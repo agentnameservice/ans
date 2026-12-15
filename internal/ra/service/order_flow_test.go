@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/agentnameservice/ans/internal/adapter/cert"
 	"github.com/agentnameservice/ans/internal/adapter/cert/acmetest"
 	"github.com/agentnameservice/ans/internal/adapter/dns"
@@ -15,7 +17,6 @@ import (
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
 	event "github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // errStrayFinalize is returned by refOnlyIssuer when handed an empty
@@ -44,11 +45,18 @@ func (s toggleByocStore) FindLatestValidByAgentID(
 	return s.ByocCertificateStore.FindLatestValidByAgentID(ctx, agentID)
 }
 
+func (s toggleByocStore) FindByAgentID(ctx context.Context, agentID string) ([]*domain.ByocServerCertificate, error) {
+	if *s.fail {
+		return nil, errTransientByoc
+	}
+	return s.ByocCertificateStore.FindByAgentID(ctx, agentID)
+}
+
 // TestVerifyDNS_TransientServerCertError_Aborts is the regression test
 // for the swallow bug: a transient (non-ErrNotFound) failure loading
 // the server cert during verify-dns must abort the transition, NOT
 // silently activate the agent and sign a terminal AGENT_REGISTERED
-// leaf with empty serverCerts[] / no TLSA. An append-only log can never
+// leaf with empty serverCerts[]. An append-only log can never
 // take back a wrong leaf, so a recoverable fault must never produce one.
 func TestVerifyDNS_TransientServerCertError_Aborts(t *testing.T) {
 	t.Parallel()
@@ -68,18 +76,18 @@ func TestVerifyDNS_TransientServerCertError_Aborts(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
 	// Now make the server-cert load fail transiently and drive verify-dns.
 	fail = true
-	if _, err := svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); !errors.Is(err, errTransientByoc) {
+	if _, err := svc.VerifyDNS(context.Background(), agentID); !errors.Is(err, errTransientByoc) {
 		t.Fatalf("verify-dns must propagate the transient store error, got %v", err)
 	}
 	// The read path (GetByAgentID) must likewise surface the transient
 	// failure rather than returning a detail block with a silently
-	// dropped TLSA record.
+	// missing server certificate.
 	if _, err := svc.GetByAgentID(context.Background(), agentID); !errors.Is(err, errTransientByoc) {
 		t.Fatalf("GetByAgentID must propagate the transient store error, got %v", err)
 	}
@@ -118,9 +126,10 @@ func mustErrCode(t *testing.T, err error, wantCode string) {
 // CreateOrder delegates to the real CA so challenge relay stays
 // realistic.
 type asyncIssuer struct {
-	real         port.ServerCertificateIssuer
-	pendingCalls int
-	failOrder    bool
+	real           port.ServerCertificateIssuer
+	pendingCalls   int
+	failOrder      bool
+	beforeResponse func()
 	// lastVerified records what the service claimed was verified, so
 	// tests can assert the RA only tells providers about challenges
 	// it actually checked.
@@ -133,6 +142,9 @@ func (a *asyncIssuer) CreateOrder(ctx context.Context, req port.CreateOrderReque
 
 func (a *asyncIssuer) FinalizeOrder(ctx context.Context, req port.FinalizeOrderRequest) (*port.IssuedCert, error) {
 	a.lastVerified = req.Verified
+	if a.beforeResponse != nil {
+		a.beforeResponse()
+	}
 	if a.failOrder {
 		return nil, port.ErrOrderFailed
 	}
@@ -177,12 +189,35 @@ func rebuildWithIssuer(fx *regFixture, issuer port.ServerCertificateIssuer, dnsV
 	return svc
 }
 
-// TestVerifyACME_AsyncIssuer_PendingThenCompletes drives the full
-// asynchronous-provider flow: the first verify-acme passes the gate,
-// signs the identity cert, parks the order in ISSUING without
-// advancing the lifecycle, and a re-POSTed verify-acme skips the gate
-// and finalizes to PENDING_DNS. This is the contract an ACME adapter
-// (Let's Encrypt) plugs into.
+func TestLateProviderResponseCannotUndoActivation(t *testing.T) {
+	for _, result := range []string{"pending", "failed"} {
+		t.Run(result, func(t *testing.T) {
+			fx := newRegFixture(t)
+			ctx := t.Context()
+			reg, err := fx.svc.RegisterAgent(ctx, fx.req)
+			require.NoError(t, err)
+			id := reg.Registration.AgentID
+			issuer := &asyncIssuer{
+				real: fx.serverCA, pendingCalls: 1, failOrder: result == "failed",
+				beforeResponse: func() {
+					_, err := fx.svc.VerifyACME(ctx, id)
+					require.NoError(t, err)
+					_, err = fx.svc.VerifyDNS(ctx, id)
+					require.NoError(t, err)
+				},
+			}
+			svc := rebuildWithIssuer(fx, issuer, dns.NewNoopVerifier(), nil)
+			_, err = svc.VerifyACME(ctx, id)
+			require.ErrorIs(t, err, domain.ErrConflict)
+			current, err := fx.agents.FindByAgentID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, domain.StatusActive, current.Status)
+			require.Equal(t, domain.OrderStateCompleted, current.CertOrder.State)
+			require.Len(t, fx.sealer.sealed(), 1)
+		})
+	}
+}
+
 func TestVerifyACME_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
@@ -195,7 +230,7 @@ func TestVerifyACME_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
 
 	// First call: gate passes (noop DNS), provider reports pending.
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("verify-acme #1: %v", err)
 	}
@@ -233,7 +268,7 @@ func TestVerifyACME_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	}
 
 	// Re-driven call: gate skipped (order ISSUING), finalize succeeds.
-	res2, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res2, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("verify-acme #2: %v", err)
 	}
@@ -275,7 +310,7 @@ func TestVerifyACME_AsyncIssuer_TerminalFailure(t *testing.T) {
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
 
-	_, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err := svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "CERT_ORDER_FAILED")
 	stored, ferr := fx.agents.FindByAgentID(context.Background(), agentID)
 	if ferr != nil {
@@ -289,7 +324,7 @@ func TestVerifyACME_AsyncIssuer_TerminalFailure(t *testing.T) {
 	}
 
 	// Re-POST: the gate reports the dead order.
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err == nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err == nil {
 		t.Fatal("want CERT_ORDER_FAILED from the gate on a FAILED order")
 	}
 }
@@ -307,7 +342,7 @@ func TestVerifyACME_Gate_MissingArtifact(t *testing.T) {
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
 
-	_, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err := svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 	stored, _ := fx.agents.FindByAgentID(context.Background(), agentID)
 	if stored.Status != domain.StatusPendingValidation {
@@ -328,7 +363,7 @@ func TestVerifyACME_Gate_HTTP01Satisfies(t *testing.T) {
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
 
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("verify-acme with live HTTP-01: %v", err)
 	}
@@ -350,7 +385,7 @@ func TestVerifyACME_Gate_NoVerifierConfigured(t *testing.T) {
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
 
-	_, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err := svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "CHALLENGE_VERIFIER_MISSING")
 }
 
@@ -376,7 +411,7 @@ func TestVerifyACME_Gate_ExpiredChallengeWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err = svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "ACME_CHALLENGE_EXPIRED")
 }
 
@@ -432,18 +467,12 @@ func TestRenewal_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	if v2.Renewal.CompletedAt.IsZero() {
 		t.Fatal("renewal must be COMPLETED")
 	}
-	if v2.TLSARecord == nil || v2.TLSARecord.Type != domain.DNSRecordTLSA {
-		t.Fatalf("completed renewal must carry the new TLSA record, got %+v", v2.TLSARecord)
-	}
-
-	// The status GET surfaces the TLSA record too — it's what the
-	// WAIT next-step tells the operator to poll for.
 	got, err := svc.GetServerCertRenewal(context.Background(), agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.TLSARecord == nil {
-		t.Fatal("GetServerCertRenewal must carry the TLSA record once completed")
+	if got.Renewal.CompletedAt.IsZero() {
+		t.Fatal("renewal status must report completion")
 	}
 }
 
@@ -531,7 +560,7 @@ func TestVerifyACME_LegacyZeroOrder_FailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err = svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 }
 
@@ -547,7 +576,7 @@ func TestVerifyACME_Gate_SystemicDNSFailure(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err == nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err == nil {
 		t.Fatal("want systemic verification error")
 	}
 }
@@ -564,7 +593,7 @@ func TestVerifyACME_Gate_DNSVerifierAbsent_HTTPStillChecks(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("HTTP-01 alone must satisfy the gate: %v", err)
 	}
@@ -593,7 +622,7 @@ func TestVerifyACME_Gate_UnknownChallengeType(t *testing.T) {
 	if err := fx.agents.Save(context.Background(), stored); err != nil {
 		t.Fatal(err)
 	}
-	_, err = svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err = svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 }
 
@@ -608,7 +637,7 @@ func TestVerifyACME_IssuerGenericError(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	_, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err := svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "SERVER_CERT_ISSUE_FAILED")
 	stored, _ := fx.agents.FindByAgentID(context.Background(), agentID)
 	if stored.CertOrder.State != domain.OrderStatePending {
@@ -655,10 +684,10 @@ func registerAndActivate(t *testing.T, fx *regFixture, svc *service.Registration
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
-	if _, err := svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyDNS(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-dns: %v", err)
 	}
 	return agentID
@@ -720,7 +749,7 @@ func TestVerifyACME_ACMEIssuer_EndToEnd(t *testing.T) {
 	// artifact), provider validation outlives the finalize budget →
 	// order parks in ISSUING.
 	fake.SetHoldPending(true)
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("verify-acme #1: %v", err)
 	}
@@ -733,7 +762,7 @@ func TestVerifyACME_ACMEIssuer_EndToEnd(t *testing.T) {
 	// finalizes and the provider-issued chain lands.
 	fake.SetHoldPending(false)
 	fake.SetOrderStatus("ready")
-	res2, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res2, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("verify-acme #2: %v", err)
 	}
@@ -787,10 +816,10 @@ func TestVerifyACME_BornReadyOrder_RequiresOwnerProof(t *testing.T) {
 	if stored.CertOrder.State != domain.OrderStatePending || len(stored.CertOrder.Challenges) != 2 {
 		t.Fatalf("cached authorization must receive fresh RA challenges: %+v", stored.CertOrder)
 	}
-	_, err = svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err = svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 	svc = rebuildWithIssuer(fx, bornReadyIssuer{real: fx.serverCA}, dns.NewNoopVerifier(), nil)
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil || res.Registration.Status != domain.StatusPendingDNS || res.Registration.ServerCert == nil {
 		t.Fatalf("verified owner must be able to finalize cached authorization: result=%+v err=%v", res, err)
 	}
@@ -822,7 +851,7 @@ func TestVerifyACME_SelfVerifyFailure(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	_, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	_, err := svc.VerifyACME(context.Background(), agentID)
 	mustErrCode(t, err, "SERVER_CERT_SELFVERIFY_FAILED")
 }
 
@@ -868,6 +897,7 @@ func TestRenewal_BornReadyOrder_RequiresOwnerProof(t *testing.T) {
 	fx := newRegFixture(t)
 	activateSvc := rebuildWithIssuer(fx, fx.serverCA, dns.NewNoopVerifier(), nil)
 	agentID := registerAndActivate(t, fx, activateSvc)
+	invalidateProofs(t, fx)
 
 	svc := rebuildWithIssuer(fx, bornReadyIssuer{real: fx.serverCA}, failingDNSVerifier{}, nil)
 	sub, err := svc.SubmitServerCertRenewal(context.Background(), agentID, service.SubmitRenewalInput{
@@ -883,7 +913,7 @@ func TestRenewal_BornReadyOrder_RequiresOwnerProof(t *testing.T) {
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 	svc = rebuildWithIssuer(fx, bornReadyIssuer{real: fx.serverCA}, dns.NewNoopVerifier(), nil)
 	res, err := svc.VerifyRenewalACME(context.Background(), agentID)
-	if err != nil || !res.Sync || res.TLSARecord == nil {
+	if err != nil || !res.Sync {
 		t.Fatalf("verified renewal must complete: result=%+v err=%v", res, err)
 	}
 }
@@ -919,7 +949,7 @@ func TestVerifyACME_BYOCWithStrayServerCSR_IgnoresIt(t *testing.T) {
 
 	// verify-acme must ignore the stray CSR (empty OrderRef) and
 	// advance on the BYOC cert — not hand it to the issuer.
-	res, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{})
+	res, err := svc.VerifyACME(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("BYOC verify-acme must not touch the stray CSR: %v", err)
 	}
@@ -953,12 +983,7 @@ func TestGetByAgentID_NoServerCertYet(t *testing.T) {
 	}
 }
 
-// TestGetServerCertRenewal_TransientServerCertError_Propagates pins the
-// renewal read path: once a renewal has completed, the detail lookup
-// surfaces the new leaf's TLSA record — a transient failure loading
-// that cert must propagate rather than silently omit the record the
-// WAIT next-step tells the operator to publish.
-func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) {
+func TestGetServerCertRenewal_CompletionIndependentOfCertificateLookup(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
 	fail := false
@@ -971,8 +996,6 @@ func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) 
 		WithAgentSealer(fx.sealer).WithSigner(fx.signer)
 
 	agentID := registerAndActivate(t, fx, svc)
-	// BYOC renewal completes synchronously, leaving a completed renewal
-	// whose detail surfaces the TLSA record.
 	leaf, chain := buildSelfSignedServerCert(t, fx.req.AnsName.FQDN())
 	if _, err := svc.SubmitServerCertRenewal(context.Background(), agentID, service.SubmitRenewalInput{
 		ServerCertificatePEM:      leaf,
@@ -985,16 +1008,11 @@ func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) 
 	}
 
 	fail = true
-	if _, err := svc.GetServerCertRenewal(context.Background(), agentID); !errors.Is(err, errTransientByoc) {
-		t.Fatalf("GetServerCertRenewal must propagate the transient store error, got %v", err)
+	if status, err := svc.GetServerCertRenewal(context.Background(), agentID); err != nil || status.Renewal.CompletedAt.IsZero() {
+		t.Fatalf("renewal status unavailable: %v", err)
 	}
 }
 
-// TestSubmitRenewal_BYOC_HappyPath pins the bring-your-own-cert
-// renewal branch: no provider order is created (the operator supplies
-// the cert), the validated leaf is persisted to the BYOC store, and
-// the RA self-issues domain-control challenges the operator must prove
-// before the new cert goes live.
 func TestSubmitRenewal_BYOC_HappyPath(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
@@ -1012,14 +1030,15 @@ func TestSubmitRenewal_BYOC_HappyPath(t *testing.T) {
 	if res.CsrID != "" {
 		t.Errorf("BYOC renewal must not mint a CSR id, got %q", res.CsrID)
 	}
-	if res.Renewal == nil || len(res.Renewal.Validation.Challenges) == 0 {
-		t.Fatalf("BYOC renewal must self-issue challenges: %+v", res.Renewal)
+	if res.Renewal == nil || len(res.Renewal.Validation.Challenges) != 0 {
+		t.Fatalf("BYOC renewal can reuse the activation proof: %+v", res.Renewal)
 	}
-	// The validated cert must be persisted to the BYOC store before the
-	// renewal completes.
-	stored, err := fx.byoc.FindLatestValidByAgentID(context.Background(), agentID)
-	if err != nil || stored == nil {
-		t.Fatalf("BYOC cert not persisted at submit: cert=%v err=%v", stored, err)
+	if _, err := svc.VerifyRenewalACME(t.Context(), agentID); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := fx.byoc.FindByAgentID(t.Context(), agentID)
+	if err != nil || len(stored) != 2 {
+		t.Fatalf("expected both server bindings: %v, %v", stored, err)
 	}
 }
 
@@ -1180,7 +1199,7 @@ func claimAgentRegistered(t *testing.T, fx *regFixture, schemaVersion string) []
 
 // driveToActive registers the fixture request and drives it through
 // verify-acme → verify-dns with the given service, returning the
-// agentID. The schemaVersion selects the TL lane.
+// agentID. The API version selects the discovery profile.
 func driveToActive(t *testing.T, fx *regFixture, svc *service.RegistrationService, schemaVersion string) string {
 	t.Helper()
 	req := fx.req
@@ -1189,11 +1208,10 @@ func driveToActive(t *testing.T, fx *regFixture, svc *service.RegistrationServic
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	in := service.VerifyInput{SchemaVersion: schemaVersion}
-	if _, err := svc.VerifyACME(context.Background(), agentID, in); err != nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
-	if _, err := svc.VerifyDNS(context.Background(), agentID, in); err != nil {
+	if _, err := svc.VerifyDNS(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-dns: %v", err)
 	}
 	return agentID
@@ -1217,7 +1235,7 @@ func TestVerifyDNS_HTTP01Gate_SealsACMEHTTP01(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
@@ -1232,25 +1250,21 @@ func TestVerifyDNS_HTTP01Gate_SealsACMEHTTP01(t *testing.T) {
 			stored.CertOrder.VerifiedChallenge, domain.ChallengeTypeHTTP01)
 	}
 
-	if _, err := svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyDNS(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-dns: %v", err)
 	}
 	var ev event.Event
-	if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersion), &ev); err != nil {
-		t.Fatalf("unmarshal inner V2 event: %v", err)
+	if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersionV3), &ev); err != nil {
+		t.Fatalf("unmarshal inner V3 event: %v", err)
 	}
 	if ev.Attestations == nil {
-		t.Fatal("V2 AGENT_REGISTERED must carry attestations")
+		t.Fatal("V3 AGENT_REGISTERED must carry attestations")
 	}
 	if ev.Attestations.DomainValidation != "ACME-HTTP-01" {
 		t.Fatalf("domainValidation: got %q want ACME-HTTP-01", ev.Attestations.DomainValidation)
 	}
 }
 
-// TestVerifyDNS_HTTP01Gate_SealsACMEHTTP01_V1Lane is the V1-lane half
-// of the issue #61 regression: the V1 envelope builder read the same
-// hardcoded constant, so an HTTP-01-validated agent registered through
-// the V1 API was equally mis-attested.
 func TestVerifyDNS_HTTP01Gate_SealsACMEHTTP01_V1Lane(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
@@ -1258,12 +1272,12 @@ func TestVerifyDNS_HTTP01Gate_SealsACMEHTTP01_V1Lane(t *testing.T) {
 
 	driveToActive(t, fx, svc, "V1")
 
-	var ev eventv1.Event
-	if err := json.Unmarshal(claimAgentRegistered(t, fx, eventv1.SchemaVersion), &ev); err != nil {
-		t.Fatalf("unmarshal inner V1 event: %v", err)
+	var ev event.Event
+	if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersionV3), &ev); err != nil {
+		t.Fatalf("unmarshal inner V3 event: %v", err)
 	}
 	if ev.Attestations == nil {
-		t.Fatal("V1 AGENT_REGISTERED must carry attestations")
+		t.Fatal("V3 AGENT_REGISTERED must carry attestations")
 	}
 	if ev.Attestations.DomainValidation != "ACME-HTTP-01" {
 		t.Fatalf("domainValidation: got %q want ACME-HTTP-01", ev.Attestations.DomainValidation)
@@ -1281,22 +1295,15 @@ func TestVerifyDNS_DNS01Gate_SealsACMEDNS01(t *testing.T) {
 	driveToActive(t, fx, fx.svc, "")
 
 	var ev event.Event
-	if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersion), &ev); err != nil {
-		t.Fatalf("unmarshal inner V2 event: %v", err)
+	if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersionV3), &ev); err != nil {
+		t.Fatalf("unmarshal inner V3 event: %v", err)
 	}
 	if ev.Attestations == nil || ev.Attestations.DomainValidation != "ACME-DNS-01" {
 		t.Fatalf("domainValidation: got %+v want ACME-DNS-01", ev.Attestations)
 	}
 }
 
-// TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation covers rows
-// that predate verified-challenge recording (pre-migration-012 rows
-// mid-flow during a deploy): with no recorded method the builder must
-// OMIT domainValidation from the sealed attestation rather than
-// fabricate one — the log is append-only and a wrong method token can
-// never be corrected. Omission is valid: the field is optional in
-// both lanes' attestation schemas.
-func TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation(t *testing.T) {
+func TestVerifyDNS_MethodAloneDoesNotAuthorizeActivation(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
 
@@ -1304,28 +1311,13 @@ func TestVerifyDNS_UnrecordedGateMethod_OmitsDomainValidation(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
-	// Simulate a row written before recording existed: strip the
-	// recorded method the gate just persisted.
-	stored, err := fx.agents.FindByAgentID(context.Background(), agentID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored.CertOrder.VerifiedChallenge = ""
-	if err := fx.agents.Save(context.Background(), stored); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-dns: %v", err)
-	}
-	raw := claimAgentRegistered(t, fx, event.SchemaVersion)
-	if strings.Contains(string(raw), `"domainValidation"`) {
-		t.Fatalf("domainValidation must be omitted when the gate method was never recorded; canonical event: %s", raw)
-	}
+	invalidateProofs(t, fx)
+	_, err := fx.svc.VerifyDNS(t.Context(), agentID)
+	mustErrCode(t, err, "DOMAIN_VALIDATION_REQUIRED")
 }
 
 // Compile-time interface checks for the fakes and the ACME adapter.

@@ -1,7 +1,6 @@
 package ans
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,6 +16,7 @@ func mustReg(t *testing.T, host string, eps []domain.AgentEndpoint, cert *domain
 	ansName, err := domain.NewAnsName(v, host)
 	require.NoError(t, err)
 	return &domain.AgentRegistration{
+		AgentID:    "test-agent-id",
 		AnsName:    ansName,
 		Endpoints:  eps,
 		ServerCert: cert,
@@ -177,7 +177,7 @@ func TestDNSAIDProfile_Records(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := mustReg(t, "agent.example.com", tc.eps, nil)
-			records := DNSAIDProfile{}.Records(reg)
+			records := NewDNSAIDProfile("https://tl.example.org").Records(reg)
 
 			var svcbRows []domain.ExpectedDNSRecord
 			for _, r := range records {
@@ -227,30 +227,21 @@ func TestDNSAIDProfile_Records(t *testing.T) {
 	}
 }
 
-// TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords pins that
-// DNSAIDProfile is self-contained — it emits the family's badge and TLSA
-// records too, so registering ANS_DNSAID alone produces a complete set
-// without any service-layer trust-record plumbing.
 func TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 	reg := mustReg(t, "agent.example.com",
 		[]domain.AgentEndpoint{{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com"}},
 		&domain.ByocServerCertificate{Fingerprint: "deadbeef"})
 
-	records := DNSAIDProfile{}.Records(reg)
+	records := NewDNSAIDProfile("https://tl.example.org").Records(reg)
 
-	var sawBadge, sawTLSA bool
+	var sawBadge bool
 	for _, r := range records {
 		if r.Purpose == domain.PurposeBadge {
 			sawBadge = true
-			assert.True(t, strings.HasPrefix(r.Name, "_ans-badge."))
 		}
-		if r.Purpose == domain.PurposeCertificateBinding {
-			sawTLSA = true
-			assert.True(t, strings.HasPrefix(r.Name, "_443._tcp."))
-		}
+		assert.NotEqual(t, domain.DNSRecordTLSA, r.Type)
 	}
-	assert.True(t, sawBadge, "DNSAID profile must include the family `_ans-badge` record")
-	assert.True(t, sawTLSA, "DNSAID profile must include the TLSA record when ServerCert is set")
+	assert.True(t, sawBadge)
 }
 
 func TestMetadataHashToCapSHA256(t *testing.T) {

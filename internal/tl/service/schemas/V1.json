@@ -18,7 +18,7 @@
         },
         "version": {
           "description": "Semantic version of the agent",
-          "pattern": "^\\d+\\.\\d+\\.\\d+$",
+          "pattern": "^v?\\d+\\.\\d+\\.\\d+$",
           "type": "string"
         }
       },
@@ -84,6 +84,7 @@
         "type": {
           "description": "Type of certificate",
           "enum": [
+            "X509-DV-CLIENT",
             "X509-DV-SERVER",
             "X509-EV-CLIENT",
             "X509-EV-SERVER",
@@ -115,6 +116,7 @@
         "type": {
           "description": "Type of certificate",
           "enum": [
+            "X509-DV-CLIENT",
             "X509-DV-SERVER",
             "X509-EV-CLIENT",
             "X509-EV-SERVER",

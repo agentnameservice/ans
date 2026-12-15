@@ -49,6 +49,7 @@ type Server struct {
 
 	mu          sync.Mutex
 	orderStatus string
+	csr         *x509.CertificateRequest
 	// holdPending freezes the order in pending after a challenge is
 	// accepted — simulates slow provider-side validation.
 	holdPending bool
@@ -334,10 +335,12 @@ func (s *Server) handleFinalize(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.recordErr(fmt.Errorf("acmetest: csr decode: %w", err))
 	}
-	if _, err := x509.ParseCertificateRequest(csrDER); err != nil {
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
 		s.recordErr(fmt.Errorf("acmetest: csr parse: %w", err))
 	}
 	s.mu.Lock()
+	s.csr = csr
 	s.orderStatus = statusValid
 	s.mu.Unlock()
 	s.writeJSON(w, http.StatusOK, s.orderJSON())
@@ -346,9 +349,19 @@ func (s *Server) handleFinalize(w http.ResponseWriter, r *http.Request) {
 // issueChain signs a leaf for the test FQDN with the fake root and
 // returns leaf+root PEM.
 func (s *Server) issueChain() ([]byte, error) {
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	csr := s.csr
+	s.mu.Unlock()
+	var publicKey any
+	if csr != nil {
+		publicKey = csr.PublicKey
+	} else {
+		// Pre-completed orders bypass finalize.
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		publicKey = key.Public()
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(4242),
@@ -359,7 +372,7 @@ func (s *Server) issueChain() ([]byte, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, s.rootCert, leafKey.Public(), s.rootKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, s.rootCert, publicKey, s.rootKey)
 	if err != nil {
 		return nil, err
 	}

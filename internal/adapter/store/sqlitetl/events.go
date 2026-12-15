@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/tl/event"
 )
 
@@ -29,19 +30,21 @@ import (
 // carry IdentityID (AgentID empty). "Stream" means nothing more than
 // filtering this table by one of those keys.
 type EventRecord struct {
-	ID            int64  `db:"id"`
-	LeafIndex     uint64 `db:"leaf_index"`
-	LeafHashHex   string `db:"leaf_hash"`
-	EventHashHex  string `db:"event_hash"`
-	LogID         string `db:"log_id"`
-	AgentID       string `db:"agent_id"`
-	AnsName       string `db:"ans_name"`
-	AgentFQDN     string `db:"agent_fqdn"`
-	IdentityID    string `db:"identity_id"`
-	EventType     string `db:"event_type"`
-	SchemaVersion string `db:"schema_version"`
-	RawEvent      string `db:"raw_event"`
-	CreatedAtMs   int64  `db:"created_at_ms"`
+	LegacyIdentity bool   `db:"legacy_identity"`
+	Deprecated     bool   `db:"deprecated"`
+	ID             int64  `db:"id"`
+	LeafIndex      uint64 `db:"leaf_index"`
+	LeafHashHex    string `db:"leaf_hash"`
+	EventHashHex   string `db:"event_hash"`
+	LogID          string `db:"log_id"`
+	AgentID        string `db:"agent_id"`
+	AnsName        string `db:"ans_name"`
+	AgentFQDN      string `db:"agent_fqdn"`
+	IdentityID     string `db:"identity_id"`
+	EventType      string `db:"event_type"`
+	SchemaVersion  string `db:"schema_version"`
+	RawEvent       string `db:"raw_event"`
+	CreatedAtMs    int64  `db:"created_at_ms"`
 }
 
 // eventCols is the shared SELECT column list. identity_id is nullable
@@ -135,26 +138,23 @@ func (s *EventStore) IndexedSize(ctx context.Context) (uint64, error) {
 	return size, mapSQLErr(err)
 }
 
-// LatestAgentState finds a versioned FQDN's current lifecycle event and guards
-// against moving an existing agent ID to a different ANS name.
+// LatestAgentState resolves the ID first so reuse of a released name cannot move its earlier
+// registration's history. Only a new ID needs the latest holder of the name.
 func (s *EventStore) LatestAgentState(ctx context.Context, ansName, agentID string) (*EventRecord, error) {
-	var r EventRecord
-	err := s.db.db.GetContext(ctx, &r, `SELECT `+eventCols+`
-		FROM tl_events AS current
-        WHERE identity_id IS NULL AND (ans_name = ? OR agent_id = ?)
-          AND NOT EXISTS (
-              SELECT 1 FROM tl_events AS first
-              WHERE first.event_hash = current.event_hash
-                AND first.agent_id = current.agent_id
-                AND first.leaf_index < current.leaf_index
-          )
-        ORDER BY CASE WHEN ans_name <> ? OR agent_id <> ? THEN 0 ELSE 1 END,
-          CASE event_type WHEN 'AGENT_REVOKED' THEN 0 WHEN 'AGENT_DEPRECATED' THEN 1 ELSE 2 END,
-          leaf_index DESC LIMIT 1`, ansName, agentID, ansName, agentID)
+	r, err := s.GetLatestByAgentID(ctx, agentID, 0)
+	if !errors.Is(err, domain.ErrNotFound) {
+		return r, err
+	}
+	var holder EventRecord
+	err = s.db.db.GetContext(ctx, &holder, `SELECT `+eventCols+`
+		FROM tl_events AS current WHERE identity_id IS NULL AND ans_name = ?
+		AND NOT EXISTS (SELECT 1 FROM tl_events AS first
+			WHERE first.event_hash = current.event_hash AND first.leaf_index < current.leaf_index)
+		ORDER BY leaf_index DESC LIMIT 1`, ansName)
 	if err != nil {
 		return nil, mapSQLErr(err)
 	}
-	return &r, nil
+	return &holder, nil
 }
 
 // ComputeEventHash returns the dedup hash for an inner producer event:
@@ -253,42 +253,32 @@ func (s *EventStore) GetEventByLeafIndex(ctx context.Context, index uint64) (*Ev
 	return &r, nil
 }
 
-// GetLatestByAgentID returns the current distinct lifecycle state for an agent.
-// Historical duplicate leaves remain auditable but cannot supersede the first
-// occurrence of their producer event. Revocation and deprecation dominate later
-// active snapshots, matching the ingestion transition guard.
-// If maxLeafIndex > 0 the result is bounded to leaves strictly below it
-// (matches the reference's consistency-with-checkpoint pattern).
+// GetLatestByAgentID selects distinct events below an optional exclusive
+// bound. Revocation is terminal. Deprecation survives newer certificate sets.
 func (s *EventStore) GetLatestByAgentID(ctx context.Context, agentID string, maxLeafIndex uint64) (*EventRecord, error) {
 	var r EventRecord
-	var err error
-	if maxLeafIndex > 0 {
-		err = s.db.db.GetContext(ctx, &r,
-			`SELECT `+eventCols+`
-            FROM tl_events AS current
-            WHERE identity_id IS NULL AND agent_id = ? AND leaf_index < ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM tl_events AS first
-                  WHERE first.event_hash = current.event_hash
-                    AND first.agent_id = current.agent_id
-                    AND first.leaf_index < current.leaf_index
-              )
-            ORDER BY CASE event_type WHEN 'AGENT_REVOKED' THEN 0 WHEN 'AGENT_DEPRECATED' THEN 1 ELSE 2 END,
-              leaf_index DESC LIMIT 1`, agentID, maxLeafIndex)
-	} else {
-		err = s.db.db.GetContext(ctx, &r,
-			`SELECT `+eventCols+`
-            FROM tl_events AS current
-            WHERE identity_id IS NULL AND agent_id = ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM tl_events AS first
-                  WHERE first.event_hash = current.event_hash
-                    AND first.agent_id = current.agent_id
-                    AND first.leaf_index < current.leaf_index
-              )
-            ORDER BY CASE event_type WHEN 'AGENT_REVOKED' THEN 0 WHEN 'AGENT_DEPRECATED' THEN 1 ELSE 2 END,
-              leaf_index DESC LIMIT 1`, agentID)
-	}
+	err := s.db.db.GetContext(ctx, &r,
+		`SELECT `+eventCols+`, EXISTS (
+			SELECT 1 FROM tl_events d WHERE d.agent_id = current.agent_id
+			AND d.identity_id IS NULL AND d.event_type = 'AGENT_DEPRECATED'
+			AND (? = 0 OR d.leaf_index < ?)
+		) AS deprecated,
+		CASE WHEN current.schema_version IN ('V1','V2') AND current.event_type = 'AGENT_RENEWED'
+			THEN EXISTS (
+				SELECT 1 FROM tl_events a WHERE a.agent_id = current.agent_id
+				AND a.event_type = 'AGENT_REGISTERED' AND a.leaf_index < current.leaf_index
+				AND (json_type(a.raw_event,'$.payload.producer.event.attestations.identityCert') = 'object'
+					OR json_array_length(a.raw_event,'$.payload.producer.event.attestations.identityCerts') > 0
+					OR json_array_length(a.raw_event,'$.payload.producer.event.attestations.validIdentityCerts') > 0)
+			) ELSE 0 END AS legacy_identity
+		FROM tl_events AS current WHERE identity_id IS NULL AND agent_id = ?
+		AND (? = 0 OR leaf_index < ?)
+		AND NOT EXISTS (
+			SELECT 1 FROM tl_events AS first WHERE first.event_hash = current.event_hash
+			AND first.agent_id = current.agent_id AND first.leaf_index < current.leaf_index
+		)
+		ORDER BY event_type = 'AGENT_REVOKED' DESC, leaf_index DESC LIMIT 1`,
+		maxLeafIndex, maxLeafIndex, agentID, maxLeafIndex, maxLeafIndex)
 	if err != nil {
 		return nil, mapSQLErr(err)
 	}

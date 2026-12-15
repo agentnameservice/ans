@@ -16,13 +16,7 @@ const (
 	maxCommentsLength = 200
 )
 
-// V1LifecycleHandler groups the V1 post-registration transitions:
-// verify-acme, verify-dns, revoke. Shares the `RegistrationService`
-// with V2; diverges only in DTO shape and TL-lane emission.
-//
-// Every handler method stamps `service.VerifyInput{SchemaVersion:"V1"}`
-// (or the revoke equivalent) on the service call so state
-// transitions enqueue V1 envelopes to `/v1/internal/agents/event`.
+// V1LifecycleHandler maps legacy management requests onto the shared lifecycle.
 type V1LifecycleHandler struct {
 	responder
 	svc *service.RegistrationService
@@ -88,13 +82,10 @@ type v1DNSMismatchDTO struct {
 	Found    string `json:"found"`
 }
 
-// VerifyACME handles POST /v1/agents/{agentId}/verify-acme. No body.
-// V1 TL receives no leaf for this intermediate transition — the V1
-// enum lacks DOMAIN_VALIDATION. The agent's domain state still
-// advances to PENDING_DNS.
+// VerifyACME handles the V1 management request.
 func (h *V1LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	res, err := h.svc.VerifyACME(r.Context(), agentID, service.VerifyInput{SchemaVersion: "V1"})
+	res, err := h.svc.VerifyACME(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -110,14 +101,10 @@ func (h *V1LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// VerifyDNS handles POST /v1/agents/{agentId}/verify-dns. On
-// successful ACTIVE transition, enqueues an AGENT_REGISTERED V1
-// envelope to the TL — this is the FIRST TL leaf V1 agents get
-// (V1 defers emission from /register until the agent is live,
-// matching the reference lifecycle).
+// VerifyDNS handles the V1 management request.
 func (h *V1LifecycleHandler) VerifyDNS(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	res, err := h.svc.VerifyDNS(r.Context(), agentID, service.VerifyInput{SchemaVersion: "V1"})
+	res, err := h.svc.VerifyDNS(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -141,9 +128,7 @@ func (h *V1LifecycleHandler) VerifyDNS(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Revoke handles POST /v1/agents/{agentId}/revoke. Enqueues an
-// AGENT_REVOKED V1 envelope to the TL. Response shape matches
-// `AgentRevocationResponse` in the reference spec.
+// Revoke handles the V1 management request.
 func (h *V1LifecycleHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<16) // 64 KiB
 	var req v1RevocationRequest
@@ -164,9 +149,8 @@ func (h *V1LifecycleHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 
 	agentID := chi.URLParam(r, "agentId")
 	res, err := h.svc.Revoke(r.Context(), agentID, service.RevokeInput{
-		Reason:        domain.RevocationReason(req.Reason),
-		Comments:      req.Comments,
-		SchemaVersion: "V1",
+		Reason:   domain.RevocationReason(req.Reason),
+		Comments: req.Comments,
 	})
 	if err != nil {
 		h.writeError(w, err)
@@ -222,7 +206,7 @@ func v1DNSIncorrectFrom(mismatches []service.DNSMismatch) []v1DNSMismatchDTO {
 	out := make([]v1DNSMismatchDTO, 0)
 	for _, m := range mismatches {
 		// Present-but-wrong records — plain MISMATCH or DNSSEC tampering
-		// on TLSA/SVCB/HTTPS (<RECORD_TYPE>_DNSSEC_MISMATCH) — surface
+		// on SVCB/HTTPS (<RECORD_TYPE>_DNSSEC_MISMATCH) — surface
 		// here as incorrect-record entries. See
 		// service.DNSMismatch.IsIncorrect for the classification.
 		if !m.IsIncorrect() {

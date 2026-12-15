@@ -8,9 +8,8 @@
 // AGENT_REGISTERED/AGENT_RENEWED event fans out to one entry per
 // discoverable endpoint, so a single agent registration can occupy
 // several rows that share an ansName but differ by type/url). A
-// REVOKED/DEPRECATED tombstone suppresses every row for its ansName by
-// flipping their lifecycle, so a revoked agent never surfaces in search
-// or explore again.
+// REVOKED/DEPRECATED tombstone suppresses the registration by ID and
+// name. Another ID can take a released versionless name.
 //
 // All query types here are the index's own vocabulary — already parsed
 // and validated by the handler. The index never sees raw HTTP shapes.
@@ -28,14 +27,8 @@ import (
 // read (Search, Explore); the server reads the cursor's freshness
 // (Cursor) to compute the staleness signal.
 type Catalog interface {
-	// Apply writes a page of projected entries into the index and returns
-	// a report of conditions the caller should log. For an Active event
-	// the projected entries are the COMPLETE row set for its ansName at
-	// that log position: applying them replaces every prior row for the
-	// ansName (so a changed or dropped endpoint does not linger). A
-	// tombstone suppresses every Active row for its ansName. Apply is
-	// idempotent and replay-safe: a newer-or-equal tombstone is never
-	// overridden by replaying an older Active event.
+	// Apply atomically replaces the full endpoint set per active name.
+	// Suppressed registrations cannot reappear on renewal or replay.
 	Apply(ctx context.Context, entries []project.ProjectedEntry) (ApplyReport, error)
 
 	// Search runs a relevance-ranked query over the Active, unexpired
@@ -73,16 +66,12 @@ type Cursor struct {
 // ApplyReport carries conditions from an Apply that the caller (which
 // owns the logger) should surface. It is empty on a clean apply.
 type ApplyReport struct {
-	// TombstoneNoOps lists revocations that suppressed zero rows while
-	// Active rows for the same ansName still exist — the revoke landed but
-	// had no effect, so the agent stays discoverable. The most likely
-	// cause is a producer clock step-back. Each warrants an operator WARN.
-	TombstoneNoOps []TombstoneNoOp
+	// BackdatedTombstones were applied despite an earlier producer timestamp.
+	BackdatedTombstones []BackdatedTombstone
 }
 
-// TombstoneNoOp identifies a revoke/deprecate event that suppressed
-// nothing despite Active rows remaining for its ansName.
-type TombstoneNoOp struct {
+// BackdatedTombstone identifies a possible producer clock step-back.
+type BackdatedTombstone struct {
 	AnsName   string
 	LogID     string
 	CreatedAt string

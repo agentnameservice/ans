@@ -15,45 +15,31 @@ import (
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
 	"github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 	tlservice "github.com/agentnameservice/ans/internal/tl/service"
 )
 
 // Exercise real SQLite transactions, issuance, and detached signatures across
 // successive rotations. A snapshot must retain every still-valid certificate.
 func TestCertificateRenewals_PublishSignedOverlapSnapshots(t *testing.T) {
-	for _, lane := range []string{"V1", "V2"} {
-		for _, kind := range []string{"CSR", "BYOC"} {
-			t.Run(lane+"/"+kind, func(t *testing.T) {
-				ctx := context.Background()
-				fx := newRegFixture(t)
-				id := registerAndActivate(t, fx, fx.svc)
-				for round := 1; round <= 2; round++ {
-					input := renewalInput(t, fx, kind)
-					if _, err := fx.svc.SubmitServerCertRenewal(ctx, id, input); err != nil {
-						t.Fatal(err)
-					}
-					if lane == "V1" {
-						if _, err := fx.svc.VerifyRenewalACMEV1(ctx, id); err != nil {
-							t.Fatal(err)
-						}
-					} else if _, err := fx.svc.VerifyRenewalACME(ctx, id); err != nil {
-						t.Fatal(err)
-					}
-					assertRenewalSnapshot(t, fx, lane, round, round+1)
-
-					csr := testCSR(t, fx.req.AnsName.String())
-					if lane == "V1" {
-						if _, err := fx.svc.SubmitIdentityCSRV1(ctx, id, csr); err != nil {
-							t.Fatal(err)
-						}
-					} else if _, err := fx.svc.SubmitIdentityCSR(ctx, id, csr); err != nil {
-						t.Fatal(err)
-					}
-					assertRenewalSnapshot(t, fx, lane, round+1, round+1)
+	for _, kind := range []string{"CSR", "BYOC"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			fx := newRegFixture(t)
+			id := registerAndActivate(t, fx, fx.svc)
+			for round := 1; round <= 2; round++ {
+				if _, err := fx.svc.SubmitServerCertRenewal(ctx, id, renewalInput(t, fx, kind)); err != nil {
+					t.Fatal(err)
 				}
-			})
-		}
+				if _, err := fx.svc.VerifyRenewalACME(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				assertRenewalSnapshot(t, fx, event.SchemaVersionV3, round, round+1)
+				if _, err := fx.svc.SubmitIdentityCSR(ctx, id, testCSR(t, fx.req.AnsName.String())); err != nil {
+					t.Fatal(err)
+				}
+				assertRenewalSnapshot(t, fx, event.SchemaVersionV3, round+1, round+1)
+			}
+		})
 	}
 }
 
@@ -102,34 +88,14 @@ func assertRenewalSnapshot(t *testing.T, fx *regFixture, lane string, identities
 		t.Fatalf("renewal signature: %v", err)
 	}
 	assertRenewalStatusSchema(t, lane, payload.InnerEventCanonical)
-	if lane == "V1" {
-		var inner eventv1.Event
-		if err := json.Unmarshal(payload.InnerEventCanonical, &inner); err != nil {
-			t.Fatal(err)
-		}
-		if inner.EventType != eventv1.TypeAgentRenewed || inner.RenewalStatus != "SUCCESS" ||
-			len(inner.Attestations.ValidIdentityCerts) != identities ||
-			len(inner.Attestations.ValidServerCerts) != servers {
-			t.Fatalf("wrong V1 renewal snapshot: %s", payload.InnerEventCanonical)
-		}
-		latest, err := fx.byoc.FindLatestValidByAgentID(context.Background(), row.AgentID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if inner.Attestations.ServerCert == nil ||
-			inner.Attestations.ServerCert.Fingerprint != "SHA256:"+latest.Fingerprint {
-			t.Fatal("V1 primary server certificate is not the replacement")
-		}
-	} else {
-		var inner event.Event
-		if err := json.Unmarshal(payload.InnerEventCanonical, &inner); err != nil {
-			t.Fatal(err)
-		}
-		if inner.EventType != event.TypeAgentRenewed || inner.RenewalStatus != "SUCCESS" ||
-			len(inner.Attestations.IdentityCerts) != identities ||
-			len(inner.Attestations.ServerCerts) != servers {
-			t.Fatalf("wrong V2 renewal snapshot: %s", payload.InnerEventCanonical)
-		}
+	var inner event.Event
+	if err := json.Unmarshal(payload.InnerEventCanonical, &inner); err != nil {
+		t.Fatal(err)
+	}
+	if inner.EventType != event.TypeAgentRenewed || inner.RenewalStatus != "SUCCESS" ||
+		len(inner.Attestations.IdentityCerts) != identities ||
+		len(inner.Attestations.ServerCerts) != servers {
+		t.Fatalf("wrong V3 renewal snapshot: %s", payload.InnerEventCanonical)
 	}
 	// A worker retry must read identical bytes/signatures before acknowledging.
 	retry, err := fx.outboxStore.Ready(context.Background(), 100)
@@ -177,6 +143,7 @@ func TestBYOCRenewal_ChallengeAndCancellationDoNotChangeLiveCertificate(t *testi
 	ctx := context.Background()
 	fx := newRegFixture(t)
 	id := registerAndActivate(t, fx, fx.svc)
+	invalidateProofs(t, fx)
 	before, err := fx.byoc.FindLatestValidByAgentID(ctx, id)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +222,7 @@ func assertNoRenewalOutbox(t *testing.T, store *sqlite.OutboxStore) {
 	}
 }
 
-func TestIdentityRotation_DNSFailureDoesNotInventAttestations(t *testing.T) {
+func TestIdentityRotation_PreservesPublishedDNSWhenResolverUnavailable(t *testing.T) {
 	fx := newRegFixture(t)
 	id := registerAndActivate(t, fx, fx.svc)
 	svc := rebuildWithIssuer(fx, fx.serverCA, failingDNSVerifier{}, nil)
@@ -278,7 +245,15 @@ func TestIdentityRotation_DNSFailureDoesNotInventAttestations(t *testing.T) {
 	if err := json.Unmarshal(payload.InnerEventCanonical, &event); err != nil {
 		t.Fatal(err)
 	}
-	if len(event.Attestations.DNS) != 0 {
-		t.Fatal("unverified records were attested")
+	var original struct {
+		Attestations struct {
+			DNS []json.RawMessage `json:"dnsRecordsProvisioned"`
+		} `json:"attestations"`
+	}
+	if err := json.Unmarshal(fx.sealer.sealed()[0].InnerCanonical, &original); err != nil {
+		t.Fatal(err)
+	}
+	if len(original.Attestations.DNS) == 0 || !slices.EqualFunc(original.Attestations.DNS, event.Attestations.DNS, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		t.Fatal("renewal must preserve the signed DNS evidence")
 	}
 }

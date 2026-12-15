@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
+	"github.com/agentnameservice/ans/internal/tl/event"
 )
 
 func TestCertificateSnapshots_RetainLapseEvidenceWithoutAuthorizingInvalidCerts(t *testing.T) {
@@ -68,30 +69,12 @@ func TestCertificateSnapshots_RetainLapseEvidenceWithoutAuthorizingInvalidCerts(
 	}
 }
 
-func TestAgentCertExpiry_LapsedFamilyStillBoundsRenewal(t *testing.T) {
-	now := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name     string
-		identity time.Duration
-		server   time.Duration
-	}{
-		{"identity-lapsed", -time.Hour, 90 * 24 * time.Hour},
-		{"server-lapsed", 90 * 24 * time.Hour, -time.Hour},
-		{"both-lapsed", -time.Hour, -2 * time.Hour},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			identities := []*domain.StoredCertificate{
-				{Status: domain.CertStatusValid, ExpirationTimestamp: now.Add(tc.identity)},
-				{Status: domain.CertStatusValid, IssueTimestamp: now.Add(time.Hour), ExpirationTimestamp: now.AddDate(1, 0, 0)},
-			}
-			servers := []*domain.ByocServerCertificate{
-				{ValidToTimestamp: now.Add(tc.server)},
-				{ValidFromTimestamp: now.Add(time.Hour), ValidToTimestamp: now.AddDate(1, 0, 0)},
-			}
-			want := now.Add(min(tc.identity, tc.server)).Format(time.RFC3339)
-			if got := agentCertExpiry(identities, servers, now); got != want {
-				t.Fatalf("expiresAt=%s, want %s", got, want)
-			}
-		})
+func TestSupersededLeafDoesNotReturnAfterReplacementRetirement(t *testing.T) {
+	now := time.Now().UTC()
+	old := event.CertificateInfo{Fingerprint: "old", NotAfter: now.Add(-time.Hour).Format(time.RFC3339)}
+	replacement := event.CertificateInfo{Fingerprint: "replacement", NotAfter: now.Add(time.Hour).Format(time.RFC3339)}
+	got := carryCertificateFacts([]event.CertificateInfo{old}, []event.CertificateInfo{replacement}, now)
+	if got == nil || len(got) != 0 {
+		t.Fatalf("retirement restored an expired binding: %+v", got)
 	}
 }

@@ -2,108 +2,91 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
-	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
-// renewalEvidence is captured before the certificate transaction. A renewal
-// must not attest that a replacement TLSA record is already published merely
-// because a certificate was issued; only observed DNS enters its event.
-type renewalEvidence struct {
-	records []domain.ExpectedDNSRecord
-	results []port.RecordVerification
-}
-
-func (s *RegistrationService) observeRenewalDNS(ctx context.Context, reg *domain.AgentRegistration) (*renewalEvidence, error) {
-	eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	if eps != nil {
-		reg.Endpoints = eps.Endpoints
-	}
-	reg.ServerCert, err = s.loadServerCert(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	evidence := &renewalEvidence{}
-	if s.dnsVerifier == nil {
-		return evidence, nil
-	}
-	expected := s.ComputeRequiredDNSRecords(reg)
-	result, err := s.dnsVerifier.VerifyRecords(ctx, reg.FQDN(), expected)
-	// Observation is not fresh domain proof. A resolver outage does not
-	// prohibit rotation, but must never become positive DNS attestation.
-	if err != nil || result == nil {
-		s.logger.Warn().Err(err).Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
-			Msg("renewal DNS observation unavailable; no DNS records attested")
-		evidence.results = []port.RecordVerification{}
-		return evidence, nil
-	}
-	evidence.results = result.Results
-	if evidence.results == nil {
-		evidence.results = []port.RecordVerification{}
-	}
-	attested, dropped := attestedDNSRecords(expected, evidence.results)
-	evidence.records = attested
-	if len(dropped) > 0 {
-		ev := s.logger.Info()
-		if droppedForLookupError(dropped) {
-			ev = s.logger.Warn()
-		}
-		ev.Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
-			Int("expectedCount", len(expected)).Int("attestedCount", len(attested)).
-			Interface("droppedRecords", dropped).
-			Msg("omitting unverified DNS records from renewal attestation")
-	}
-	for _, result := range evidence.results {
-		if result.DNSSECVerified && !result.Found && result.Actual != "" {
-			// Renewal may repair DNS/certificate drift. Surface the authenticated
-			// mismatch without sealing the expected value or blocking rotation.
-			s.logger.Error().Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
-				Interface("record", result.Record).Str("actual", result.Actual).
-				Msg("authenticated DNS mismatch during renewal observation")
-		}
-	}
-	return evidence, nil
-}
-
-// enqueueCertificateRenewal runs inside the same transaction that stores the
-// new certificate. Reading both certificate families here includes concurrent
-// rotations committed before this transaction and preserves valid overlap.
-func (s *RegistrationService) enqueueCertificateRenewal(
-	ctx context.Context, reg *domain.AgentRegistration,
-	evidence *renewalEvidence, schemaVersion string,
-) error {
+// enqueueCertificateRenewal runs in the transaction that changes the bindings.
+// Preserving the preceding signed attestations avoids inventing DNS or metadata
+// evidence when a resolver is unavailable or records have changed.
+func (s *RegistrationService) enqueueCertificateRenewal(ctx context.Context, reg *domain.AgentRegistration, retirement bool) error {
 	if s.outbox == nil || s.signer == nil {
-		return domain.NewInternalError("RENEWAL_PUBLICATION_UNAVAILABLE",
-			"certificate renewal requires a signer and durable event outbox",
-			errors.New("renewal publication is not configured"))
+		return domain.NewInternalError("RENEWAL_PUBLICATION_UNAVAILABLE", "renewal requires a signer and durable outbox", errors.New("renewal publication is not configured"))
 	}
-	// Issuance can finish out of order. Timestamp the committed snapshot,
-	// not the earlier CA request, so later snapshots cannot look stale.
+	lane, raw, err := s.outbox.LatestAgentSnapshot(ctx, reg.AgentID)
+	if err != nil {
+		return err
+	}
+	var payload OutboxPayload
+	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
+		return domain.NewConflictError("SNAPSHOT_REQUIRED", "previous signed registration evidence is unavailable")
+	}
+	prior, err := event.DecodeAgentEvent(lane, payload.InnerEventCanonical)
+	if err != nil || prior.Attestations == nil || prior.AnsID != reg.AgentID || prior.AnsName != reg.AnsName.String() {
+		return domain.NewConflictError("SNAPSHOT_REQUIRED", "previous attestations cannot be established")
+	}
 	now := s.clock()
-	if isV1Lane(schemaVersion) {
-		inner, err := s.buildAgentRegisteredV1Event(ctx, reg, evidence.records, now)
-		if err != nil {
-			return err
-		}
-		inner.EventType = eventv1.TypeAgentRenewed
-		inner.RenewalStatus = "SUCCESS"
-		return s.enqueueTLEventV1(ctx, string(inner.EventType), reg, inner, now)
-	}
-	inner, err := s.buildAgentRegisteredEvent(ctx, reg, evidence.records, evidence.results, now)
+	inner, err := s.buildAgentSnapshot(ctx, reg, nil, nil, prior.Attestations, now)
 	if err != nil {
 		return err
 	}
 	inner.EventType = event.TypeAgentRenewed
 	inner.RenewalStatus = "SUCCESS"
+	previous := prior.Attestations
+	if retirement {
+		inner.Attestations.DomainValidation = previous.DomainValidation
+	}
+	if err := inner.ValidateV3(previous); err != nil {
+		return domain.NewConflictError("INVALID_CERTIFICATE_SNAPSHOT", err.Error())
+	}
 	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
+}
+
+// CorrectRejectedRenewal publishes an already committed certificate change
+// only after the TL confirms the original submission never sealed.
+func (s *RegistrationService) CorrectRejectedRenewal(ctx context.Context, agentID string, id int64, token string) error {
+	return s.uow.Run(ctx, func(tx context.Context) error {
+		if err := s.outbox.CancelRejectedRenewal(tx, agentID, id, token); err != nil {
+			return fmt.Errorf("only the latest claimed legacy renewal can be corrected: %w", err)
+		}
+		reg, err := s.agents.FindByAgentID(tx, agentID)
+		if err != nil {
+			return err
+		}
+		if !reg.Status.IsActivated() {
+			return domain.NewConflictError("AGENT_STATE_CONFLICT", "renewal no longer applies")
+		}
+		if err := s.requireProof(tx, reg); err != nil {
+			return err
+		}
+		return s.enqueueCertificateRenewal(tx, reg, false)
+	})
+}
+
+// Preserve the published classification. An expired overlap leaf superseded in
+// an earlier snapshot must not reappear when its replacement is retired.
+func carryCertificateFacts(current, previous []event.CertificateInfo, now time.Time) []event.CertificateInfo {
+	prior := make(map[string]event.CertificateInfo, len(previous))
+	for _, c := range previous {
+		prior[c.Fingerprint] = c
+	}
+	out := current[:0]
+	for _, c := range current {
+		if old, ok := prior[c.Fingerprint]; ok {
+			c.CertType = old.CertType
+			c.SharedKey = old.SharedKey
+			c.IssuerRevocationStatus = old.IssuerRevocationStatus
+		} else if end, err := time.Parse(time.RFC3339, c.NotAfter); err == nil && now.After(end) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // attestedIdentityCerts keeps every usable overlap certificate. If the family
@@ -116,7 +99,7 @@ func attestedIdentityCerts(certs []*domain.StoredCertificate, now time.Time) []*
 		if c == nil || c.Status != domain.CertStatusValid || now.Before(c.IssueTimestamp) || c.ExpirationTimestamp.IsZero() {
 			continue
 		}
-		if now.Before(c.ExpirationTimestamp) {
+		if !now.After(c.ExpirationTimestamp) {
 			valid = append(valid, c)
 		} else if lastExpired == nil || c.ExpirationTimestamp.After(lastExpired.ExpirationTimestamp) {
 			lastExpired = c
@@ -147,7 +130,7 @@ func serverCertsForAttestation(certs []*domain.ByocServerCertificate, now time.T
 			continue
 		}
 		seen[c.Fingerprint] = true
-		if now.Before(c.ValidToTimestamp) {
+		if !now.After(c.ValidToTimestamp) {
 			valid = append(valid, c)
 		} else if lastExpired == nil || c.ValidToTimestamp.After(lastExpired.ValidToTimestamp) {
 			lastExpired = c

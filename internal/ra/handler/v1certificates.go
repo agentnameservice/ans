@@ -29,10 +29,6 @@ import (
 // V2 DTO types in this file rather than duplicating identical
 // shapes. If that diverges in a future spec version, this is the
 // place to fork them.
-//
-// Identity submission completes rotation synchronously and commits its V1
-// AGENT_RENEWED event with the replacement certificate. Server CSR submission
-// remains intermediate state; server renewal publishes only on completion.
 type V1CertificatesHandler struct {
 	responder
 	svc *service.RegistrationService
@@ -75,7 +71,7 @@ func (h *V1CertificatesHandler) GetServerCerts(w http.ResponseWriter, r *http.Re
 
 // SubmitIdentityCSR handles POST /v1/agents/{agentId}/certificates/identity.
 func (h *V1CertificatesHandler) SubmitIdentityCSR(w http.ResponseWriter, r *http.Request) {
-	h.submitCSR(w, r, h.svc.SubmitIdentityCSRV1, "Identity CSR accepted for processing")
+	h.submitCSR(w, r, h.svc.SubmitIdentityCSR, "Identity CSR accepted for processing")
 }
 
 // SubmitServerCSR handles POST /v1/agents/{agentId}/certificates/server.

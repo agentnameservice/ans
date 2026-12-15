@@ -13,7 +13,6 @@ import (
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
 	event "github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // TestVerifyACME_NoIdentityCSR_ReachesActiveNoCert covers the optional
@@ -32,10 +31,10 @@ func TestVerifyACME_NoIdentityCSR_ReachesActiveNoCert(t *testing.T) {
 	}
 	agentID := resp.Registration.AgentID
 
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme must skip identity issuance, not error; got: %v", err)
 	}
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-dns should drive to ACTIVE; got: %v", err)
 	}
 
@@ -55,140 +54,33 @@ func TestVerifyACME_NoIdentityCSR_ReachesActiveNoCert(t *testing.T) {
 	}
 }
 
-// TestVerifyDNS_NoIdentityCSR_V2EventEmptyIdentityCerts pins the V2 wire
-// shape for a no-identity-CSR agent: the emitted V2 event attests no
-// identity certs. Because identityCerts is tagged omitempty, the field
-// is absent on the wire (not an empty array) when there are none.
-func TestVerifyDNS_NoIdentityCSR_V2EventEmptyIdentityCerts(t *testing.T) {
-	t.Parallel()
-	fx := newRegFixture(t)
-	req := fx.req
-	req.IdentityCSRPEM = ""
-
-	resp, err := fx.svc.RegisterAgent(context.Background(), req)
-	if err != nil {
-		t.Fatalf("precondition: register without identity CSR should succeed; got: %v", err)
-	}
-	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-acme: %v", err)
-	}
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-dns: %v", err)
-	}
-
-	// AGENT_REGISTERED is sealed inline at activation (seal-before-success),
-	// not enqueued to the outbox, so inspect what was sealed.
-	sealed := fx.sealer.sealed()
-	if len(sealed) == 0 {
-		t.Fatal("expected at least one sealed V2 event")
-	}
-	for _, s := range sealed {
-		var ev event.Event
-		if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
-			t.Fatalf("unmarshal inner V2 event: %v", err)
-		}
-		if ev.Attestations != nil && len(ev.Attestations.IdentityCerts) != 0 {
-			t.Fatalf("V2 event %q must attest no identityCerts (field absent or empty); got %d",
-				ev.EventType, len(ev.Attestations.IdentityCerts))
-		}
+func TestVerifyDNS_ServerOnlyExplicitEmptyIdentityArray(t *testing.T) {
+	for _, api := range []string{"V1", "V2"} {
+		t.Run(api, func(t *testing.T) {
+			fx := newRegFixture(t)
+			fx.req.IdentityCSRPEM = ""
+			driveToActive(t, fx, fx.svc, api)
+			var ev event.Event
+			if err := json.Unmarshal(claimAgentRegistered(t, fx, event.SchemaVersionV3), &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Attestations == nil || ev.Attestations.IdentityCerts == nil || len(ev.Attestations.IdentityCerts) != 0 || len(ev.Attestations.ServerCerts) != 1 {
+				t.Fatalf("server-only registration requires explicit certificate arrays: %+v", ev.Attestations)
+			}
+		})
 	}
 }
 
-// TestVerifyDNS_NoIdentityCSR_V1EventEmptyIdentityCert pins the V1 wire
-// shape for a no-identity-CSR agent: the emitted V1 AGENT_REGISTERED
-// event attests no identity certs. Both identityCert (singleton) and
-// validIdentityCerts are tagged omitempty, so each field is absent on
-// the wire (not a null singleton or empty array) when there are none.
-func TestVerifyDNS_NoIdentityCSR_V1EventEmptyIdentityCert(t *testing.T) {
+func TestSubmitIdentityCSR_FirstCredential(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
-	req := fx.req
-	req.IdentityCSRPEM = ""
-	req.SchemaVersion = "V1"
-
-	resp, err := fx.svc.RegisterAgent(context.Background(), req)
-	if err != nil {
-		t.Fatalf("precondition: V1 register without identity CSR should succeed; got: %v", err)
+	fx.req.IdentityCSRPEM = ""
+	id := registerAndActivate(t, fx, fx.svc)
+	csrID, err := fx.svc.SubmitIdentityCSR(t.Context(), id, testCSR(t, fx.req.AnsName.String()))
+	if err != nil || csrID == "" {
+		t.Fatalf("first identity credential: id=%q err=%v", csrID, err)
 	}
-	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{SchemaVersion: "V1"}); err != nil {
-		t.Fatalf("verify-acme (V1): %v", err)
-	}
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{SchemaVersion: "V1"}); err != nil {
-		t.Fatalf("verify-dns (V1): %v", err)
-	}
-
-	got, err := fx.agents.FindByAgentID(context.Background(), agentID)
-	if err != nil {
-		t.Fatalf("FindByAgentID: %v", err)
-	}
-	if got.Status != domain.StatusActive {
-		t.Fatalf("V1 agent registered without an identity CSR must reach ACTIVE; got %q", got.Status)
-	}
-
-	// AGENT_REGISTERED is sealed inline at activation, not enqueued.
-	sawV1 := false
-	for _, s := range fx.sealer.sealed() {
-		if s.SchemaVersion != eventv1.SchemaVersion {
-			continue
-		}
-		sawV1 = true
-		var ev eventv1.Event
-		if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
-			t.Fatalf("unmarshal inner V1 event: %v", err)
-		}
-		if ev.Attestations != nil {
-			if ev.Attestations.IdentityCert != nil {
-				t.Fatalf("V1 event must attest no identityCert (field absent or null); got %+v", ev.Attestations.IdentityCert)
-			}
-			if len(ev.Attestations.ValidIdentityCerts) != 0 {
-				t.Fatalf("V1 event must attest no validIdentityCerts (field absent or empty); got %d", len(ev.Attestations.ValidIdentityCerts))
-			}
-		}
-	}
-	if !sawV1 {
-		t.Fatal("expected a V1 AGENT_REGISTERED event to be sealed")
-	}
-}
-
-// TestSubmitIdentityCSR_NoIdentityCSR_Rejected covers the no-add-later
-// guard: an ACTIVE agent that registered without an identity CSR cannot
-// obtain one via SubmitIdentityCSR. It must register a new version
-// instead. The guard returns a 409 IDENTITY_CSR_NOT_PERMITTED conflict.
-func TestSubmitIdentityCSR_NoIdentityCSR_Rejected(t *testing.T) {
-	t.Parallel()
-	fx := newRegFixture(t)
-	ctx := context.Background()
-
-	// Register without an identity CSR and drive to ACTIVE — only then
-	// does the no-add-later guard apply (a pending agent gets the
-	// AGENT_NOT_ACTIVE signal from the aggregate's own status check).
-	req := fx.req
-	req.IdentityCSRPEM = ""
-	resp, err := fx.svc.RegisterAgent(ctx, req)
-	if err != nil {
-		t.Fatalf("precondition: register without identity CSR should succeed; got: %v", err)
-	}
-	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(ctx, agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-acme: %v", err)
-	}
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err != nil {
-		t.Fatalf("verify-dns: %v", err)
-	}
-
-	_, err = fx.svc.SubmitIdentityCSR(ctx, agentID, testCSR(t, fx.req.AnsName.String()))
-	if err == nil {
-		t.Fatal("agent registered without an identity CSR must not be allowed to add one later")
-	}
-	var de *domain.Error
-	if !errors.As(err, &de) {
-		t.Fatalf("expected a domain.Error; got %T: %v", err, err)
-	}
-	if de.Code != "IDENTITY_CSR_NOT_PERMITTED" {
-		t.Fatalf("expected code IDENTITY_CSR_NOT_PERMITTED; got %q", de.Code)
-	}
+	assertRenewalSnapshot(t, fx, event.SchemaVersionV3, 1, 1)
 }
 
 // TestVerifyDNS_SealFailure_FailsClosed pins the seal-before-success
@@ -209,7 +101,7 @@ func TestVerifyDNS_SealFailure_FailsClosed(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
@@ -218,7 +110,7 @@ func TestVerifyDNS_SealFailure_FailsClosed(t *testing.T) {
 	fx.sealer.failErr = domain.NewUnavailableError("TL_UNAVAILABLE", "tl down")
 
 	var de *domain.Error
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err == nil {
+	if _, err := fx.svc.VerifyDNS(ctx, agentID); err == nil {
 		t.Fatal("verify-dns must fail when the activation seal fails; got nil error")
 	} else if !errors.As(err, &de) || de.Code != "TL_UNAVAILABLE" {
 		t.Fatalf("expected TL_UNAVAILABLE domain error; got %T: %v", err, err)
@@ -246,7 +138,7 @@ func TestVerifyDNS_SealFailure_FailsClosed(t *testing.T) {
 	// Retry succeeds once the TL recovers — proving the failure left the
 	// aggregate in a retryable PENDING_DNS state, not a wedged one.
 	fx.sealer.failErr = nil
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, agentID); err != nil {
 		t.Fatalf("verify-dns retry after TL recovers: %v", err)
 	}
 	got, err = fx.agents.FindByAgentID(ctx, agentID)
@@ -290,12 +182,12 @@ func TestVerifyDNS_NilSealer_FailsClosed(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := resp.Registration.AgentID
-	if _, err := svc.VerifyACME(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := svc.VerifyACME(ctx, agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
 	var de *domain.Error
-	if _, err := svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err == nil {
+	if _, err := svc.VerifyDNS(ctx, agentID); err == nil {
 		t.Fatal("verify-dns must fail closed when no sealer is configured; got nil error")
 	} else if !errors.As(err, &de) || de.Code != "TL_UNAVAILABLE" {
 		t.Fatalf("expected TL_UNAVAILABLE domain error; got %T: %v", err, err)
@@ -331,10 +223,10 @@ func TestVerifyDNS_SealedActivationIsFeedVisible(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
-	if _, err := fx.svc.VerifyDNS(ctx, agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, agentID); err != nil {
 		t.Fatalf("verify-dns: %v", err)
 	}
 

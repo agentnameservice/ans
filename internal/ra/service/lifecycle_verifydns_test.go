@@ -111,14 +111,14 @@ func TestVerifyDNSRecords_Classification(t *testing.T) {
 			// The Required flag DOES gate classification. Optional records
 			// in an UNSIGNED zone (no DNSSEC) are skipped whether they are
 			// truly absent (Actual="") or present-but-wrong (Actual="wrong")
-			// — TLSA without DNSSEC, the CNAME-at-apex HTTPS RR, and
+			// — the CNAME-at-apex HTTPS RR, and
 			// union-mode SVCB rows are all Required=false by design and must
 			// not 422-block the operator. Only the DNSSEC hard-fail above
 			// bypasses Required (covered by the tamper cases below). Two
 			// records here, both optional+unsigned, expect ZERO mismatches.
 			name: "optional_unsigned_records_are_skipped",
 			results: []port.RecordVerification{
-				{Record: rec("_443._tcp.agent.example.com", domain.DNSRecordTLSA, "3 0 1 ab", false), Found: false, Actual: ""},
+				{Record: rec(svcbName, domain.DNSRecordSVCB, svcbVal, false), Found: false, Actual: ""},
 				{Record: rec(svcbName, domain.DNSRecordHTTPS, "1 . alpn=h2", false), Found: false, Actual: "wrong"},
 			},
 			want: nil,
@@ -138,9 +138,7 @@ func TestVerifyDNSRecords_Classification(t *testing.T) {
 			}{{"SVCB" + dnssecMismatchSuffix, "tampered"}},
 		},
 		{
-			// DNSSEC hard-fail also fires for TLSA and HTTPS. Pin all three
-			// cert/service-binding types route through the hard-fail arm.
-			name: "dnssec_tlsa_and_https_tamper_are_hardfail",
+			name: "dnssec_https_mismatch_blocks_activation_and_unrequested_tlsa_is_ignored",
 			results: []port.RecordVerification{
 				{Record: rec("_443._tcp.agent.example.com", domain.DNSRecordTLSA, "3 0 1 ab", false), Found: false, Actual: "3 0 1 cd", DNSSECVerified: true},
 				{Record: rec(svcbName, domain.DNSRecordHTTPS, "1 . alpn=h2", false), Found: false, Actual: "1 . alpn=h3", DNSSECVerified: true},
@@ -149,7 +147,6 @@ func TestVerifyDNSRecords_Classification(t *testing.T) {
 				code  string
 				found string
 			}{
-				{"TLSA" + dnssecMismatchSuffix, "3 0 1 cd"},
 				{"HTTPS" + dnssecMismatchSuffix, "1 . alpn=h3"},
 			},
 		},
@@ -179,7 +176,7 @@ func TestVerifyDNSRecords_Classification(t *testing.T) {
 			// proves the absence is authentic.
 			name: "dnssec_required_absent_is_missing_not_dnssec_mismatch",
 			results: []port.RecordVerification{
-				{Record: rec("_443._tcp.agent.example.com", domain.DNSRecordTLSA, "3 0 1 ab", true), Found: false, Actual: "", DNSSECVerified: true},
+				{Record: rec(svcbName, domain.DNSRecordHTTPS, "1 . alpn=h2", true), Found: false, Actual: "", DNSSECVerified: true},
 				{Record: rec(svcbName, domain.DNSRecordSVCB, svcbVal, true), Found: false, Actual: "", DNSSECVerified: true},
 			},
 			want: []struct {

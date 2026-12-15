@@ -121,6 +121,7 @@ func TestReceiptService_LeafNotYetCovered(t *testing.T) {
 type receiptTestbed struct {
 	db          *sqlitetl.DB
 	log         *logstore.Log
+	producers   *producerkey.MemoryStore
 	producerSig *service.ProducerSigVerifier
 	svc         *service.ReceiptService
 	logSvc      *service.LogService
@@ -257,6 +258,7 @@ func newReceiptTestbed(t *testing.T, opts ...receiptTestbedOpt) *receiptTestbed 
 	return &receiptTestbed{
 		db:          db,
 		log:         lg,
+		producers:   pkStore,
 		producerSig: producerSig,
 		svc:         svc,
 		logSvc:      logSvc,

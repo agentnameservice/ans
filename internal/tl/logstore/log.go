@@ -258,10 +258,6 @@ type AppendResult struct {
 // into the Tessera log. Tessera handles batching, sequencing, antispam,
 // tile generation, and checkpoint signing internally.
 //
-// Accepts any `event.Signable` so V1 and V2 envelopes share this path
-// byte-for-byte — Tessera doesn't care which inner-event shape is
-// wrapped, only the outer JCS bytes it stores as a leaf.
-//
 // Preconditions: env.Signature MUST already be populated (i.e., the
 // outer TL attestation has been computed). The logstore doesn't sign —
 // that's the caller's job, performed before this call so the leaf

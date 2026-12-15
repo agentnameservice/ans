@@ -7,11 +7,6 @@ import (
 	"github.com/agentnameservice/ans/internal/ra/service"
 )
 
-// This file holds the DTO ↔ domain mappers for the server-cert
-// renewal routes. Kept separate from dto.go to keep the renewal
-// state-machine logic (derived status, challenge info, TLSA
-// generation) in one place instead of sprawling across the DTO file.
-
 // Wire-format renewal status strings, matching the V2 spec enum.
 // Defined here rather than in domain so the wire shape is consistent
 // across the four renewal handlers that emit them.
@@ -57,7 +52,7 @@ func nextStepFor(agentID, status string) nextStep {
 		return nextStep{
 			Action:      "VALIDATE_DOMAIN",
 			Endpoint:    base + "/renewal/verify-acme",
-			Description: "Complete ACME challenges then POST to verify-acme endpoint",
+			Description: "Complete any issuer challenges, then POST to verify-acme",
 		}
 	case renewalStatusIssuingCertificate:
 		// Only re-POSTing verify-acme re-drives a pending order — GET
@@ -73,7 +68,7 @@ func nextStepFor(agentID, status string) nextStep {
 		return nextStep{
 			Action:      "CONFIGURE_DNS",
 			Endpoint:    base,
-			Description: "Update TLSA record, then GET /certificates/server for new certificate",
+			Description: "GET /certificates/server to retrieve the new certificate",
 		}
 	case renewalStatusFailed, renewalStatusExpired:
 		return nextStep{
@@ -123,22 +118,6 @@ func buildRenewalChallenges(fqdn string, v domain.RenewalValidation) *renewalCha
 	return out
 }
 
-// tlsaDTOFrom maps the domain TLSA record into the wire DTO. Nil in,
-// nil out — completed renewals carry it, pending ones don't.
-func tlsaDTOFrom(rec *domain.ExpectedDNSRecord) *dnsRecordDTO {
-	if rec == nil {
-		return nil
-	}
-	return &dnsRecordDTO{
-		Name:     rec.Name,
-		Type:     string(rec.Type),
-		Value:    rec.Value,
-		Purpose:  string(rec.Purpose),
-		Required: rec.Required,
-		TTL:      rec.TTL,
-	}
-}
-
 // mapRenewalSubmission builds the 202 RenewalSubmissionResponse body
 // from a successful submission. Matches reference
 // `mapToSubmissionResponse`. The challenges block is the operator's
@@ -162,21 +141,15 @@ func mapRenewalSubmission(agentID string, res *service.SubmitRenewalResult) rene
 }
 
 // mapRenewalStatus builds the 200 RenewalStatusResponse body.
-// Pending-validation renewals carry the challenges block (the
-// operator may have lost the submission response); completed ones
-// carry the TLSA record for the new leaf instead — that record is
-// what the ISSUING_CERTIFICATE WAIT step tells the operator to poll
-// for.
 func mapRenewalStatus(agentID string, res *service.GetRenewalResult) renewalStatusResponse {
 	r := res.Renewal
 	status := deriveRenewalStatus(r, time.Now())
 	resp := renewalStatusResponse{
-		RenewalType:   string(r.RenewalType),
-		Status:        status,
-		CsrID:         r.ServerCsrID,
-		TlsaDNSRecord: tlsaDTOFrom(res.TLSARecord),
-		ExpiresAt:     r.Validation.ExpiresAt.Format(time.RFC3339),
-		NextStep:      nextStepFor(agentID, status),
+		RenewalType: string(r.RenewalType),
+		Status:      status,
+		CsrID:       r.ServerCsrID,
+		ExpiresAt:   r.Validation.ExpiresAt.Format(time.RFC3339),
+		NextStep:    nextStepFor(agentID, status),
 	}
 	if status == renewalStatusPendingValidation {
 		resp.Challenges = buildRenewalChallenges(res.FQDN, r.Validation)
@@ -187,10 +160,6 @@ func mapRenewalStatus(agentID string, res *service.GetRenewalResult) renewalStat
 	return resp
 }
 
-// mapRenewalVerification builds the 200/202 RenewalVerificationResponse
-// body. Completed renewals (200) include the new leaf's TLSA record so
-// the operator can update DNS immediately; ISSUING_CERTIFICATE (202)
-// points the operator back at verify-acme via the WAIT next step.
 func mapRenewalVerification(agentID string, res *service.VerifyRenewalACMEResult) renewalVerificationResponse {
 	r := res.Renewal
 	status := renewalStatusIssuingCertificate
@@ -198,9 +167,8 @@ func mapRenewalVerification(agentID string, res *service.VerifyRenewalACMEResult
 		status = renewalStatusCompleted
 	}
 	return renewalVerificationResponse{
-		Status:        status,
-		CsrID:         r.ServerCsrID,
-		TlsaDNSRecord: tlsaDTOFrom(res.TLSARecord),
-		NextStep:      nextStepFor(agentID, status),
+		Status:   status,
+		CsrID:    r.ServerCsrID,
+		NextStep: nextStepFor(agentID, status),
 	}
 }

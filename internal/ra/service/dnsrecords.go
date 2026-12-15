@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"slices"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -30,24 +33,12 @@ import (
 //     is collected and deduped by (Name, Type, Value). Family trust
 //     records that overlap across sibling profiles in the same family
 //     (e.g. `_ans-badge` from both ANS_DNSAID and ANS_TXT) emit once.
-//  4. Records are reordered into discovery-then-trust groupings,
-//     preserving within-group iteration order. This pins the V2 TL
-//     `dnsRecordsProvisioned[]` canonical bytes for the union case
-//     to the historical `[discovery..., badge, TLSA]` shape.
+//  4. Publish discovery records before the shared badge.
 //  5. SVCB rows arrive from the adapter with Required=true. When TXT
 //     is also resolved, every SVCB row is post-processed to
 //     Required=false — during the §4.4.2 transition the legacy
 //     `_ans` TXT family carries the operator's required signal and
 //     SVCB rides along as optional.
-//
-// Returns an empty (non-nil) slice when reg has no endpoints AND no
-// server cert — nothing meaningful for the operator to publish. The
-// nil-vs-empty distinction never reaches the wire: the V2 event
-// builder re-wraps into its own slice.
-//
-// s.discoveryRegistry is guaranteed non-nil by NewRegistrationService
-// (constructor panics on nil), so the walker dereferences it
-// unconditionally.
 func (s *RegistrationService) ComputeRequiredDNSRecords(reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
 	requested := s.resolveRequestedProfiles(reg)
 
@@ -73,12 +64,9 @@ func (s *RegistrationService) ComputeRequiredDNSRecords(reg *domain.AgentRegistr
 			Int("emittedCount", len(emitted)).
 			Msg("profile emitted records")
 		for _, r := range emitted {
-			// Dedup key deliberately omits Required: sibling profiles
-			// emitting the same family trust record (badge, TLSA) must
-			// agree on the flag (both adapters do — badge true, TLSA
-			// false), so first-seen wins. A profile that disagreed
-			// would have its flag silently dropped here — keep the
-			// flags aligned across adapters.
+			if r.Type == domain.DNSRecordTLSA {
+				continue // DANE publication belongs exclusively to the operator.
+			}
 			key := recordKey(r)
 			if seen[key] {
 				continue
@@ -88,9 +76,6 @@ func (s *RegistrationService) ComputeRequiredDNSRecords(reg *domain.AgentRegistr
 		}
 	}
 
-	// Group: discovery records first (in walker order), then trust
-	// records (badge, TLSA) — preserves the V2 union-case canonical
-	// bytes shape `[discovery..., badge, TLSA]`.
 	result := make([]domain.ExpectedDNSRecord, 0, len(collected))
 	var trust []domain.ExpectedDNSRecord
 	for _, r := range collected {
@@ -123,57 +108,50 @@ func (s *RegistrationService) ComputeRequiredDNSRecords(reg *domain.AgentRegistr
 	return result
 }
 
-// recordKey identifies one expected record by the three fields that
-// make it distinct on the wire: owner name, RR type, and presentation
-// value. Value is part of the key because a single owner name legitimately
-// carries several records of the same type — two TLSA rows at
-// `_443._tcp.<fqdn>` during a cert rollover, for instance — and collapsing
-// them would make the dedup in ComputeRequiredDNSRecords drop one and the
-// filter in attestedDNSRecords attest one on the other's evidence.
-//
-// Required is deliberately excluded; see the dedup call site above.
+// A host can have multiple owners preparing DNS and multiple live versions.
+// Compare individual values across all of them, without exposing their details.
+func (s *RegistrationService) dnsRecordsToRemove(ctx context.Context, reg *domain.AgentRegistration) ([]domain.ExpectedDNSRecord, error) {
+	regs, err := s.agents.FindAllByAgentHost(ctx, reg.FQDN())
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{reg.AgentID}
+	var others []*domain.AgentRegistration
+	for _, r := range regs {
+		if r.AgentID != reg.AgentID && (r.Status.IsActivated() || r.Status == domain.StatusPendingDNS) {
+			ids = append(ids, r.AgentID)
+			others = append(others, r)
+		}
+	}
+	eps, err := s.endpoints.FindByAgentIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if eps[id] == nil {
+			return nil, domain.NewNotFoundError("ENDPOINTS_NOT_FOUND", "missing registration endpoints")
+		}
+	}
+	shared := make(map[string]bool)
+	for _, r := range others {
+		r.Endpoints = eps[r.AgentID].Endpoints
+		for _, value := range s.ComputeRequiredDNSRecords(r) {
+			shared[recordKey(value)] = true
+		}
+	}
+	reg.Endpoints = eps[reg.AgentID].Endpoints
+	return slices.DeleteFunc(s.ComputeRequiredDNSRecords(reg), func(r domain.ExpectedDNSRecord) bool {
+		return shared[recordKey(r)]
+	}), nil
+}
+
+// Compare individual values because several registrations can share an RRset.
 func recordKey(r domain.ExpectedDNSRecord) string {
 	return r.Name + "|" + string(r.Type) + "|" + r.Value
 }
 
-// attestedDNSRecords narrows the expected record set to the records DNS
-// actually answered with, so the AGENT_REGISTERED leaf's
-// `dnsRecordsProvisioned[]` states what was observed rather than what was
-// asked for.
-//
-// This matters because optional records do not block activation. An
-// operator who publishes the required discovery and badge records but no
-// TLSA passes verify-dns — verifyDNSRecords skips absent optional records
-// by design, and DNSSEC does not help since authenticated absence is not
-// tampering. Iterating `expected` at that point would sign "TLSA is
-// provisioned" into an append-only log for an operator who never published
-// one. The apex HTTPS RR is worse: CNAME-at-apex operators cannot publish
-// it at all (RFC 1034 §3.6.2), so the claim could never come true.
-//
-// The predicate is `Found` alone. Required records need no separate arm:
-// a required record that was missing or mismatched comes back from
-// verifyDNSRecords as a mismatch, and VerifyDNS returns 422 before the
-// seal, so by the time this runs every required record is Found.
-//
-// A nil perRecord means the service was built without a DNS verifier (the
-// test/embedding path — cmd/ans-ra always wires one, `noop` included), so
-// verifyDNSRecords short-circuits to "DNS is correct". There is no
-// observation to filter on, so expected passes through unchanged, matching
-// that path's existing contract. An empty-but-non-nil perRecord is
-// different: the verifier ran and reported nothing, so nothing is
-// attestable.
-//
-// Iteration walks `expected` rather than perRecord so the deliberate
-// `[discovery..., badge, TLSA]` grouping that pins the V2 canonical bytes
-// survives the filter. Keys match exactly, with no case or trailing-dot
-// normalization, because the verifier echoes back the same
-// ExpectedDNSRecord struct it was handed.
-//
-// The second return is the log-safe account of what was removed and why.
-// It comes from this same pass deliberately: a separate helper
-// recomputing "what got dropped" could disagree with the filter, and the
-// disagreement would surface as a log line that misdescribes a signed
-// leaf.
+// Optional records enter the signed set only when observed. A nil result
+// means the verifier is disabled. An empty result attests nothing.
 func attestedDNSRecords(
 	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
 ) ([]domain.ExpectedDNSRecord, []droppedRecord) {
@@ -217,12 +195,8 @@ const (
 	dropCauseNoResult    = "NO_RESULT"
 )
 
-// droppedRecord is the log-safe view of a record attestedDNSRecords
-// removed. Name, type and cause only: record values carry cert
-// fingerprints and endpoint metadata that have no business in log
-// aggregation, matching the 422 mismatch log's discipline. Error is the
-// resolver's own text (an rcode or a network error), present only on the
-// LOOKUP_ERROR cause.
+// droppedRecord omits the expected and observed values. Both can
+// contain endpoint metadata that should stay out of operator logs.
 type droppedRecord struct {
 	Name  string `json:"name"`
 	Type  string `json:"type"`
@@ -230,18 +204,7 @@ type droppedRecord struct {
 	Error string `json:"error,omitempty"`
 }
 
-// dropCause classifies why a record went unattested. Without this the
-// three causes are indistinguishable in the logs, and they are not
-// equivalent: an operator skipping DANE is a normal choice, a value that
-// disagrees means their zone contradicts the cert just issued, and a
-// failed lookup means an upstream fault silently narrowed a signed leaf.
-//
-// The Error arm comes first on purpose. A failed lookup leaves Actual
-// empty, so it would otherwise be reported as MISSING — exactly the
-// conflation that hides a SERVFAILing resolver behind "operator didn't
-// publish it". Nothing else in the RA reads
-// port.RecordVerification.Error, so this is the only place that fault
-// becomes visible.
+// A failed lookup can have an empty Actual despite the record being present.
 func dropCause(v port.RecordVerification, haveResult bool) string {
 	switch {
 	case !haveResult:

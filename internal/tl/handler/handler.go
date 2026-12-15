@@ -1,12 +1,10 @@
 // Package handler wires HTTP routes for the Transparency Log API.
 //
-// Paths match the reference TL swagger byte-for-byte.
-// Operator/infra-only endpoints (health, ready, docs) are ans
-// conventions with no reference counterpart.
+// Agent events retain their producer schema on replay.
 //
-// Reference routes (mirrored exactly):
-//
-//	POST   /v1/internal/agents/event          — append a signed event (RA only)
+//	POST   /v1/internal/agents/event          — append a V1 event (RA only)
+//	POST   /v2/internal/agents/event          — append a V2 event (RA only)
+//	POST   /v3/internal/agents/event          — append a V3 event (RA only)
 //	GET    /v1/agents/{agentId}               — badge (real-time status)
 //	GET    /v1/agents/{agentId}/audit         — paginated event history
 //	GET    /v1/agents/{agentId}/receipt       — SCITT COSE_Sign1 receipt
@@ -109,13 +107,10 @@ func (h *Handlers) WithLogger(logger zerolog.Logger) *Handlers {
 // chi routes the specific path to our handler instead of attempting
 // to serve a (non-existent) `root-keys` file from the tile root.
 func (h *Handlers) Mount(r chi.Router, tileRoot string) {
-	// Ingest — two lanes for the two envelope schemas. V1 matches
-	// the reference TL byte-for-byte (swagger §13
-	// `/v1/internal/agents/event`); V2 is the ans-only lane the
-	// RA's `/v2/*` routes feed. Each handler rejects the wrong
-	// schema at parse time inside the codec.
+	// Keep each ingest path available for already-signed submissions.
 	r.Post("/v1/internal/agents/event", h.AppendEventV1)
 	r.Post("/v2/internal/agents/event", h.AppendEventV2)
+	r.Post("/v3/internal/agents/event", h.AppendEventV3)
 
 	// Identity ingest — the IDENTITY_* event family rides the same
 	// producer-signature lane into the same Merkle tree; the
@@ -167,25 +162,8 @@ func (h *Handlers) Mount(r chi.Router, tileRoot string) {
 	r.Method(http.MethodGet, "/tile/*", tileFS)
 }
 
-// AppendEventV1 handles POST /v1/internal/agents/event — ingest for
-// V1-schema producer events. Exact path match with the reference TL.
-//
-// AppendEventV2 handles POST /v2/internal/agents/event — ingest for
-// V2-schema producer events (ans-only, emitted by the RA's `/v2/*`
-// routes).
-//
-// Contract (both):
-//
-//   - Body is the JCS-canonicalized producer-event JSON — not an
-//     envelope; the TL wraps. Max 256 KiB.
-//   - X-Signature header is a detached JWS over the body, signed by
-//     the producer (RA). Missing → 422 NO_PRODUCER_SIGNATURE.
-//
-// The handler does no JSON decoding — the raw bytes go straight to the
-// service so canonicalization happens exactly once, at the sig-verify
-// boundary. The version guard lives one layer down, inside the
-// codec's ParseAndBuild (a body whose `eventType` can't be parsed as
-// the target schema's enum fails validation and returns 422).
+// Each route accepts a raw inner event and a detached X-Signature.
+// The TL verifies the producer before wrapping the event in its envelope.
 
 // AppendEventV1 is the V1 ingest entrypoint.
 func (h *Handlers) AppendEventV1(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +173,11 @@ func (h *Handlers) AppendEventV1(w http.ResponseWriter, r *http.Request) {
 // AppendEventV2 is the V2 ingest entrypoint.
 func (h *Handlers) AppendEventV2(w http.ResponseWriter, r *http.Request) {
 	h.appendEvent(w, r, h.log.AppendV2)
+}
+
+// AppendEventV3 accepts V3 agent snapshots and revocations.
+func (h *Handlers) AppendEventV3(w http.ResponseWriter, r *http.Request) {
+	h.appendEvent(w, r, h.log.AppendV3)
 }
 
 // AppendEventIdentity is the identity-family ingest entrypoint —
@@ -523,7 +506,7 @@ func (h *Handlers) GetReceipt(w http.ResponseWriter, r *http.Request) {
 //
 //	200 OK                         — binary CBOR, application/ans-status-token+cbor
 //	404 Not Found                  — no events exist for the agent
-//	410 Gone                       — agent in a terminal state (EXPIRED / REVOKED)
+//	410 Gone                       — no current token (EXPIRED / REVOKED)
 //	501 Not Implemented            — status tokens disabled on this instance
 //
 // A "disabled" deployment is one where the operator did not wire a
@@ -547,10 +530,11 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 	tok, err := h.statusToken.ForAgent(r.Context(), agentID)
 	if err != nil {
 		if errors.Is(err, service.ErrStatusTokenNotIssued) {
-			// 410 Gone — terminal state, stop asking.
+			// An expired registration can recover on the same URL.
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusGone)
-			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are not issued for terminal-state agents"}`))
+			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are unavailable while the registration is expired or revoked"}`))
 			return
 		}
 		h.writeError(w, err)
@@ -715,11 +699,12 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 type problem struct {
-	Type   string `json:"type"`
-	Title  string `json:"title"`
-	Status int    `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	Code   string `json:"code,omitempty"`
+	Type    string            `json:"type"`
+	Title   string            `json:"title"`
+	Status  int               `json:"status"`
+	Detail  string            `json:"detail,omitempty"`
+	Code    string            `json:"code,omitempty"`
+	Details map[string]string `json:"details,omitempty"`
 }
 
 // genericInternalDetail is the 500 detail for errors that are not a
@@ -765,11 +750,12 @@ func mapError(err error) problem {
 	var de *domain.Error
 	if errors.As(err, &de) {
 		return problem{
-			Type:   "about:blank",
-			Title:  titleForCause(de.Cause),
-			Status: statusForCause(de.Cause),
-			Detail: de.Message,
-			Code:   de.Code,
+			Type:    "about:blank",
+			Title:   titleForCause(de.Cause),
+			Status:  statusForCause(de.Cause),
+			Detail:  de.Message,
+			Code:    de.Code,
+			Details: de.Details,
 		}
 	}
 	return problem{Type: "about:blank", Title: "Internal Server Error", Status: 500, Detail: genericInternalDetail}

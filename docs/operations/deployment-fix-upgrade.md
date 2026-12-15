@@ -1,92 +1,144 @@
-# Upgrading RA/TL certificate lifecycle and recovery support
+# Upgrade from v0.2.1 to V3 agent events
 
-Back up the RA database, signer keys, identity CA state, and complete ACME data
-directory. Back up the TL SQLite database, Merkle tile directory, and signing
-key together. Stop the old writer before replacing binaries. Run exactly one
-writer per SQLite/POSIX tile directory; this is not a multi-pod storage backend.
+The management API stays at V2. Both V1 and V2 clients create V3 agent
+events. A registration keeps its ID, name, owner, certificates and badge
+URL. Its next new event uses V3. There is no bulk re-registration, DNS
+rewrite or log replay. Plan to [rotate URI-only caller certificates](#rotate-uri-only-caller-certificates)
+before peers enforce the DNS SAN requirement.
 
-## Owner-scoped ACME orders
+## Before the maintenance window
 
-The RA stores persistent ACME accounts under `owners/<SHA256(ownerID)>`. Account
-selection is separate from the single-account ACME client. Create and finalize
-both require the authenticated owner; middleware/decorators must preserve it.
-Account private keys remain on the RA, separate from user certificate keys.
+1. Upgrade readers first. Check that clients handle mixed V1/V2/V3 audit
+   history, omitted versions, empty certificate lists, `X509-EXTERNAL`
+   and absent TLSA records. Status tokens remain signed CBOR. Readers
+   need to accept text fingerprints and historical 32-byte digests.
+   Treat `410` with `Cache-Control: no-store` as a current result.
+   Replacement certificates can restore an expired registration.
+   Set `-url` on remote [`ans-verify`](../../README.md#verification-workflow)
+   calls. A DNS badge locates a registration within the configured log.
+   Without `-url` the verifier contacts the local demo log.
+2. Check the [owner-scoped ACME configuration](acme-owner-upgrade.md).
+   Keep existing ACME accounts, issuer keys, trust bundles and KMS mappings.
+   Inventory outstanding orders, prepared activations, pending and parked
+   outbox rows, producer key IDs and their validity windows. Resolve
+   delivery errors before retiring any producer key. Preserve all signed
+   work, including rows with a lost acknowledgement.
+3. Rehearse on isolated copies with no access to production CAs, DNS or
+   live publication endpoints. Check `PRAGMA integrity_check` returns `ok`
+   and `PRAGMA foreign_key_check` returns no rows. Allow room for replacement
+   tables and indexes, WAL and journal files. Measure startup against
+   the actual log size. Migration 018 parses historical identity PEM
+   to index the leaf and public key. A parse error identifies the row
+   and rolls back that migration. Restore the original certificate from
+   a verified copy before retrying. Never discard an unreadable binding.
 
-Before upgrading, finish or cancel outstanding legacy shared-account orders.
-An order without the owner-bound reference cannot be resumed after upgrade.
-A registration with no persisted challenges/proof returns
-`CERT_ORDER_UPGRADE_REQUIRED`; cancel it where supported or allow expiry, then
-register a new version. Cancel/recreate an affected pending renewal. These
-conflicts do not mark an order as a CA-reported terminal failure.
+## Cutover
 
-Let's Encrypt production permits 10 new accounts per source IP per 3 hours,
-with one replenished every 18 minutes and no override. Separate accounts do
-not avoid registered-domain or exact-identifier-set certificate limits. See
-https://letsencrypt.org/docs/rate-limits/. This can constrain onboarding from
-a shared egress IP even though existing owner accounts continue working.
+1. Pause writes and stop the RA, its workers, Finder and the TL. Save a
+   matching offline backup of the SQLite databases with any WAL files,
+   the complete TL tile directory, issuer and ACME state, signing keys,
+   configuration and previous binaries. Record the last signed checkpoint,
+   `/root-keys` and representative receipts. Keep the same TL origin and key.
+2. Start the new TL first. [Migration 007 and log recovery](tl-recovery-upgrade.md)
+   run before service. Check `/v2/admin/ready`, the published root keys,
+   the saved checkpoint at its tree size and a pre-upgrade receipt. Check
+   `GET /v1/log/schema/V3` and allow `POST /v3/internal/agents/event` on the
+   private RA-to-TL route alongside the V1 and V2 routes. Set
+   `tl-client.base-url` to the direct TL origin. The RA rejects redirects.
+   Automatic enrollment also needs the private producer-key route below.
+3. Upgrade Finder before resuming RA traffic. Migration 003 retains
+   suppression by registration ID and preserves the feed cursor. A
+   temporary poll failure while the RA is stopped is expected.
+4. Start the new RA with the enrollment mode below. Migrations 016–021
+   retain versioned reservations, pending commands, proof inputs and
+   outbox payloads. They add domain proofs, certificate binding indexes,
+   cancellation recovery and publication positions for the events feed.
+   Run one writer per SQLite database and TL tile directory. Never run
+   old workers on migrated storage.
+5. Check RA readiness, queued deliveries and the Finder cursor. Verify
+   an existing badge, status token and receipt. On an operator-owned
+   test registration, confirm activation and a rotation seal as V3, the
+   new fingerprint appears in the TL, and Finder sees the update. Resume
+   traffic only after those checks succeed.
 
-Provider HTTP 429/503 responses become 503 `CERT_PROVIDER_THROTTLED` with a
-validated `Retry-After` header when available. Honor that hint, preserve account
-keys and pending orders, and do not retry in a tight loop. Provider throttling
-is retryable, not a terminal certificate-order failure. A shared-account
-provider design or BYOC policy is a separate deployment decision.
+**Rollback** is safe from the matched offline copies only while no new
+state has been accepted or published. Workers can publish as soon as the
+RA starts. After any append, retain the advanced log, database and keys
+and roll forward. Restoring an older public tree would fork the log.
 
-## Activation retries
+## Producer enrollment
 
-Migration 014 adds `activation_seals`, keyed by agent ID. It stores the API
-lane, canonical producer event and signature before the first synchronous TL
-submission. Concurrent attempts use the first persisted candidate; retry uses
-those same signed bytes even if timestamps or DNS observations later change.
-These records are not asynchronous outbox work. ACTIVE still requires TL
-confirmation. A retry through another API lane returns a conflict; retry the
-original lane. Keep this table in backups along with the ordinary outbox.
+Each run needs a fresh `raId` and an enrolled ES256 public key. The TL
+requires a unique key ID per enrollment. Use one of the following modes.
 
-## TL migration, recovery, and readiness
+- **Operator provisioning** is the default. Existing configured IDs
+  keep working for the transition. Before each subsequent start, provision
+  a fresh pair via the TL operator or `POST /internal/v1/producer-keys`.
+  Supply the matching `signer.raId` and `signer.keyId` in YAML or set
+  `ANS_RA_SIGNER__RAID` and `ANS_RA_SIGNER__KEYID`. The key ID must select
+  the corresponding file key or KMS mapping. This mode needs no enrollment
+  permission in the RA.
+- **Automatic enrollment** uses the existing `tl-client.api-key` when it
+  already has TL administrator rights. Set `enroll-on-start: true` inside
+  the existing `signer` block. The configured file or KMS key stays in
+  place. The RA appends a fresh UUID to both configured identifiers,
+  enrolls only the public key and logs the active IDs at startup. Start
+  the TL first. A missing or conflicting acknowledgement stops RA startup.
+  Each enrollment lasts one year. Schedule a restart or rotation before
+  expiry. Leave this setting off for an ingest-only credential.
 
-Migration 006 rebuilds the event index to preserve historical duplicate leaves.
-Allow disk space for both the existing index and its replacement, plus SQLite
-journal/WAL overhead. Estimate from the deployed database rather than the tile
-size alone. Never delete old log leaves or recreate signing keys to resolve
-an index error.
+Keep old enrollments active until every submission they signed is resolved.
+Then revoke the unused key IDs. Exact retries use the original route, bytes
+and signature. A new runtime signs only new work. A pending Verified Identity
+challenge retains its signing input. Request a fresh challenge if a pre-upgrade
+client and the new runtime cannot reproduce the same input.
 
-Recovery runs before the listener opens. Large logs can exceed the example
-Compose healthcheck startup allowance; increase `start_period` and deployment
-startup deadlines for the log size and storage performance. Wait for readiness
-before routing traffic. The process logs recovery start, completion/failure,
-restored-leaf count, and duration.
+## Existing owners
 
-"Index extends beyond the integrated log" means the SQLite mirror refers to
-leaves unavailable in this tile snapshot. Restore a consistent backup or
-investigate the storage mismatch. Do not truncate signed history to make the
-sizes match.
+- Keep using the same agent ID. Retain the version on existing registrations.
+  Omit `version` in a new V2 registration to request a versionless name.
+  Empty strings and `null` are invalid. V1 still requires a version.
+- Issuance and credential additions need current owner proof. A historical
+  method or event timestamp alone cannot establish freshness. On
+  `409 DOMAIN_VALIDATION_REQUIRED`, follow [the validation steps](acme-owner-upgrade.md#refresh-domain-proof)
+  and retry the original operation. An already signed activation can be
+  retried without refreshing proof. Reading, retiring a binding and
+  revoking the registration require no new challenge.
+- Manage TLSA independently. The RA never updates or removes an operator's
+  TLSA records. Coordinate DANE overlap with certificate rotation and DNS TTLs.
+  Renewals preserve the other signed DNS and metadata attestations.
 
-Healthy current-state reads share a read lock. Signing does not fence readers;
-a submitted append does, until its outcome and mirror write are known. A caller
-timeout does not cancel a potentially committed leaf. The single writer keeps
-that operation fenced until completion, and runtime readiness returns 503 when
-it cannot inspect a healthy index within its deadline. This deliberately
-preserves fail-closed status behavior during an uncertain append.
+## Rotate URI-only caller certificates
 
-Malformed supplied certificate-expiry timestamps are rejected at ingest.
-Historical malformed evidence fails consistently when serving badges/status
-rather than falling back to ACTIVE for one endpoint and erroring in another.
-Absent dates in legacy records remain supported.
+The built-in v0.2.1 private issuer put the ANS URI alone in the caller
+certificate. The migration preserves those bindings and signed history.
+Complete the following steps on the same registration before requiring a
+DNS SAN for peer authentication.
 
-## Renewal evidence and diagnostics
+1. As the owner, list `GET /v2/ans/agents/{agentId}/certificates/identity`.
+   Save each `certificatePEM` as a separate file. Check the SANs and record
+   the SHA-256 digest of the leaf for retirement.
 
-Server renewal observes DNS before finalizing with the CA. Identity rotation
-also observes DNS, but observation is not fresh domain-control proof. DNS
-lookup outages produce an explicit warning and no DNS attestation for the
-unobserved records; an authenticated mismatch is logged at ERROR and the
-mismatching record is omitted. It does not prevent rotation from repairing the
-configuration. Required ACME owner proof remains a separate gate.
+   ```sh
+   openssl x509 -in caller.pem -noout -ext subjectAltName
+   openssl x509 -in caller.pem -outform DER | openssl dgst -sha256
+   ```
 
-Certificate, CSR/renewal state, and signed publication intent still commit
-atomically. Success is logged only after transaction commit. V1 HTTP renewal
-and rotation handlers are pinned to V1 outbox events by handler regressions.
+2. For each caller missing a DNS SAN covering the host, [refresh domain
+   proof](acme-owner-upgrade.md#refresh-domain-proof) if needed. Send
+   `POST` to the same collection with `csrPEM` or `identityCertificatePEM`
+   under the [admission policy](../../README.md#certificate-admission).
+   For issuance, match the returned `csrId` to the new certificate in
+   the list. Check its DNS SAN and any ANS URI.
+3. A `202` acknowledges the request. Wait for a fresh signed TL status
+   token to list the replacement and the still-valid old fingerprint
+   in `validIdentityCerts` (CBOR key 6). Switch the caller and test
+   authentication with the new key.
+4. Send `DELETE /v2/ans/agents/{agentId}/certificates/identity/{fingerprint}`
+   with the old digest as 64 lowercase hex digits without a prefix.
+   After `202`, verify a fresh token lists the replacement and omits the
+   retired leaf. Earlier tokens retain their own expiration times.
 
-Post-renewal DNS re-verification/resealing remains a separate protocol change.
-Revocation now atomically cancels pending modifications and bypasses them for
-TL delivery. Stop old RA workers before applying migration 015 and see
-[revocation delivery](revocation-delivery.md) for retry/dead-letter operation and
-[TL acceptance policy](tl-feedback-contract.md) for terminal-state protection.
+See [revocation delivery](revocation-delivery.md) for reconciliation,
+delivery alerts and retry procedures, and [TL acceptance](tl-feedback-contract.md)
+for snapshot and status selection.

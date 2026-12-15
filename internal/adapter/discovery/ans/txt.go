@@ -12,29 +12,15 @@ import (
 // `_ans.<fqdn>` plus an HTTPS RR at the bare FQDN (when at least one
 // endpoint is present), plus the ANS-family trust records.
 //
-// Behavior change vs. the pre-refactor domain function: the HTTPS RR
-// is now gated on `len(reg.Endpoints) > 0`. The pre-refactor code
-// emitted an HTTPS RR unconditionally inside the `if emitTXT` branch,
-// producing a degenerate `[HTTPS-RR-only]` record set when an
-// operator selected ANS_TXT with zero endpoints — a service binding
-// for a non-existent agent. The refactor folds this fix in; the PR
-// description calls it out.
-//
 // The HTTPS RR carries `1 . alpn=h2` — service binding for HTTP/2.
 // Required=false because operators on CNAME-fronted apex zones cannot
 // publish this record at the same name (CNAME at @ blocks HTTPS RR
 // per RFC 1034 §3.6.2); the spec does not block them on its absence.
 type TXTProfile struct {
-	// tlPublicBaseURL feeds the family `_ans-badge` url= via BadgeRecord
-	// (empty falls the badge back to the agent's own endpoint URL). Set
-	// once by NewTXTProfile; profiles are immutable after wiring, so Records
-	// stays a pure function of reg.
 	tlPublicBaseURL string
 }
 
-// NewTXTProfile builds an ANS_TXT profile whose family `_ans-badge` record
-// points at the transparency log at tlPublicBaseURL. Empty tlPublicBaseURL
-// falls the badge back to the agent's own endpoint URL.
+// NewTXTProfile uses the configured log for badge records.
 func NewTXTProfile(tlPublicBaseURL string) TXTProfile {
 	return TXTProfile{tlPublicBaseURL: tlPublicBaseURL}
 }
@@ -47,13 +33,10 @@ func (TXTProfile) ID() domain.DiscoveryProfile { return domain.DiscoveryProfileA
 // records.
 func (s TXTProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
 	fqdn := reg.FQDN()
-	// version= carries the v-prefixed ANSName version segment (ANS-3
-	// §6.3, ans-txt profile §2), matching the leading label of the ANS
-	// name — not the bare semver.
-	version := reg.AnsName.VersionSegment()
+	version := txtVersion(reg.AnsName)
 	var records []domain.ExpectedDNSRecord
 	for _, ep := range reg.Endpoints {
-		value := fmt.Sprintf("v=ans1; version=%s; p=%s; mode=direct; url=%s",
+		value := fmt.Sprintf("v=ans1;%s p=%s; mode=direct; url=%s",
 			version, protocolToANSValue(ep.Protocol), ep.AgentURL)
 		records = append(records, domain.ExpectedDNSRecord{
 			Name:     fmt.Sprintf("_ans.%s", fqdn),
@@ -75,7 +58,6 @@ func (s TXTProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedDNSR
 		})
 	}
 	records = append(records, BadgeRecord(reg, s.tlPublicBaseURL)...)
-	records = append(records, TLSARecord(reg)...)
 	return records
 }
 

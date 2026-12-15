@@ -57,12 +57,9 @@ Two implementation constraints shape any such composition:
    (`NO_ELIGIBLE_ENDPOINT`). A descriptor must ride an `A2A` or `MCP` endpoint to
    be both discoverable *and* capability-bearing. An `HTTP_API` endpoint can
    still carry a `cap` over DNS-AID, but will not surface in the ARD catalog.
-2. **`metaDataUrl` host must equal `agentHost`.** The emit-side URL policy
-   (`internal/catalog/generate.go`, `internal/finder/project/project.go`, and the
-   spec text) requires absolute `https`, no userinfo/query/fragment, and
-   `host == agentHost`. An off-host `metaDataUrl` fails catalog eligibility and
-   is published without an integrity pin unless `metaDataHash` is supplied.
-   **Host the descriptor on the same origin as the agent.**
+2. **The `metaDataUrl` hostname must equal `agentHost`.** The RA enforces
+   this when accepting a registration. Catalog publication also requires
+   HTTPS and excludes userinfo, query strings and fragments.
 
 ## Worked example: an A2A card advertising payment tooling
 
@@ -131,10 +128,9 @@ recorded row. The check is therefore against reference-implementation output, no
 against a value the script re-computed for itself — if the emit path changes
 shape, the demo fails rather than agreeing with its own arithmetic.
 
-The same registration also emits a `_ans-badge` TXT record and a `_443._tcp`
-TLSA record. Those are the standard `ANS_DNSAID` record set and are unrelated to
-the capability composition; they are omitted from the fixture deliberately, since
-the badge URL embeds a per-run `agentId`.
+The registration also requires a `_ans-badge` TXT record. Its URL includes
+the assigned `agentId`, so the static capability fixture omits it. Operators
+manage any TLSA records independently.
 
 A resolver that already speaks `ANS_DNSAID` needs no new capability to reach an
 integrity-pinned capability descriptor.

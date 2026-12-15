@@ -3,18 +3,22 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/agentnameservice/ans/internal/domain"
 )
 
 const (
 	testAgentID  = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
-	testBadgeTXT = "v=ans-badge1; version=v1; url=https://tl.example.com/v1/agents/" +
+	testBadgeTXT = "v=ans-badge1; version=v1.0.0; url=https://tl.example.com/v1/agents/" +
 		testAgentID
 )
 
@@ -41,8 +45,8 @@ func TestParseBadgeTXT_ReadsLogAndAgentFromURL(t *testing.T) {
 	if want := "https://tl.example.com"; b.TLBaseURL != want {
 		t.Errorf("TLBaseURL = %q, want %q", b.TLBaseURL, want)
 	}
-	if b.Version != "v1" {
-		t.Errorf("Version = %q, want %q", b.Version, "v1")
+	if b.Version != "v1.0.0" {
+		t.Errorf("Version = %q, want %q", b.Version, "v1.0.0")
 	}
 }
 
@@ -62,7 +66,7 @@ func TestParseBadgeTXT_Tolerates(t *testing.T) {
 		},
 		{
 			name:      "no spaces after the separators",
-			txt:       "v=ans-badge1;version=v2;url=https://tl.example.com/v1/agents/" + testAgentID,
+			txt:       "v=ans-badge1;version=v2.0.0;url=https://tl.example.com/v1/agents/" + testAgentID,
 			wantBase:  "https://tl.example.com",
 			wantAgent: testAgentID,
 		},
@@ -121,14 +125,11 @@ func TestParseBadgeTXT_Rejects(t *testing.T) {
 		},
 		{
 			name:    "no url",
-			txt:     "v=ans-badge1; version=v1",
+			txt:     "v=ans-badge1; version=v1.0.0",
 			wantErr: "no url=",
 		},
 		{
-			// BadgeRecord falls back to the endpoint URL when the
-			// deployment configured no TL base URL. That names a
-			// reachable agent, not a log, so there is nothing to verify.
-			name:    "the endpoint-URL fallback shape",
+			name:    "an endpoint URL",
 			txt:     "v=ans-badge1; url=https://agent.example.com",
 			wantErr: "/v1/agents/<agentId> path",
 		},
@@ -170,6 +171,10 @@ func TestParseBadgeTXT_Rejects(t *testing.T) {
 			}
 		})
 	}
+}
+
+func resolveBadge(ctx context.Context, lookup txtLookupFunc, fqdn string) (badge, error) {
+	return badgeQuery{FQDN: fqdn}.resolve(ctx, lookup)
 }
 
 func TestResolveBadge_QueriesTheBadgeOwnerName(t *testing.T) {
@@ -292,66 +297,93 @@ func TestResolveBadge_Failures(t *testing.T) {
 	}
 }
 
-func TestBadgeStep_AdoptsTheBadgeLogWhenURLWasNotSet(t *testing.T) {
+func TestBadgeVersionMustBeUnambiguous(t *testing.T) {
 	t.Parallel()
-	var out strings.Builder
-	agentID, baseURL := badgeStep(t.Context(), badgeStepInput{
-		FQDN:          "agent.example.com",
-		Timeout:       time.Second,
-		ConfiguredURL: "http://localhost:18081",
-		URLExplicit:   false,
-		Lookup:        stubLookup(nil, []string{testBadgeTXT}, nil),
-		Out:           &out,
-	})
-	if agentID != testAgentID {
-		t.Errorf("agentID = %q, want %q", agentID, testAgentID)
-	}
-	if want := "https://tl.example.com"; baseURL != want {
-		t.Errorf("baseURL = %q, want %q", baseURL, want)
-	}
-	if !strings.Contains(out.String(), testBadgeTXT) {
-		t.Errorf("output does not quote the record it read: %q", out.String())
+	for _, v := range []string{"", "v1", "v1.2", "1.0.0", "V1.2.3", "v01.2.3", "v0.0.0; version=v1.0.0"} {
+		txt := strings.Replace(testBadgeTXT, "v1.0.0", v, 1)
+		if _, err := parseBadgeTXT(txt); err == nil {
+			t.Errorf("accepted version %q", v)
+		}
 	}
 }
 
-// An explicit -url is the operator's trust configuration. The badge is
-// published by the same party as the agent, so it does not get to move
-// verification to a log of its choosing.
-func TestBadgeStep_ExplicitURLWinsOverTheBadge(t *testing.T) {
+func TestResolveExactBadge(t *testing.T) {
 	t.Parallel()
-	var out strings.Builder
-	agentID, baseURL := badgeStep(t.Context(), badgeStepInput{
-		FQDN:          "agent.example.com",
-		Timeout:       time.Second,
-		ConfiguredURL: "https://pinned-tl.example.org",
-		URLExplicit:   true,
-		Lookup:        stubLookup(nil, []string{testBadgeTXT}, nil),
-		Out:           &out,
-	})
-	if agentID != testAgentID {
-		t.Errorf("agentID = %q, want %q", agentID, testAgentID)
+	bare := strings.Replace(testBadgeTXT, "version=v1.0.0; ", "", 1)
+	zero := strings.Replace(testBadgeTXT, "version=v1.0.0;", "version=v0.0.0;", 1)
+	lookup := stubLookup(nil, []string{testBadgeTXT, bare, zero}, nil)
+	for raw, want := range map[string]string{
+		"ans://agent.example.com":        "",
+		"ans://v0.0.0.agent.example.com": "v0.0.0",
+		"ans://v1.0.0.agent.example.com": "v1.0.0",
+	} {
+		name, err := domain.ParseAnsName(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := badgeQuery{FQDN: name.FQDN(), Exact: name}
+		b, err := q.resolve(t.Context(), lookup)
+		if err != nil || b.Version != want || b.AgentID != testAgentID {
+			t.Errorf("resolve %s: %+v, %v", raw, b, err)
+		}
 	}
-	if want := "https://pinned-tl.example.org"; baseURL != want {
-		t.Errorf("baseURL = %q, want %q", baseURL, want)
+	unpublished, err := domain.ParseAnsName("ans://v2.0.0.agent.example.com")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "https://tl.example.com") {
-		t.Errorf("output does not report the log the badge named: %q", out.String())
+	q := badgeQuery{FQDN: unpublished.FQDN(), Exact: unpublished}
+	if _, err := q.resolve(t.Context(), lookup); err == nil {
+		t.Fatal("missing version substituted a sibling")
 	}
 }
 
-func TestBadgeStep_ExplicitURLMatchingTheBadge(t *testing.T) {
+func TestResolveReassignedBadgeUsesConfiguredLog(t *testing.T) {
 	t.Parallel()
-	var out strings.Builder
-	_, baseURL := badgeStep(t.Context(), badgeStepInput{
-		FQDN:          "agent.example.com",
-		Timeout:       time.Second,
-		ConfiguredURL: "https://tl.example.com/",
-		URLExplicit:   true,
-		Lookup:        stubLookup(nil, []string{testBadgeTXT}, nil),
-		Out:           &out,
-	})
-	if want := "https://tl.example.com"; baseURL != want {
-		t.Errorf("baseURL = %q, want %q", baseURL, want)
+	const replacement = "11111111-2222-3333-4444-555555555555"
+	const host = "agent.example.com"
+	bare := strings.Replace(testBadgeTXT, "version=v1.0.0; ", "", 1)
+	other := strings.Replace(bare, testAgentID, replacement, 1)
+	for _, tc := range []struct{ old, current, want string }{
+		{"REVOKED", "ACTIVE", replacement},
+		{"ACTIVE", "REVOKED", testAgentID},
+		{"REVOKED", "REVOKED", ""},
+		{"ACTIVE", "ACTIVE", ""},
+		{"UNAVAILABLE", "ACTIVE", ""},
+	} {
+		t.Run(tc.old+"-"+tc.current, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				id := strings.TrimPrefix(r.URL.Path, badgeAgentsPath)
+				status := tc.old
+				if id == replacement {
+					status = tc.current
+				}
+				if status == "UNAVAILABLE" {
+					http.Error(w, "busy", http.StatusServiceUnavailable)
+					return
+				}
+				envelope := makeEnvelopeWithID(id, "ans://"+host, host, "AGENT_REGISTERED")
+				_, _ = fmt.Fprintf(w, `{"status":%q,%s`, status, envelope[1:])
+			}))
+			defer server.Close()
+			q := badgeQuery{FQDN: host, LogURL: server.URL}
+			got, err := q.resolve(t.Context(), stubLookup(nil, []string{bare, other}, nil))
+			if got.AgentID != tc.want || (err == nil) != (tc.want != "") {
+				t.Fatalf("got %+v, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvidenceRequestStaysOnConfiguredLog(t *testing.T) {
+	t.Parallel()
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		t.Error("followed a redirect to a different log")
+	}))
+	defer other.Close()
+	log := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusFound))
+	defer log.Close()
+	if _, _, err := fetchBinary(t.Context(), log.URL+"/root-keys"); err == nil {
+		t.Error("accepted a redirected root key set")
 	}
 }
 
@@ -418,22 +450,6 @@ func serveBadgeZone(t *testing.T, owner, txt string) string {
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	return pc.LocalAddr().String()
-}
-
-func TestFlagWasSet(t *testing.T) {
-	t.Parallel()
-	fs := flag.NewFlagSet("ans-verify", flag.ContinueOnError)
-	fs.String("url", "http://localhost:18081", "")
-	fs.String("fqdn", "", "")
-	if err := fs.Parse([]string{"-fqdn", "agent.example.com"}); err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if flagWasSet(fs, "url") {
-		t.Error("url reported as set, but it holds its default")
-	}
-	if !flagWasSet(fs, "fqdn") {
-		t.Error("fqdn reported as unset, but it was passed")
-	}
 }
 
 func TestNormalizeResolverAddr(t *testing.T) {

@@ -2,11 +2,8 @@
 // events to the Transparency Log. It's the client half of the
 // outbox-delivery path; the TL's ingest handlers are the server half.
 //
-// The TL exposes two ingest lanes with identical wire contracts but
-// different envelope schemas:
-//
-//   - `POST /v1/internal/agents/event` — V1 schema (reference parity)
-//   - `POST /v2/internal/agents/event` — V2 schema (ans extension)
+// The RA signs new agent events in V3 and replays V1 and V2 events on
+// their original routes. Identity events use a separate endpoint.
 //
 // The worker (internal/ra/outbox) calls Append once per claimed
 // outbox row, passing the row's recorded `schemaVersion`; this
@@ -29,23 +26,22 @@ package tlclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
-// AppendResult is the parsed success response from the TL's ingest
-// endpoint — same JSON shape on both V1 and V2 lanes. `LogID`,
-// `Message`, and `Success` mirror the reference TL's
-// AgentEventResponse; the remaining fields are ans-specific
-// additions carrying the Merkle-tree position.
+// AppendResult is the common acknowledgement for new and duplicate submissions.
 type AppendResult struct {
 	LogID     string `json:"logId"`
 	Message   string `json:"message"`
@@ -62,7 +58,7 @@ type AppendResult struct {
 // lane means the TL will reject the body with a 422 that looks like
 // a signature failure — very hard to debug.
 //
-// "IDENTITY" is the third lane: the IDENTITY_* event family, keyed
+// "IDENTITY" selects the IDENTITY_* event family, keyed
 // by identityId, riding the same producer-signature discipline into
 // the same Merkle tree via its own ingest route.
 func ingestPathForVersion(schemaVersion string) (string, error) {
@@ -71,10 +67,12 @@ func ingestPathForVersion(schemaVersion string) (string, error) {
 		return "/v1/internal/agents/event", nil
 	case "V2":
 		return "/v2/internal/agents/event", nil
+	case "V3":
+		return "/v3/internal/agents/event", nil
 	case "IDENTITY":
 		return "/v1/internal/identities/event", nil
 	default:
-		return "", fmt.Errorf("tlclient: unknown schemaVersion %q (want V1, V2, or IDENTITY)", schemaVersion)
+		return "", fmt.Errorf("tlclient: unknown schemaVersion %q (want V1, V2, V3, or IDENTITY)", schemaVersion)
 	}
 }
 
@@ -98,17 +96,17 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 	return &Client{
 		baseURL: baseURL,
 		apiKey:  apiKey,
-		http:    &http.Client{Timeout: timeout},
-		logger:  zerolog.Nop(),
+		// Only the configured TL can confirm enrollment, seals and rejections.
+		http: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		logger: zerolog.Nop(),
 	}
 }
 
 // Append POSTs the given inner-event canonical bytes to the TL's
 // ingest lane for the named schema version, with the producer's
 // detached-JWS signature in the X-Signature header.
-//
-// schemaVersion must be "V1" or "V2" — it selects the URL path
-// (`/v1/internal/agents/event` vs `/v2/internal/agents/event`).
 //
 // The caller is responsible for the outbox-replay invariant: `body`
 // and `producerSig` must be the exact bytes that were originally
@@ -154,8 +152,8 @@ func (c *Client) Append(ctx context.Context, schemaVersion string, body []byte, 
 		// the TL already saw. In either case the event is durable
 		// in the log and we can mark the outbox row sent.
 		var out AppendResult
-		if err := json.Unmarshal(rawBody, &out); err != nil {
-			return nil, fmt.Errorf("tlclient: parse %d response: %w", resp.StatusCode, err)
+		if err := json.Unmarshal(rawBody, &out); err != nil || out.LogID == "" {
+			return nil, &TransientError{Status: resp.StatusCode, Message: "invalid TL acknowledgement", Cause: err}
 		}
 		return &out, nil
 
@@ -231,6 +229,28 @@ func (e *PermanentError) Error() string {
 	return fmt.Sprintf("tlclient: permanent %s (status %d): %s", e.Message, e.Status, e.Body)
 }
 
+// ConfirmedRejection requires the TL to identify the exact event it
+// rejected after checking for any prior seal. Other 4xx responses may
+// reflect a missing enrollment or an intermediary's response.
+func ConfirmedRejection(err error, signed []byte) bool {
+	var failure *PermanentError
+	if !errors.As(err, &failure) || failure.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	var problem struct {
+		Code    string `json:"code"`
+		Details struct {
+			UnsealedEventHash string `json:"unsealedEventHash"`
+		} `json:"details"`
+	}
+	if json.Unmarshal([]byte(failure.Body), &problem) != nil || problem.Code != "INVALID_EVENT" || problem.Details.UnsealedEventHash == "" {
+		return false
+	}
+	// The outbox JSON wrapper can escape characters such as '&'.
+	canonical, err := anscrypto.Canonicalize(signed)
+	return err == nil && problem.Details.UnsealedEventHash == fmt.Sprintf("%x", sha256.Sum256(canonical))
+}
+
 // IsTransient reports whether an error returned by Append is
 // retryable. Convenience wrapper over errors.As for the worker.
 func IsTransient(err error) bool {
@@ -296,20 +316,8 @@ func (c *Client) SealIdentityEvent(ctx context.Context, innerCanonical []byte, p
 	}
 }
 
-// SealAgentEvent submits a producer-signed AGENT event on the V1 or V2
-// ingest lane and returns only after the TL acknowledges the seal — the
-// client half of seal-before-success for agent ACTIVATION (ANS-1 §12.3:
-// "the RA MUST NOT activate without a sealed event"). Used by the
-// registration service to seal AGENT_REGISTERED inline at verify-dns,
-// before the agent is reported ACTIVE. On success it returns the
-// TL-assigned logId from the ack — the activation path persists it on a
-// pre-delivered outbox row so the sealed event surfaces on the
-// agent-events feed (which gates on log_id) without riding the worker.
-// Error mapping mirrors SealIdentityEvent: transient → TL_UNAVAILABLE
-// (retryable, nothing consumed — the activation can be retried),
-// permanent → TL_REJECTED_EVENT (the RA produced an event the TL refuses
-// — a pipeline bug operators must see). schemaVersion selects the lane
-// ("V1" or "V2").
+// SealAgentEvent waits for TL acknowledgement before the RA may activate
+// a registration. The returned log ID also identifies the activation in the feed.
 func (c *Client) SealAgentEvent(ctx context.Context, schemaVersion string, innerCanonical []byte, producerSig string) (string, error) {
 	res, err := c.Append(ctx, schemaVersion, innerCanonical, producerSig)
 	if err != nil {
@@ -322,7 +330,52 @@ func (c *Client) SealAgentEvent(ctx context.Context, schemaVersion string, inner
 		return "", domain.NewUnavailableError("TL_UNAVAILABLE",
 			"the transparency log did not confirm the seal; activation is retryable and nothing was consumed")
 	default:
+		if ConfirmedRejection(err, innerCanonical) {
+			err = errors.Join(domain.ErrActivationRejected, err)
+		}
 		return "", domain.NewInternalError("TL_REJECTED_EVENT",
 			"the transparency log rejected the agent event", err)
 	}
+}
+
+// ConfirmActivation checks the producer signature on the public badge.
+// A negative read cannot rule out an in-flight append or replication delay.
+func (c *Client) ConfirmActivation(ctx context.Context, agentID, signature string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/agents/"+url.PathEscape(agentID), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("tlclient: read activation: HTTP %d", resp.StatusCode)
+	}
+	var badge struct {
+		Payload struct {
+			LogID    string `json:"logId"`
+			Producer struct {
+				Signature string `json:"signature"`
+				Event     struct {
+					ID   string `json:"ansId"`
+					Type string `json:"eventType"`
+				} `json:"event"`
+			} `json:"producer"`
+		} `json:"payload"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&badge); err != nil {
+		return false, fmt.Errorf("tlclient: read activation badge: %w", err)
+	}
+	p := badge.Payload.Producer
+	if signature == "" || badge.Payload.LogID == "" || p.Signature != signature ||
+		p.Event.ID != agentID || p.Event.Type != "AGENT_REGISTERED" {
+		return false, errors.New("tlclient: badge does not match the prepared activation")
+	}
+	return true, nil
 }

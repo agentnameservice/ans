@@ -1,0 +1,198 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ANS Transparency Log agent payload V3",
+  "$ref": "#/definitions/Payload",
+  "definitions": {
+    "Agent": {
+      "type": "object",
+      "required": ["host"],
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+          "maxLength": 253
+        },
+        "name": {"type": "string"},
+        "version": {"type": "string", "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"},
+        "providerId": {"type": "string"}
+      }
+    },
+    "Certificate": {
+      "type": "object",
+      "required": ["fingerprint", "type", "notAfter"],
+      "properties": {
+        "fingerprint": {"type": "string", "pattern": "^SHA256:[0-9a-f]{64}$"},
+        "notAfter": {"type": "string", "format": "date-time"}
+      }
+    },
+    "IdentityCertificate": {
+      "allOf": [
+        {"$ref": "#/definitions/Certificate"},
+        {
+          "type": "object",
+          "properties": {
+            "issuerRevocationStatus": {"type": "string", "enum": ["good", "unknown"]},
+            "sharedKey": {"type": "boolean"}
+          },
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {"type": {"type": "string", "enum": ["X509-EXTERNAL"]}},
+              "required": ["issuerRevocationStatus", "sharedKey"]
+            },
+            {
+              "type": "object",
+              "properties": {"type": {"type": "string", "enum": ["X509-DV-CLIENT", "X509-OV-CLIENT", "X509-EV-CLIENT"]}}
+            }
+          ]
+        }
+      ]
+    },
+    "ServerCertificate": {
+      "allOf": [
+        {"$ref": "#/definitions/Certificate"},
+        {
+          "type": "object",
+          "properties": {"type": {"type": "string", "enum": ["X509-DV-SERVER", "X509-OV-SERVER", "X509-EV-SERVER"]}}
+        }
+      ]
+    },
+    "DnsRecord": {
+      "type": "object",
+      "required": ["name", "type", "data"],
+      "properties": {
+        "name": {"type": "string"},
+        "type": {"type": "string", "enum": ["TXT", "HTTPS", "SVCB"]},
+        "data": {"type": "string"},
+        "dnssecVerified": {"type": "boolean"}
+      }
+    },
+    "Attestations": {
+      "type": "object",
+      "properties": {
+        "domainValidation": {
+          "description": "ACME challenge type used for domain validation",
+          "enum": ["ACME-DNS-01", "ACME-HTTP-01", "ACME-TLS-ALPN-01"],
+          "type": "string"
+        },
+        "dnsRecordsProvisioned": {"type": "array", "items": {"$ref": "#/definitions/DnsRecord"}},
+        "identityCerts": {"type": "array", "items": {"$ref": "#/definitions/IdentityCertificate"}},
+        "serverCerts": {"type": "array", "items": {"$ref": "#/definitions/ServerCertificate"}},
+        "metadataHashes": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^SHA256:[0-9a-f]{64}$"}}
+      }
+    },
+    "Event": {
+      "type": "object",
+      "required": ["ansId", "ansName", "agent", "eventType", "raId", "issuedAt", "timestamp"],
+      "properties": {
+        "ansId": {"type": "string", "format": "uuid"},
+        "ansName": {
+          "type": "string",
+          "pattern": "^ans://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+          "description": "The ANSName formed from agent.host and the registration version under ANS-2."
+        },
+        "agent": {"$ref": "#/definitions/Agent"},
+        "eventType": {
+          "type": "string",
+          "enum": ["AGENT_DEPRECATED", "AGENT_REGISTERED", "AGENT_RENEWED", "AGENT_REVOKED", "AGENT_UPDATED"]
+        },
+        "raId": {"type": "string", "minLength": 1, "description": "Runtime identifier of the RA instance that signed this event."},
+        "issuedAt": {"type": "string", "format": "date-time"},
+        "timestamp": {"type": "string", "format": "date-time"},
+        "attestations": {"$ref": "#/definitions/Attestations"},
+        "expiresAt": {"type": "string", "format": "date-time"},
+        "renewalStatus": {
+          "description": "Status of certificate renewal",
+          "enum": ["FAILED", "PENDING", "SUCCESS"],
+          "type": "string"
+        },
+        "revokedAt": {"type": "string", "format": "date-time"},
+        "revocationReasonCode": {
+          "description": "RFC 5280 revocation reason code",
+          "enum": [
+            "AA_COMPROMISE",
+            "AFFILIATION_CHANGED",
+            "CA_COMPROMISE",
+            "CERTIFICATE_HOLD",
+            "CESSATION_OF_OPERATION",
+            "EXPIRED_CERT",
+            "KEY_COMPROMISE",
+            "PRIVILEGE_WITHDRAWN",
+            "REMOVE_FROM_CRL",
+            "SUPERSEDED",
+            "UNSPECIFIED"
+          ],
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "eventType": {"type": "string", "enum": ["AGENT_REGISTERED"]},
+            "attestations": {
+              "required": ["domainValidation", "dnsRecordsProvisioned", "serverCerts", "identityCerts"],
+              "properties": {
+                "serverCerts": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/ServerCertificate"}}
+              }
+            }
+          },
+          "required": ["attestations", "expiresAt"]
+        },
+        {
+          "properties": {
+            "eventType": {"type": "string", "enum": ["AGENT_RENEWED"]},
+            "renewalStatus": {"type": "string", "enum": ["SUCCESS"]},
+            "attestations": {
+              "description": "A retirement may omit the domain validation method only if it was never recorded. The TL checks the prior published certificate sets to confirm that the change only removes bindings (ANS-4 §4.1).",
+              "required": ["dnsRecordsProvisioned", "serverCerts", "identityCerts"]
+            }
+          },
+          "required": ["attestations", "expiresAt", "renewalStatus"]
+        },
+        {
+          "properties": {
+            "eventType": {"type": "string", "enum": ["AGENT_UPDATED", "AGENT_DEPRECATED"]},
+            "attestations": {"required": ["domainValidation", "dnsRecordsProvisioned", "serverCerts", "identityCerts"]}
+          },
+          "required": ["attestations", "expiresAt"]
+        },
+        {
+          "properties": {"eventType": {"type": "string", "enum": ["AGENT_REVOKED"]}},
+          "required": ["revokedAt", "revocationReasonCode"]
+        }
+      ],
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "ansName": {"pattern": "^ans://v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"},
+                "agent": {"required": ["version"]}
+              }
+            },
+            {
+              "properties": {
+                "ansName": {"not": {"pattern": "^ans://v[0-9]+\\.[0-9]+\\.[0-9]+\\."}},
+                "agent": {"not": {"required": ["version"]}}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "Producer": {
+      "type": "object",
+      "required": ["event", "keyId", "signature"],
+      "properties": {
+        "event": {"$ref": "#/definitions/Event"},
+        "keyId": {"type": "string"},
+        "signature": {"type": "string"}
+      }
+    },
+    "Payload": {
+      "type": "object",
+      "required": ["logId", "producer"],
+      "properties": {"logId": {"type": "string", "format": "uuid"}, "producer": {"$ref": "#/definitions/Producer"}}
+    }
+  }
+}

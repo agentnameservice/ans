@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ import (
 // emission order in tests matches production.
 func newTestRegistry(t *testing.T) port.ProfileRegistry {
 	t.Helper()
-	r, err := service.NewDefaultProfileRegistry("")
+	r, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	require.NoError(t, err)
 	return r
 }
@@ -47,6 +48,7 @@ func mustReg(t *testing.T, host string, version string, eps []domain.AgentEndpoi
 	ansName, err := domain.NewAnsName(v, host)
 	require.NoError(t, err)
 	return &domain.AgentRegistration{
+		AgentID:           "test-agent-id",
 		AnsName:           ansName,
 		Endpoints:         eps,
 		ServerCert:        cert,
@@ -312,11 +314,6 @@ func TestComputeRequiredDNSRecords_StyleMatrix_Integration(t *testing.T) {
 	}
 }
 
-// TestComputeRequiredDNSRecords_UnionDedupesFamilyTrustRecords pins
-// that when the union {ANS_DNSAID, ANS_TXT} emits, family trust records
-// (`_ans-badge`, TLSA) appear ONCE in the output even though both
-// adapters emit them. Catches a regression where the dedup pass is
-// removed or the dedup key drifts.
 func TestComputeRequiredDNSRecords_UnionDedupesFamilyTrustRecords(t *testing.T) {
 	svc := newComputeOnlyService(t)
 	reg := mustReg(t, "agent.example.com", "1.0.0",
@@ -336,7 +333,7 @@ func TestComputeRequiredDNSRecords_UnionDedupesFamilyTrustRecords(t *testing.T) 
 		}
 	}
 	assert.Equal(t, 1, badgeCount, "exactly one `_ans-badge` record across the union")
-	assert.Equal(t, 1, tlsaCount, "exactly one TLSA record across the union")
+	assert.Zero(t, tlsaCount, "no TLSA instructions across the union")
 }
 
 // TestComputeRequiredDNSRecords_NoEndpoints pins the empty-input
@@ -394,31 +391,9 @@ func TestComputeRequiredDNSRecords_UnknownStyleSkipped(t *testing.T) {
 	assert.True(t, sawSVCB, "valid style alongside unknown-style still emits")
 }
 
-// TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression pins
-// the V2 TL `dnsRecordsProvisioned[]` canonical wire for the §4.4.2
-// transition union (ANS_DNSAID + ANS_TXT). Any change to slice ORDER
-// (JCS preserves array order per RFC 8785 §3.2.2) would shift the
-// SHA-256, signal a wire-shape regression, and break offline-verifier
-// hashes for in-flight agents at deploy time.
-//
-// The hex constant was REGENERATED for the DNS-AID conformance change:
-// each SVCB row now carries the draft-02 keyNNNNN params — key65400
-// (cap, from metadataUrl), key65401 (cap-sha256, from metadataHash),
-// key65402 (bap), and key65409 (well-known, derived from the metadataUrl
-// path) — replacing the old key65280/key65281 set. The fixture endpoints
-// carry a /.well-known/ metadataUrl so cap and well-known are exercised
-// here at the service-composition layer, not only in the adapter unit
-// tests.
-//
-// REGENERATED again for the ANS-3 §6.3 version= fix (issue #69): the
-// three TXT rows in the union (two `_ans` + one `_ans-badge`) now
-// carry the v-prefixed ANSName version segment (`version=v1.2.3`)
-// instead of the bare semver. The slice ORDER and the 7-record SHAPE
-// are unchanged; only those three TXT values move the hash. A future
-// drift that is NOT a deliberate wire-value change is a regression:
-// investigate before touching this constant.
+// JCS preserves the order of records in the combined discovery profiles.
 func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
-	const wantSHA256Hex = "2f7b7aefc0032e0900ae446595c503b853c45738e8ae717c3b2ba74c3edf3286"
+	const wantSHA256Hex = "6399fff0705b48f3b0d7be580bb25f2950b67adbd5359088e1269b1ce225a141"
 
 	svc := newComputeOnlyService(t)
 	reg := mustReg(t, "agent.example.com", "1.2.3",
@@ -448,8 +423,7 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	//   4. <fqdn>               SVCB (a2a)        Required=false (TXT also resolved)
 	//   5. <fqdn>               SVCB (mcp)        Required=false
 	//   6. _ans-badge.<fqdn>    TXT (badge)       Required=true
-	//   7. _443._tcp.<fqdn>     TLSA              Required=false
-	require.Len(t, records, 7, "union case must emit exactly 7 records")
+	require.Len(t, records, 6)
 	assert.Equal(t, "_ans.agent.example.com", records[0].Name)
 	assert.Equal(t, domain.DNSRecordTXT, records[0].Type)
 	assert.Equal(t, "_ans.agent.example.com", records[1].Name)
@@ -461,8 +435,7 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	assert.Equal(t, "agent.example.com", records[4].Name)
 	assert.Equal(t, domain.DNSRecordSVCB, records[4].Type)
 	assert.Equal(t, "_ans-badge.agent.example.com", records[5].Name)
-	assert.Equal(t, "_443._tcp.agent.example.com", records[6].Name)
-	assert.Equal(t, domain.DNSRecordTLSA, records[6].Type)
+	assert.Equal(t, "v=ans-badge1; version=v1.2.3; url=https://tl.example.org/v1/agents/test-agent-id", records[5].Value)
 
 	// The two SVCB rows carry the draft-02 keyNNNNN params at the
 	// service-composition layer: cap (key65400) + bap (key65402) + the
@@ -475,8 +448,7 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	assert.Contains(t, records[4].Value, "key65402=mcp")
 	assert.Contains(t, records[4].Value, "key65409=mcp.json")
 
-	// SHA-256 over JCS-canonical bytes — pins the exact wire bytes
-	// the V2 TL leaf will canonicalize.
+	// Pin both the values and their order in the DNS instructions.
 	jsonBytes, err := json.Marshal(records)
 	require.NoError(t, err)
 	canonical, err := anscrypto.Canonicalize(jsonBytes)
@@ -484,14 +456,17 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	sum := sha256.Sum256(canonical)
 	gotHex := hex.EncodeToString(sum[:])
 	assert.Equal(t, wantSHA256Hex, gotHex,
-		"V2 union canonical-bytes SHA-256 drifted; investigate before changing the constant")
+		"combined DNS profile bytes changed")
 }
 
 // TestNewDefaultProfileRegistry pins the default-wiring contract:
 // returns a registry containing both ANS-family styles in TXT-then-SVCB
 // insertion order. The order is the V2 canonical-bytes input.
 func TestNewDefaultProfileRegistry(t *testing.T) {
-	r, err := service.NewDefaultProfileRegistry("")
+	_, err := service.NewDefaultProfileRegistry("")
+	require.Error(t, err)
+
+	r, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	require.NoError(t, err)
 
 	got := r.IDs()
@@ -584,4 +559,46 @@ func TestComputeRequiredDNSRecords_RegistryGetMissDoesNotPanic(t *testing.T) {
 	// since the walker has nothing to emit. No panic.
 	records := svc.ComputeRequiredDNSRecords(reg)
 	assert.Empty(t, records)
+}
+
+func TestRevokeProtectsSharedDNSValues(t *testing.T) {
+	for _, status := range []domain.RegistrationStatus{domain.StatusPendingDNS, domain.StatusActive, domain.StatusDeprecated} {
+		t.Run(status.String(), func(t *testing.T) {
+			fx := newRegFixture(t)
+			ctx := t.Context()
+			fx.req.DiscoveryProfiles = []domain.DiscoveryProfile{domain.DiscoveryProfileANSDNSAID, domain.DiscoveryProfileANSTXT}
+			id := registerAndActivate(t, fx, fx.svc)
+			sibling := pendingVersionless(t, fx)
+			if status.IsActivated() {
+				_, err := fx.svc.VerifyDNS(ctx, sibling)
+				require.NoError(t, err)
+			}
+			if status == domain.StatusDeprecated {
+				reg, err := fx.agents.FindByAgentID(ctx, sibling)
+				require.NoError(t, err)
+				require.NoError(t, reg.Deprecate(id, time.Now()))
+				require.NoError(t, fx.agents.Save(ctx, reg))
+			}
+			in := service.RevokeInput{Reason: domain.RevocationSuperseded}
+			for range 2 {
+				res, err := fx.svc.Revoke(ctx, id, in)
+				require.NoError(t, err)
+				require.Len(t, res.DNSRecordsToRemove, 2)
+				for _, r := range res.DNSRecordsToRemove {
+					require.Equal(t, domain.DNSRecordTXT, r.Type)
+					require.Contains(t, r.Value, "version=v1.0.0;")
+					if r.Purpose == domain.PurposeBadge {
+						require.Contains(t, r.Value, "/v1/agents/"+id)
+					}
+				}
+			}
+			last, err := fx.svc.Revoke(ctx, sibling, in)
+			require.NoError(t, err)
+			require.Len(t, last.DNSRecordsToRemove, 4)
+			for _, r := range last.DNSRecordsToRemove {
+				require.NotEqual(t, domain.DNSRecordTLSA, r.Type)
+				require.NotContains(t, r.Value, "version=")
+			}
+		})
+	}
 }

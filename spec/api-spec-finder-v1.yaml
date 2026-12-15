@@ -672,7 +672,7 @@ components:
             type: string
         version:
           type: string
-          description: Version of the artifact (ARDS §4.2). The agent's semver.
+          description: Bare semantic version. Omitted for versionless registrations.
           example: 1.0.0
         updatedAt:
           type: string

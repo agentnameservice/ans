@@ -83,11 +83,12 @@ type AgentStore interface {
 	Delete(ctx context.Context, id int64) error
 }
 
-// CertificateStore persists identity certificates and CSRs issued by the
-// system's private CA. BYOC server certificates are handled by
-// ByocCertificateStore.
+// CertificateStore persists identity credentials and CSR history for both roles.
 type CertificateStore interface {
-	// SaveIdentityCertificate persists a newly issued identity certificate.
+	// IdentityKeyShared returns a conflict for keys authorized to a different owner.
+	IdentityKeyShared(ctx context.Context, agentID, ownerID, publicKeyHash string) (bool, error)
+	LeafInUseElsewhere(ctx context.Context, certificateID int64, fingerprint string) (bool, error)
+
 	SaveIdentityCertificate(
 		ctx context.Context,
 		agentID string,
@@ -158,10 +159,10 @@ type RevocationStore interface {
 	FindByAgentID(ctx context.Context, agentID string) (*domain.AgentRevocation, error)
 }
 
-// ByocCertificateStore persists operator-provided server certificates.
-// Unlike identity certs, BYOC certs are never issued by us — we only
-// validate and store them.
+// ByocCertificateStore holds issued and owner-supplied server certificates.
 type ByocCertificateStore interface {
+	BindingStatus(ctx context.Context, agentID, fingerprint string) (domain.CertificateStatus, error)
+	Retire(ctx context.Context, agentID, fingerprint string, at time.Time) error
 	Save(ctx context.Context, agentID string, cert *domain.ByocServerCertificate) error
 	FindByAgentID(ctx context.Context, agentID string) ([]*domain.ByocServerCertificate, error)
 	FindLatestValidByAgentID(ctx context.Context, agentID string) (*domain.ByocServerCertificate, error)
@@ -219,7 +220,7 @@ type FeedQuery struct {
 // adapter implements it; the events service depends on it.
 type FeedReader interface {
 	// ReadFeed returns delivered, logged outbox rows within the
-	// retention window, ordered by outbox id ascending, starting after
+	// retention window in publication order, starting after
 	// the cursor (or the oldest retained row when the cursor is empty
 	// or unknown). It returns at most q.Limit rows.
 	ReadFeed(ctx context.Context, q FeedQuery) ([]FeedRow, error)

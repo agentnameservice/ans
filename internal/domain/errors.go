@@ -16,6 +16,8 @@ var (
 	ErrUnauthorized = errors.New("unauthorized")
 	ErrCertificate  = errors.New("certificate")
 	ErrInternal     = errors.New("internal")
+	// ErrActivationRejected means the TL rejected this attempt before sealing.
+	ErrActivationRejected = errors.New("activation rejected without sealing")
 	// ErrUnavailable marks a transient upstream failure: the request
 	// was valid but a dependency (the TL, the vlei-verifier) could
 	// not confirm it. Maps to 503; the operation is retryable and no
@@ -27,6 +29,7 @@ var (
 // It wraps a sentinel error for type-based classification and
 // carries a machine-readable code and human-readable message.
 type Error struct {
+	Details    map[string]string
 	RetryAfter string // Optional upstream retry hint, emitted only as an HTTP header.
 	// Code is a machine-readable error code (e.g., "INVALID_ANS_NAME").
 	Code string

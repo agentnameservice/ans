@@ -12,44 +12,9 @@ import (
 	"github.com/agentnameservice/ans/internal/finder/project"
 )
 
-// Apply writes a page of projected entries into the index inside one
-// transaction and returns a report of conditions the caller should log
-// (it has the logger; the store does not).
-//
-// Semantics by lifecycle:
-//
-//   - ACTIVE: an event's projected entries are the COMPLETE row set for
-//     its ansName at that log position. Entries are grouped by
-//     (ansName, logId) — one group per event — and each group REPLACES
-//     every row for that ansName: all prior rows are deleted (FTS and
-//     side rows cleared per rowid) and the group is inserted. This is
-//     what keeps a stale endpoint (a (type,url) that changed or was
-//     dropped between versions) from lingering ACTIVE and discoverable
-//     forever; the old upsert-by-(ans_name,type,url) could only ever add.
-//     An event that projects ZERO entries (e.g. a renewal whose endpoints
-//     all failed projection) forms no group, so the replace does NOT run
-//     and the prior rows survive — deliberately keep-last-known-good
-//     rather than blanking an agent on a transient projection miss. A
-//     real revoke uses the REVOKED path, not an empty Active set.
-//
-//   - REVOKED/DEPRECATED: a tombstone suppresses every ACTIVE row for its
-//     ansName whose created_at is no newer than the tombstone's.
-//
-// Replay safety: an ACTIVE group is skipped (not applied) when a row for
-// its ansName already carries a non-ACTIVE lifecycle with created_at at
-// or after the group's created_at. Without this, a re-delivered (or
-// re-fetched) older REGISTERED event would re-surface an agent a newer
-// REVOKED already tombstoned. This assumes the feed delivers events in
-// log order (REGISTERED before its later REVOKED), which is the feed's
-// contract: a tombstone leaves a suppressed row to guard against a
-// subsequent older Active replay. It is NOT a marker for the
-// tombstone-first case — a REVOKED applied to an index with no prior row
-// for the ansName persists nothing, so a later (older) REGISTERED would
-// still index the agent. That ordering cannot arise from the in-order
-// feed and is not defended against here (no marker rows are inserted).
-//
-// The whole page commits atomically: a crash mid-page leaves the index at
-// the prior cursor and the page replays cleanly.
+// Apply commits one feed page atomically. An active projection replaces
+// the endpoint set for a name. Revocation and deprecation permanently
+// suppress only the matching registration, even across a cursor replay.
 func (s *Store) Apply(ctx context.Context, entries []project.ProjectedEntry) (index.ApplyReport, error) {
 	var report index.ApplyReport
 	if len(entries) == 0 {
@@ -74,12 +39,12 @@ func (s *Store) Apply(ctx context.Context, entries []project.ProjectedEntry) (in
 			}
 		case project.LifecycleRevoked, project.LifecycleDeprecated:
 			pe := grp.entries[0]
-			noOp, err := applyTombstone(ctx, tx, pe)
+			backdated, err := applyTombstone(ctx, tx, pe)
 			if err != nil {
 				return index.ApplyReport{}, err
 			}
-			if noOp {
-				report.TombstoneNoOps = append(report.TombstoneNoOps, index.TombstoneNoOp{
+			if backdated {
+				report.BackdatedTombstones = append(report.BackdatedTombstones, index.BackdatedTombstone{
 					AnsName:   pe.AnsName,
 					LogID:     pe.LogID,
 					CreatedAt: pe.CreatedAt,
@@ -106,8 +71,6 @@ func (s *Store) Apply(ctx context.Context, entries []project.ProjectedEntry) (in
 type eventGroup struct {
 	ansName   string
 	lifecycle project.Lifecycle
-	logID     string
-	createdAt string
 	entries   []project.ProjectedEntry
 }
 
@@ -129,29 +92,24 @@ func groupByEvent(entries []project.ProjectedEntry) []eventGroup {
 		groups = append(groups, eventGroup{
 			ansName:   pe.AnsName,
 			lifecycle: pe.Lifecycle,
-			logID:     pe.LogID,
-			createdAt: pe.CreatedAt,
 			entries:   []project.ProjectedEntry{pe},
 		})
 	}
 	return groups
 }
 
-// replaceActiveSet makes the group's entries the complete row set for its
-// ansName: it deletes every existing row for the ansName, then inserts
-// the group. The replace is skipped when a newer-or-equal tombstone
-// already covers the ansName (replay safety — see Apply).
+// A new holder of a versionless name can have the same timestamp as
+// the previous holder's revocation. Only their registration IDs differ.
 func replaceActiveSet(ctx context.Context, tx *sqlx.Tx, grp eventGroup) error {
-	superseded, err := tombstonedAtOrAfter(ctx, tx, grp.ansName, grp.createdAt)
-	if err != nil {
-		return err
+	var suppressed bool
+	if err := tx.GetContext(ctx, &suppressed,
+		`SELECT EXISTS(SELECT 1 FROM finder_tombstones WHERE agent_id = ? AND ans_name = ?)`,
+		grp.entries[0].AgentID, grp.ansName); err != nil {
+		return fmt.Errorf("sqlitefinder: check registration tombstone: %w", err)
 	}
-	if superseded {
-		// A tombstone at or after this event's time already covers the
-		// ansName; re-applying the Active set would un-revoke it.
+	if suppressed {
 		return nil
 	}
-
 	if err := deleteAllForAnsName(ctx, tx, grp.ansName); err != nil {
 		return err
 	}
@@ -190,28 +148,14 @@ func dedupByTypeURL(entries []project.ProjectedEntry) []project.ProjectedEntry {
 	return out
 }
 
-// tombstonedAtOrAfter reports whether any row for the ansName carries a
-// non-ACTIVE lifecycle with created_at >= the given time — i.e. a
-// revoke/deprecate that an Active replay must not override.
-func tombstonedAtOrAfter(ctx context.Context, tx *sqlx.Tx, ansName, createdAt string) (bool, error) {
-	var n int
-	if err := tx.GetContext(ctx, &n, `
-        SELECT COUNT(*) FROM finder_entries
-         WHERE ans_name = ? AND lifecycle <> 'ACTIVE' AND created_at >= ?`,
-		ansName, createdAt); err != nil {
-		return false, fmt.Errorf("sqlitefinder: check existing tombstone: %w", err)
-	}
-	return n > 0, nil
-}
-
 // deleteAllForAnsName removes every row for an ansName along with each
 // row's FTS and side-table rows. Used by the Active replace path so a
 // renewal that drops or changes an endpoint does not leave the old row
 // behind.
 func deleteAllForAnsName(ctx context.Context, tx *sqlx.Tx, ansName string) error {
-	rowids, err := rowidsForAnsName(ctx, tx, ansName)
-	if err != nil {
-		return err
+	var rowids []int64
+	if err := tx.SelectContext(ctx, &rowids, `SELECT id FROM finder_entries WHERE ans_name = ?`, ansName); err != nil {
+		return fmt.Errorf("sqlitefinder: select rowids: %w", err)
 	}
 	for _, rowid := range rowids {
 		if err := clearSideAndFTS(ctx, tx, rowid); err != nil {
@@ -265,100 +209,35 @@ func insertActiveRow(ctx context.Context, tx *sqlx.Tx, pe project.ProjectedEntry
 	return insertFTS(ctx, tx, rowid, pe.Entry, publisher)
 }
 
-// applyTombstone suppresses every ACTIVE row for the tombstone's ansName
-// whose created_at is no newer than the tombstone's (an out-of-order
-// replay of an old revoke must not bury a newer registration).
-// Suppression flips lifecycle, blanks the searchable display fields,
-// clears side-tables and the FTS row, and records the tombstone's
-// log_id/created_at.
-//
-// It returns noOp=true when it suppressed ZERO rows while ACTIVE rows for
-// the ansName still exist — the revoke landed but did nothing, most likely
-// because a producer clock step-back made the revoke's created_at older
-// than the registration it should suppress. That agent stays
-// discoverable, so the caller must surface it.
+// A clock step-back warrants a warning but cannot undo revocation.
 func applyTombstone(ctx context.Context, tx *sqlx.Tx, pe project.ProjectedEntry) (bool, error) {
-	rowids, err := suppressibleRowids(ctx, tx, pe.AnsName, pe.CreatedAt)
-	if err != nil {
-		return false, err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO finder_tombstones(agent_id, ans_name)
+		VALUES(?, ?) ON CONFLICT DO NOTHING`, pe.AgentID, pe.AnsName); err != nil {
+		return false, fmt.Errorf("sqlitefinder: record registration tombstone: %w", err)
 	}
-	for _, rowid := range rowids {
-		if err := clearSideAndFTS(ctx, tx, rowid); err != nil {
+	var rows []struct {
+		ID        int64  `db:"id"`
+		CreatedAt string `db:"created_at"`
+	}
+	if err := tx.SelectContext(ctx, &rows, `SELECT id, created_at FROM finder_entries
+		WHERE ans_name = ? AND agent_id = ? AND lifecycle = 'ACTIVE'`, pe.AnsName, pe.AgentID); err != nil {
+		return false, fmt.Errorf("sqlitefinder: find registration entries: %w", err)
+	}
+	var backdated bool
+	for _, row := range rows {
+		backdated = backdated || row.CreatedAt > pe.CreatedAt
+		if err := clearSideAndFTS(ctx, tx, row.ID); err != nil {
 			return false, err
 		}
 	}
-	res, err := tx.ExecContext(ctx, `
-        UPDATE finder_entries
-           SET lifecycle = ?, log_id = ?, created_at = ?,
-               display_name = '', description = ''
-         WHERE ans_name = ? AND lifecycle = 'ACTIVE' AND created_at <= ?`,
-		string(pe.Lifecycle), pe.LogID, pe.CreatedAt, pe.AnsName, pe.CreatedAt,
-	)
+	_, err := tx.ExecContext(ctx, `UPDATE finder_entries
+		SET lifecycle = ?, log_id = ?, created_at = ?, display_name = '', description = ''
+		WHERE ans_name = ? AND agent_id = ? AND lifecycle = 'ACTIVE'`,
+		string(pe.Lifecycle), pe.LogID, pe.CreatedAt, pe.AnsName, pe.AgentID)
 	if err != nil {
 		return false, fmt.Errorf("sqlitefinder: apply tombstone: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("sqlitefinder: tombstone rows affected: %w", err)
-	}
-	if affected > 0 {
-		return false, nil
-	}
-	// Suppressed nothing — flag it only if the agent is still active.
-	stillActive, err := hasActiveRows(ctx, tx, pe.AnsName)
-	if err != nil {
-		return false, err
-	}
-	return stillActive, nil
-}
-
-// hasActiveRows reports whether any ACTIVE row remains for an ansName.
-func hasActiveRows(ctx context.Context, tx *sqlx.Tx, ansName string) (bool, error) {
-	var n int
-	if err := tx.GetContext(ctx, &n,
-		`SELECT COUNT(*) FROM finder_entries WHERE ans_name = ? AND lifecycle = 'ACTIVE'`,
-		ansName); err != nil {
-		return false, fmt.Errorf("sqlitefinder: count active rows: %w", err)
-	}
-	return n > 0, nil
-}
-
-// suppressibleRowids lists the ACTIVE rows for an ansName that a tombstone
-// with the given created_at would suppress, so their FTS and side-table
-// rows can be cleared before the UPDATE rewrites them.
-func suppressibleRowids(ctx context.Context, tx *sqlx.Tx, ansName, createdAt string) ([]int64, error) {
-	return scanRowids(ctx, tx, `
-        SELECT id FROM finder_entries
-         WHERE ans_name = ? AND lifecycle = 'ACTIVE' AND created_at <= ?`,
-		ansName, createdAt)
-}
-
-// rowidsForAnsName lists every row id for an ansName regardless of
-// lifecycle (used by the Active replace path).
-func rowidsForAnsName(ctx context.Context, tx *sqlx.Tx, ansName string) ([]int64, error) {
-	return scanRowids(ctx, tx, `SELECT id FROM finder_entries WHERE ans_name = ?`, ansName)
-}
-
-// scanRowids runs a query selecting a single id column and collects the
-// results.
-func scanRowids(ctx context.Context, tx *sqlx.Tx, query string, args ...any) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("sqlitefinder: select rowids: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("sqlitefinder: scan rowid: %w", err)
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlitefinder: iterate rowids: %w", err)
-	}
-	return ids, nil
+	return backdated, nil
 }
 
 // clearSideAndFTS removes a row's FTS entry and its side-table rows

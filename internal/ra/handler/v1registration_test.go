@@ -98,11 +98,7 @@ func TestV1Register_HappyPath(t *testing.T) {
 	if resp.AnsName != "ans://v1.0.0.agent.example.com" {
 		t.Errorf("ansName: got %q", resp.AnsName)
 	}
-	// Register-time 202 intentionally has NO `dnsRecords[]` —
-	// production DNS records (TRUST/BADGE/DISCOVERY/TLSA) only
-	// materialize after verify-acme issues the certs. The
-	// operator's DNS action at this stage is the ACME challenge,
-	// surfaced in `challenges[]`.
+	// Publish the ACME challenge before installing discovery records.
 	if len(resp.DNSRecords) != 0 {
 		t.Errorf("dnsRecords should be empty before verify-acme, got %d entries", len(resp.DNSRecords))
 	}
@@ -356,35 +352,60 @@ func TestV1Register_NoTLEmitAtRegistration(t *testing.T) {
 	}
 }
 
-// TestV2Register_StampsV2SchemaOnOutbox is the counterpart: POSTing
-// to /v2/ans/agents must keep stamping `schema_version = "V2"` on
-// the outbox. Pairs with the V1 test above so the dual-lane contract
-// is enforced end-to-end.
-func TestV2Register_StampsV2SchemaOnOutbox(t *testing.T) {
-	t.Parallel()
+func TestV2RegistrationNameForms(t *testing.T) {
 	fx := newHandlerFixture(t)
-	agentID := fx.registerAgent(t, "alice", "v2agent.example.com", "1.0.0")
-
-	rows, err := fx.outbox.Ready(context.Background(), 100)
-	if err != nil {
-		t.Fatalf("claim outbox: %v", err)
+	host := "agent.example.com"
+	input := map[string]any{"agentDisplayName": "Test", "agentHost": host, "endpoints": []map[string]string{{"protocol": "MCP", "agentUrl": "https://" + host + "/mcp"}}, "serverCsrPEM": newTestServerCSR(t, host)}
+	post := func() (int, string) {
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := fx.request(t, "POST", "/v2/ans/agents", bytes.NewReader(body), fx.asOwner("alice"))
+		return rec.Code, rec.Body.String()
 	}
-	for _, row := range rows {
-		if row.AgentID != agentID {
-			continue
+	for _, invalid := range []any{nil, "", "01.0.0", "v1.0.0", 0} {
+		input["version"] = invalid
+		if code, body := post(); code != 422 {
+			t.Fatalf("invalid version %v accepted: %d %s", invalid, code, body)
 		}
-		if row.SchemaVersion != "V2" {
-			t.Errorf("V2 register stamped schema_version=%q, want V2", row.SchemaVersion)
+	}
+	delete(input, "version")
+	code, body := post()
+	if code != 202 {
+		t.Fatalf("versionless registration: %d %s", code, body)
+	}
+	var reg struct {
+		AgentID string `json:"agentId"`
+		AnsName string `json:"ansName"`
+	}
+	if err := json.Unmarshal([]byte(body), &reg); err != nil || reg.AnsName != "ans://"+host {
+		t.Fatalf("unexpected response %s", body)
+	}
+	base := "/v2/ans/agents/" + reg.AgentID
+	for _, step := range []string{"/verify-acme", "/verify-dns"} {
+		rec := fx.request(t, "POST", base+step, nil, fx.asOwner("alice"))
+		if rec.Code != 202 {
+			t.Fatalf("%s: %s", step, rec.Body.String())
 		}
-		if row.EventType != "AGENT_REGISTRATION" {
-			t.Errorf("V2 register event_type=%q, want AGENT_REGISTRATION", row.EventType)
-		}
+	}
+	rec := fx.request(t, "GET", base, nil, fx.asOwner("alice"))
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"version":`) {
+		t.Fatalf("unexpected details: %s", rec.Body.String())
+	}
+	sealed := fx.sealer.sealed()
+	if len(sealed) != 1 || sealed[0].SchemaVersion != "V3" || bytes.Contains(sealed[0].InnerCanonical, []byte(`"version":`)) {
+		t.Fatalf("bad versionless activation: %+v", sealed)
+	}
+	if code, body = post(); code != 409 || !strings.Contains(body, "ANS_NAME_TAKEN") {
+		t.Fatalf("duplicate: %d %s", code, body)
+	}
+	input["version"] = "0.0.0"
+	if code, body = post(); code != 202 || !strings.Contains(body, "ans://v0.0.0."+host) {
+		t.Fatalf("v0.0.0 coexistence: %d %s", code, body)
 	}
 }
 
-// TestV1Detail_NotOwnedReturns404 confirms the V1 detail route
-// inherits the V2 hide-existence behavior — a caller who doesn't
-// own the agent gets a 404, not a 403. Prevents enumeration.
 func TestV1Detail_NotOwnedReturns404(t *testing.T) {
 	t.Parallel()
 	fx := newHandlerFixture(t)

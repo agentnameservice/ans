@@ -39,17 +39,19 @@ type AgentRegistration struct {
 	// ID is the database primary key (zero for unsaved registrations).
 	ID int64 `json:"id,omitempty"`
 
-	// AgentID is the immutable UUID that persists across versions.
+	// AgentID is the immutable UUID of this registration.
 	AgentID string `json:"agentId"`
 
 	// OwnerID identifies the authenticated user who owns this registration.
 	OwnerID string `json:"ownerId"`
 
-	// AnsName is the versioned agent name (ans://v1.0.0.agent.example.com).
+	// AnsName is the assigned name, with or without a version.
 	AnsName AnsName `json:"ansName"`
 
 	// Status is the current lifecycle state.
-	Status RegistrationStatus `json:"status"`
+	Status             RegistrationStatus `json:"status"`
+	CancelledForHost   bool               `json:"-"`
+	CancellationReason RevocationReason   `json:"-"`
 
 	// Details holds display name, description, and timestamps.
 	Details RegistrationDetails `json:"details"`
@@ -173,19 +175,12 @@ func NewRegistration(
 	return reg, nil
 }
 
-// SubmitIdentityCSR replaces the registration's pending identity CSR
-// with a new one. Requires status == ACTIVE — per the reference RA's
-// `CertificateOperationsHandler.submitAgentIdentityCsr`:
-// "Agent must be ACTIVE to submit identity CSR". The caller is
-// expected to have validated the CSR PEM before calling this.
-//
-// Returns the new CSR so the caller can persist it both on the
-// aggregate (via Save) and in the csrs table (for historical lookup).
+// SubmitIdentityCSR requests the first or a replacement caller credential.
 func (r *AgentRegistration) SubmitIdentityCSR(csrID, csrPEM string, now time.Time) (*AgentCSR, error) {
-	if r.Status != StatusActive {
+	if !r.Status.IsActivated() {
 		return nil, NewInvalidStateError(
 			"AGENT_NOT_ACTIVE",
-			fmt.Sprintf("Agent must be ACTIVE to submit identity CSR. Current status: %s", r.Status),
+			fmt.Sprintf("Agent must be activated to submit an identity CSR. Current status: %s", r.Status),
 		)
 	}
 	csr := NewIdentityCSR(csrID, csrPEM, now)
@@ -222,8 +217,7 @@ func (r *AgentRegistration) Activate(now time.Time) error {
 // AdvanceToPendingDNS transitions from PENDING_VALIDATION to PENDING_DNS,
 // which is the state the registration enters once domain-control
 // validation (ACME) succeeds AND the certificate order completed —
-// the DNS records the operator must configure (notably TLSA) can only
-// be computed once the server certificate exists.
+// the owner can now publish the production DNS records.
 //
 // The agent lifecycle enum stays exactly as the V2 spec's
 // `AgentLifecycleStatus` defines it. Certificate issuance in flight is
@@ -309,14 +303,8 @@ func (r *AgentRegistration) Cancel(now time.Time) error {
 	return nil
 }
 
-// CancelForHostConflict cancels a still-pending registration because a
-// different owner won exclusive control of the FQDN (one-host-one-owner).
-// Unlike Cancel, it raises no event: a pre-activation registration was
-// never sealed in the Transparency Log, so its cancellation carries no TL
-// event (ANS-1 §4.4). Only PENDING registrations are cancellable; any
-// non-pending status (including an already-cancelled one) returns
-// CANNOT_CANCEL. The sole caller (cancelConflictingPendings) pre-filters
-// on IsPending(), so it never invokes this twice on the same row.
+// CancelForHostConflict remembers why future verification attempts must fail,
+// even after the winning registration has itself been revoked.
 func (r *AgentRegistration) CancelForHostConflict() error {
 	if !r.Status.IsPending() {
 		return NewInvalidStateError(
@@ -325,6 +313,8 @@ func (r *AgentRegistration) CancelForHostConflict() error {
 		)
 	}
 	r.Status = StatusRevoked
+	r.CancelledForHost = true
+	r.CancellationReason = RevocationCessationOfOperation
 	return nil
 }
 
@@ -357,7 +347,7 @@ func (r *AgentRegistration) AllowsSupersede(newVersion SimplifiedSemVer) bool {
 	if r.Status != StatusActive {
 		return false
 	}
-	return newVersion.GreaterThan(r.AnsName.Version())
+	return r.AnsName.HasVersion() && newVersion.GreaterThan(r.AnsName.Version())
 }
 
 // FQDN returns the lowercase FQDN from the ANS name.

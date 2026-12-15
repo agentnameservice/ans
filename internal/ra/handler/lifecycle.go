@@ -1,9 +1,9 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -114,6 +114,7 @@ func (h *LifecycleHandler) Detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	details := mapAgentDetails(res, r, h.svc)
+	details.DomainValidation = res.DomainValidation
 	if h.identities != nil {
 		linked, lerr := h.identities.LinkedIdentitiesForAgent(r.Context(), agentID)
 		if lerr != nil {
@@ -164,38 +165,41 @@ func (h *LifecycleHandler) GetServerCerts(w http.ResponseWriter, r *http.Request
 
 // ----- POST /v2/ans/agents/{agentId}/certificates/identity -----
 
-// SubmitIdentityCSR handles POST .../certificates/identity. Body is
-// a `CsrSubmissionRequest` (V2 §1362) with a single `csrPEM` field.
-// Returns 202 with `{csrId, message}` per `CsrSubmissionResponse`.
-//
-// The service signs the replacement immediately, then commits the certificate
-// and signed AGENT_RENEWED outbox event together.
-func (h *LifecycleHandler) SubmitIdentityCSR(w http.ResponseWriter, r *http.Request) {
-	h.submitCSR(w, r, h.svc.SubmitIdentityCSR, "Identity CSR accepted for processing")
-}
-
-// ----- POST /v2/ans/agents/{agentId}/certificates/server -----
-
-// SubmitServerCSR handles POST .../certificates/server. Body is a
-// `CsrSubmissionRequest`; returns 202 `CsrSubmissionResponse`.
-// Matches `CertificateOperationsHandler.submitAgentServerCsr`.
-func (h *LifecycleHandler) SubmitServerCSR(w http.ResponseWriter, r *http.Request) {
-	h.submitCSR(w, r, h.svc.SubmitServerCSR, "Server CSR accepted for processing")
-}
-
-// submitCSR is the shared body of the two CSR-submission handlers.
-// Both paths accept the same CsrSubmissionRequest shape and emit the
-// same CsrSubmissionResponse; the only difference is which service
-// method handles the work. Extracting a helper keeps the two public
-// handlers to 1 line each (matching the reference delegate's
-// `operations.submitAgentXCsrByAgentId` forwarding).
-func (h *LifecycleHandler) submitCSR(
-	w http.ResponseWriter, r *http.Request,
-	submit func(ctx context.Context, agentID, csrPEM string) (string, error),
-	okMessage string,
-) {
+// SubmitIdentityCertificate accepts one private issuance request or one imported leaf.
+func (h *LifecycleHandler) SubmitIdentityCertificate(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	// 32 KiB is well above the typical CSR size (~1-2 KiB for P-256).
+	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+	var req struct {
+		CSR   string `json:"csrPEM"`
+		Leaf  string `json:"identityCertificatePEM"`
+		Chain string `json:"identityCertificateChainPEM"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeError(w, domain.NewValidationError("BAD_JSON", "invalid JSON body: "+err.Error()))
+		return
+	}
+	if (req.CSR == "") == (req.Leaf == "") || req.Leaf == "" && req.Chain != "" {
+		h.writeError(w, domain.NewValidationError("INVALID_IDENTITY_CERT_INPUT", "supply exactly one of csrPEM or identityCertificatePEM and a chain only with a leaf"))
+		return
+	}
+	if req.Leaf != "" {
+		fp, err := h.svc.ImportIdentityCertificate(r.Context(), agentID, req.Leaf, req.Chain)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusAccepted, map[string]string{"fingerprint": fp})
+		return
+	}
+	id, err := h.svc.SubmitIdentityCSR(r.Context(), agentID, req.CSR)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{CsrID: id, Message: "Identity CSR accepted for processing"})
+}
+
+func (h *LifecycleHandler) SubmitServerCSR(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 	var req csrSubmissionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -206,15 +210,23 @@ func (h *LifecycleHandler) submitCSR(
 		h.writeError(w, domain.NewValidationError("MISSING_CSR_PEM", "csrPEM is required"))
 		return
 	}
-	csrID, err := submit(r.Context(), agentID, req.CsrPEM)
+	id, err := h.svc.SubmitServerCSR(r.Context(), chi.URLParam(r, "agentId"), req.CsrPEM)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{
-		CsrID:   csrID,
-		Message: okMessage,
-	})
+	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{CsrID: id, Message: "Server CSR accepted for processing"})
+}
+
+func (h *LifecycleHandler) RetireCertificate(role domain.CertificateType) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := h.svc.RetireCertificate(r.Context(), chi.URLParam(r, "agentId"), role, chi.URLParam(r, "fingerprint"))
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}
 }
 
 // ----- GET /v2/ans/agents/{agentId}/csrs/{csrId}/status -----
@@ -311,16 +323,58 @@ func (h *LifecycleHandler) VerifyRenewalACME(w http.ResponseWriter, r *http.Requ
 	WriteJSON(w, status, mapRenewalVerification(agentID, res))
 }
 
-// ----- POST /v2/ans/agents/{agentId}/verify-acme -----
+// StartDomainValidation provides a challenge without starting an issuance order.
+func (h *LifecycleHandler) StartDomainValidation(w http.ResponseWriter, r *http.Request) {
+	id, ok := identityFromRequest(r)
+	if !ok {
+		h.writeError(w, domain.NewUnauthorizedError("NO_IDENTITY", "authentication required"))
+		return
+	}
+	var req struct {
+		Domain string               `json:"domain"`
+		Method domain.ChallengeType `json:"method"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && err != io.EOF {
+		h.writeError(w, domain.NewValidationError("BAD_JSON", "invalid domain validation request"))
+		return
+	}
+	v, err := h.svc.StartDomainValidation(r.Context(), id.Subject, chi.URLParam(r, "agentId"), req.Domain, req.Method)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusAccepted, struct {
+		ValidationID string       `json:"validationId"`
+		Domain       string       `json:"domain"`
+		Challenge    challengeDTO `json:"challenge"`
+	}{v.ID, v.Domain, mapChallenge(v.Challenge, v.Domain, v.ExpiresAt)})
+}
 
-// VerifyACME handles POST .../verify-acme. No request body. Always
-// 202: domain validation succeeded and certificates are either issued
-// (status PENDING_DNS, phase DNS_PROVISIONING) or still being
-// finalized by an asynchronous issuer (status PENDING_VALIDATION,
-// phase CERTIFICATE_ISSUANCE — the caller re-POSTs to re-drive).
+// VerifyACME completes either a standalone challenge or the registration order.
 func (h *LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	res, err := h.svc.VerifyACME(r.Context(), agentID, service.VerifyInput{})
+	var req struct {
+		ValidationID string `json:"validationId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != io.EOF {
+		if err != nil || req.ValidationID == "" {
+			h.writeError(w, domain.NewValidationError("INVALID_VALIDATION", "expected a validationId or no body"))
+			return
+		}
+		id, ok := identityFromRequest(r)
+		if !ok {
+			h.writeError(w, domain.NewUnauthorizedError("NO_IDENTITY", "authentication required"))
+			return
+		}
+		proof, err := h.svc.CompleteDomainValidation(r.Context(), id.Subject, agentID, req.ValidationID)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, proof)
+		return
+	}
+	res, err := h.svc.VerifyACME(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -341,7 +395,7 @@ func (h *LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 // VerifyDNS handles POST .../verify-dns.
 func (h *LifecycleHandler) VerifyDNS(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	res, err := h.svc.VerifyDNS(r.Context(), agentID, service.VerifyInput{})
+	res, err := h.svc.VerifyDNS(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return

@@ -109,7 +109,10 @@ func SignDetachedJWS(
 	if err := checkAlgMatchesKey(header.Alg, pub); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrJWSEncode, err)
 	}
-	header.Kid = keyID
+	// A TL enrollment can name the same managed key with a per-run kid.
+	if header.Kid == "" {
+		header.Kid = keyID
+	}
 
 	canonicalPayload, err := Canonicalize(payload)
 	if err != nil {

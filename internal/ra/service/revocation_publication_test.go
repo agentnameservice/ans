@@ -25,7 +25,7 @@ func TestRevokeCancelsPendingRenewalAndPoisonedPublication(t *testing.T) {
 			if _, err := fx.outboxStore.Enqueue(ctx, "AGENT_RENEWED", id, lane, []byte(`{}`), time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)
 			}
-			result, err := fx.svc.Revoke(ctx, id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation, SchemaVersion: lane})
+			result, err := fx.svc.Revoke(ctx, id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -33,7 +33,7 @@ func TestRevokeCancelsPendingRenewalAndPoisonedPublication(t *testing.T) {
 				t.Fatal("registration not revoked")
 			}
 			rows, err := fx.outboxStore.Ready(ctx, 100)
-			if err != nil || len(rows) != 1 || rows[0].EventType != "AGENT_REVOKED" || rows[0].SchemaVersion != lane {
+			if err != nil || len(rows) != 1 || rows[0].EventType != "AGENT_REVOKED" || rows[0].SchemaVersion != "V3" {
 				t.Fatalf("revocation not ready: %+v, %v", rows, err)
 			}
 			renewal, err := fx.renewals.FindByAgentID(ctx, id)
@@ -50,7 +50,7 @@ func TestRevokeCancelsPendingRenewalAndPoisonedPublication(t *testing.T) {
 			if _, err := fx.svc.VerifyRenewalACME(ctx, id); err == nil {
 				t.Fatal("cancelled renewal completed")
 			}
-			if _, err := fx.svc.Revoke(ctx, id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation, SchemaVersion: lane}); err != nil {
+			if _, err := fx.svc.Revoke(ctx, id, service.RevokeInput{Reason: domain.RevocationCessationOfOperation}); err != nil {
 				t.Fatal(err)
 			}
 			again, err := fx.outboxStore.Ready(ctx, 100)

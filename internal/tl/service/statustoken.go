@@ -13,11 +13,9 @@ import (
 	"github.com/agentnameservice/ans/internal/tl/receipt"
 )
 
-// ErrStatusTokenNotIssued is returned when a status token is requested
-// for an agent in a terminal state (EXPIRED or REVOKED). Matches the
-// reference's 410 Gone semantics (swagger.yaml §297) — the handler
-// maps this to HTTP 410.
-var ErrStatusTokenNotIssued = errors.New("tl: status tokens are not issued for terminal-state agents")
+// ErrStatusTokenNotIssued maps to a non-cacheable 410. Expired
+// registrations can regain eligibility on the same URL.
+var ErrStatusTokenNotIssued = errors.New("tl: no current status token for this registration")
 
 // StatusToken is the wire representation returned to the handler:
 // raw COSE_Sign1 bytes + content type. Matches the shape used by
@@ -28,13 +26,7 @@ type StatusToken struct {
 	ContentType string
 }
 
-// StatusTokenService generates signed status tokens by reading the
-// agent's latest event from the log, extracting the fingerprints
-// and metadata hashes, and asking the injected generator to sign.
-//
-// Mirrors the reference's status-token controller (receipt/status.go
-// + controller/receipt/controller.go in the reference) — the token
-// payload fields and terminal-state gating match byte-for-byte.
+// StatusTokenService signs the currently eligible certificate and metadata evidence.
 type StatusTokenService struct {
 	log       *LogService
 	generator receipt.StatusTokenGenerator
@@ -45,19 +37,10 @@ func NewStatusTokenService(log *LogService, generator receipt.StatusTokenGenerat
 	return &StatusTokenService{log: log, generator: generator}
 }
 
-// ForAgent issues a signed status token for the agent's current
-// lifecycle state. Pulls the latest event to populate the token's
-// identity/cert/metadata fields — so verifiers don't need a
-// round-trip to the badge endpoint to fill in those slots.
-//
-// Returns:
-//   - ErrStatusTokenNotIssued (→ 410 Gone) when the agent is in a
-//     terminal lifecycle state. The reference uses 410 to tell
-//     AHPs/verifiers to stop fetching tokens for this agent.
-//   - domain.ErrNotFound (→ 404) when no events exist for agentID.
-//   - Other errors propagate unchanged for the handler's 500 path.
+// ForAgent returns ErrStatusTokenNotIssued while the registration is
+// expired or revoked, and domain.ErrNotFound if no eligible event exists.
 func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*StatusToken, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -67,19 +50,22 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 		return nil, err
 	}
 	now := s.log.nowFn()
-	status := string(currentAgentStatus(rec, wrapper.certExpiresAt(), now, 30*24*time.Hour))
-	if isTerminal(status) {
+	status := currentAgentStatus(rec, wrapper, now)
+	if status == BadgeRevoked || status == BadgeExpired {
 		return nil, ErrStatusTokenNotIssued
 	}
 
-	claims, err := buildStatusClaimsAt(rec, status, now)
+	claims, err := buildStatusClaimsAt(rec, string(status), now)
 	if err != nil {
 		return nil, fmt.Errorf("status-token: build claims: %w", err)
 	}
 	// Legacy leaves can carry expiresAt without per-certificate dates.
-	if expiry := wrapper.certExpiresAt(); !expiry.IsZero() &&
+	if expiry := wrapper.expiry; !expiry.IsZero() &&
 		(claims.ValidUntil.IsZero() || expiry.Before(claims.ValidUntil)) {
 		claims.ValidUntil = expiry
+	}
+	if !claims.ValidUntil.IsZero() && claims.ValidUntil.Unix() <= now.Unix() {
+		return nil, ErrStatusTokenNotIssued
 	}
 	bytes, err := s.generator.GenerateStatusToken(ctx, claims)
 	if err != nil {
@@ -91,25 +77,7 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 	}, nil
 }
 
-// isTerminal returns true for statuses that should NOT receive status
-// tokens — the reference uses 410 Gone for these. REVOKED and
-// EXPIRED are the terminal set; DEPRECATED is not terminal (the
-// agent is still reachable, just scheduled for rotation).
-func isTerminal(status string) bool {
-	return status == "REVOKED" || status == "EXPIRED"
-}
-
-// buildStatusClaims extracts the cert fingerprints + metadata hashes
-// from the event's attestation block. The attestation shape is the
-// one defined in `internal/tl/event/event.go` — identityCerts[],
-// serverCerts[], metadataHashes{}, dnsRecordsProvisioned[].
-//
-// `rec.RawEvent` is the JCS-canonical *outer envelope* bytes
-// (`{payload:{logId, producer:{event, keyId, signature}}, schemaVersion,
-// signature}`), so attestations live at
-// `payload.producer.event.attestations`. Drilling that path manually
-// here keeps the function schema-agnostic — it does the same job for
-// V1 and V2 envelopes.
+// Status claims use the same eligible certificate evidence as the badge.
 func buildStatusClaimsAt(rec *sqlitetl.EventRecord, status string, now time.Time) (*receipt.StatusTokenClaims, error) {
 	var env map[string]any
 	if err := json.Unmarshal([]byte(rec.RawEvent), &env); err != nil {
@@ -127,9 +95,9 @@ func buildStatusClaimsAt(rec *sqlitetl.EventRecord, status string, now time.Time
 		return claims, nil
 	}
 	// Attestation cert-list shape is schema-dependent:
-	//   V2 → `identityCerts[]` / `serverCerts[]` (unified arrays).
+	//   V2, V3 → `identityCerts[]` / `serverCerts[]` (unified arrays).
 	//   V1 → `validIdentityCerts[]` / `validServerCerts[]` (rotation arrays)
-	// Prefer V2; fall back to V1.
+	// V1 uses the rotation arrays when available.
 	var expiry time.Time
 	var err error
 	claims.ValidIdentityCerts, expiry, err = currentCertFingerprints(certFamily(attest, "identityCerts", "validIdentityCerts", "identityCert"), now)
@@ -204,7 +172,7 @@ func currentCertFingerprints(v any, now time.Time) ([]receipt.CertFingerprint, t
 		// Remember expired entries too; a duplicate cannot restore their authority.
 		seen[fp] = attestedCertificate{certType: ct, expiry: expiry}
 		if !expiry.IsZero() {
-			if !now.Before(expiry) {
+			if now.After(expiry) {
 				continue
 			}
 			if earliest.IsZero() || expiry.Before(earliest) {

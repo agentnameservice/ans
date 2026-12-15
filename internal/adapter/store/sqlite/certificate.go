@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"time"
+	"fmt"
 
+	"github.com/jmoiron/sqlx"
+
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
@@ -20,35 +23,42 @@ func NewCertificateStore(db *DB) *CertificateStore { return &CertificateStore{db
 // readers surface them as empty strings and the revocation flow falls
 // back to parsing the PEM for the serial.
 type certRow struct {
-	ID                    int64          `db:"id"`
-	AgentID               string         `db:"agent_id"`
-	CSRID                 string         `db:"csr_id"`
-	CertificateType       string         `db:"certificate_type"`
-	CertificatePEM        string         `db:"certificate_pem"`
-	ChainPEM              sql.NullString `db:"chain_pem"`
-	SerialNumber          sql.NullString `db:"serial_number"`
-	CertificateRef        sql.NullString `db:"certificate_ref"`
-	Status                string         `db:"status"`
-	IssueTimestampMs      int64          `db:"issue_timestamp_ms"`
-	ExpirationTimestampMs int64          `db:"expiration_timestamp_ms"`
+	ID                     int64          `db:"id"`
+	AgentID                string         `db:"agent_id"`
+	CSRID                  string         `db:"csr_id"`
+	CertificateType        string         `db:"certificate_type"`
+	CertificatePEM         string         `db:"certificate_pem"`
+	ChainPEM               sql.NullString `db:"chain_pem"`
+	SerialNumber           sql.NullString `db:"serial_number"`
+	CertificateRef         sql.NullString `db:"certificate_ref"`
+	Fingerprint            string         `db:"fingerprint"`
+	PublicKeyHash          string         `db:"public_key_hash"`
+	External               bool           `db:"external"`
+	SharedKey              *bool          `db:"shared_key"`
+	IssuerRevocationStatus string         `db:"issuer_revocation_status"`
+	Status                 string         `db:"status"`
+	IssueTimestampMs       int64          `db:"issue_timestamp_ms"`
+	ExpirationTimestampMs  int64          `db:"expiration_timestamp_ms"`
 }
 
 func (r certRow) toDomain() *domain.StoredCertificate {
 	return &domain.StoredCertificate{
-		InternalID:          r.ID,
-		CSRID:               r.CSRID,
-		CertificateType:     domain.CertificateType(r.CertificateType),
-		CertificatePEM:      r.CertificatePEM,
-		ChainPEM:            r.ChainPEM.String,
-		SerialNumber:        r.SerialNumber.String,
-		CertificateRef:      r.CertificateRef.String,
+		InternalID:      r.ID,
+		CSRID:           r.CSRID,
+		CertificateType: domain.CertificateType(r.CertificateType),
+		CertificatePEM:  r.CertificatePEM,
+		ChainPEM:        r.ChainPEM.String,
+		SerialNumber:    r.SerialNumber.String,
+		CertificateRef:  r.CertificateRef.String,
+		Fingerprint:     r.Fingerprint, PublicKeyHash: r.PublicKeyHash,
+		External: r.External, SharedKey: r.SharedKey, IssuerRevocationStatus: r.IssuerRevocationStatus,
 		Status:              domain.CertificateStatus(r.Status),
 		IssueTimestamp:      msToTime(r.IssueTimestampMs),
 		ExpirationTimestamp: msToTime(r.ExpirationTimestampMs),
 	}
 }
 
-// SaveIdentityCertificate persists a newly issued identity certificate.
+// SaveIdentityCertificate persists an identity binding or a pending import.
 func (s *CertificateStore) SaveIdentityCertificate(
 	ctx context.Context,
 	agentID string,
@@ -58,8 +68,9 @@ func (s *CertificateStore) SaveIdentityCertificate(
         INSERT INTO issued_certificates(
             agent_id, csr_id, certificate_type, certificate_pem, chain_pem,
             serial_number, certificate_ref,
-            status, issue_timestamp_ms, expiration_timestamp_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            status, issue_timestamp_ms, expiration_timestamp_ms,
+            fingerprint, public_key_hash, external, shared_key, issuer_revocation_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	chain := sql.NullString{}
 	if cert.ChainPEM != "" {
 		chain = sql.NullString{String: cert.ChainPEM, Valid: true}
@@ -68,6 +79,7 @@ func (s *CertificateStore) SaveIdentityCertificate(
 		agentID, cert.CSRID, string(cert.CertificateType), cert.CertificatePEM, chain,
 		nullableString(cert.SerialNumber), nullableString(cert.CertificateRef),
 		string(cert.Status), cert.IssueTimestamp.UnixMilli(), cert.ExpirationTimestamp.UnixMilli(),
+		cert.Fingerprint, cert.PublicKeyHash, cert.External, cert.SharedKey, cert.IssuerRevocationStatus,
 	)
 	if err != nil {
 		return mapSQLErr(err)
@@ -100,14 +112,71 @@ func (s *CertificateStore) FindIdentityCertificatesByAgent(
 	return out, nil
 }
 
-// UpdateCertificateStatus updates only the status field.
-func (s *CertificateStore) UpdateCertificateStatus(
-	ctx context.Context,
-	cert *domain.StoredCertificate,
-) error {
-	const q = `UPDATE issued_certificates SET status = ? WHERE id = ?`
-	_, err := s.db.extx(ctx).ExecContext(ctx, q, string(cert.Status), cert.InternalID)
+// UpdateCertificateStatus records the admission facts when a pending import is authorized.
+func (s *CertificateStore) UpdateCertificateStatus(ctx context.Context, cert *domain.StoredCertificate) error {
+	const q = `UPDATE issued_certificates SET status = ?, shared_key = ?, issuer_revocation_status = ? WHERE id = ?`
+	_, err := s.db.extx(ctx).ExecContext(ctx, q, string(cert.Status), cert.SharedKey, cert.IssuerRevocationStatus, cert.InternalID)
 	return mapSQLErr(err)
+}
+
+// IdentityKeyShared runs in the same transaction that authorizes the new key.
+// Pending imports cannot reserve a key before domain control is established.
+func (s *CertificateStore) IdentityKeyShared(ctx context.Context, agentID, ownerID, keyHash string) (bool, error) {
+	const q = `SELECT count(*) AS total, count(*) FILTER (WHERE r.owner_id <> ?) AS others
+		FROM issued_certificates c JOIN agent_registrations r USING (agent_id)
+		WHERE c.public_key_hash = ? AND c.certificate_type = 'IDENTITY' AND c.status = 'VALID'
+		AND r.agent_id <> ? AND r.status IN ('PENDING_DNS','ACTIVE','DEPRECATED')`
+	var uses struct{ Total, Others int }
+	if err := s.db.extx(ctx).GetContext(ctx, &uses, q, ownerID, keyHash, agentID); err != nil {
+		return false, err
+	}
+	if uses.Others > 0 {
+		return false, domain.NewConflictError("IDENTITY_KEY_TAKEN", "identity key is authorized to another owner")
+	}
+	return uses.Total > 0, nil
+}
+
+// LeafInUseElsewhere protects other roles and registrations from issuer revocation.
+func (s *CertificateStore) LeafInUseElsewhere(ctx context.Context, certificateID int64, fingerprint string) (bool, error) {
+	const q = `SELECT EXISTS(
+		SELECT 1 FROM issued_certificates c JOIN agent_registrations r USING (agent_id)
+		WHERE c.fingerprint = ? AND c.id <> ? AND c.status = 'VALID'
+		AND r.status IN ('PENDING_DNS','ACTIVE','DEPRECATED')
+		UNION ALL
+		SELECT 1 FROM byoc_certificates b JOIN agent_registrations r USING (agent_id)
+		WHERE b.fingerprint = ? AND b.retired_at_ms IS NULL
+		AND r.status IN ('PENDING_DNS','ACTIVE','DEPRECATED'))`
+	var used bool
+	err := s.db.extx(ctx).GetContext(ctx, &used, q, fingerprint, certificateID, fingerprint)
+	return used, err
+}
+
+// Index existing leaves without reissuing them or applying today's admission policy.
+func indexIdentityKeys(ctx context.Context, tx *sqlx.Tx) error {
+	var cursor int64
+	for {
+		var batch []certRow
+		err := tx.SelectContext(ctx, &batch, `SELECT id, certificate_pem FROM issued_certificates
+			WHERE certificate_type = 'IDENTITY' AND id > ? ORDER BY id LIMIT 256`, cursor)
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		for _, row := range batch {
+			cursor = row.ID
+			leaf, err := anscrypto.ParseCertificatePEM(row.CertificatePEM)
+			if err != nil {
+				return fmt.Errorf("identity certificate %d: %w", row.ID, err)
+			}
+			key, err := anscrypto.PublicKeyFingerprint(leaf.PublicKey)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE issued_certificates SET fingerprint = ?, public_key_hash = ? WHERE id = ?`,
+				anscrypto.CertificateFingerprint(leaf), key, row.ID); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // SaveCSR persists a new or updated CSR (identity or server).
@@ -236,5 +305,3 @@ func nullableString(s string) any {
 	}
 	return s
 }
-
-var _ = time.Time{} // keep import if future rows need it

@@ -476,7 +476,7 @@ func TestGetStatusToken_ActiveAgent(t *testing.T) {
 }
 
 // TestGetStatusToken_NoEvents confirms 404 when the agent has no
-// events at all in the log — distinct from 410 (terminal state).
+// events at all in the log — distinct from 410 (expired or revoked).
 func TestGetStatusToken_NoEvents(t *testing.T) {
 	tb := newTLTestbed(t)
 	req := httptest.NewRequest(http.MethodGet,
@@ -513,6 +513,9 @@ func TestGetStatusToken_TerminalAgent(t *testing.T) {
 		"/v1/agents/"+tb.inner.AnsID+"/status-token", nil)
 	rec := httptest.NewRecorder()
 	tb.router.ServeHTTP(rec, req)
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("gone response must not be cached: %v", rec.Header())
+	}
 	if rec.Code != http.StatusGone {
 		t.Fatalf("status: got %d want 410; body=%s", rec.Code, rec.Body)
 	}
@@ -525,14 +528,6 @@ func TestGetStatusToken_TerminalAgent(t *testing.T) {
 	}
 }
 
-// TestGetSchema checks the three served versions. V0 + V1 are
-// structural mirrors of the reference TL's schema endpoints so
-// historical verifiers can resolve their event schemas through our
-// TL; the one ans-wide deviation in V1 is the bare-semver `version`
-// pattern (`^\d+\.\d+\.\d+$`) per the "TXT-payload version format"
-// entry in CLAUDE.md, which states the v-prefixed form only lives
-// inside the ANS name's hostname label. V2 is our own extended
-// shape served when this build emits envelopes.
 func TestGetSchema(t *testing.T) {
 	tb := newTLTestbed(t)
 	cases := []struct {
@@ -542,6 +537,7 @@ func TestGetSchema(t *testing.T) {
 		{"V0", "ANS Transparency Log Entry V0"},
 		{"V1", "ANS Transparency Log Entry V1"},
 		{"V2", "ANS Transparency Log Entry V2"},
+		{"V3", "ANS Transparency Log agent payload V3"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.version, func(t *testing.T) {

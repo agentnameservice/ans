@@ -6,13 +6,8 @@ import (
 	"github.com/agentnameservice/ans/internal/ra/service"
 )
 
-// TestDNSMismatch_Classification pins the wire-code → predicate mapping
-// the RA's 422 mappers depend on. verifyDNSRecords emits MISSING,
-// MISMATCH, or a per-record-type "<RECORD_TYPE>_DNSSEC_MISMATCH" code;
-// IsMissing and IsIncorrect partition those so missingRecords and
-// incorrectRecords stay complete. Codes are pinned as literals (not the
-// unexported constants) so this also guards the wire contract — a TLSA-,
-// SVCB-, or HTTPS-DNSSEC tampering code MUST classify as incorrect.
+// Both API versions classify DNSSEC mismatches as incorrect records,
+// including the legacy TLSA wire code.
 func TestDNSMismatch_Classification(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -22,7 +17,7 @@ func TestDNSMismatch_Classification(t *testing.T) {
 	}{
 		{"missing", "MISSING", true, false},
 		{"plain_mismatch", "MISMATCH", false, true},
-		{"tlsa_dnssec", "TLSA_DNSSEC_MISMATCH", false, true},
+		{"legacy_tlsa_dnssec", "TLSA_DNSSEC_MISMATCH", false, true},
 		{"svcb_dnssec", "SVCB_DNSSEC_MISMATCH", false, true},
 		{"https_dnssec", "HTTPS_DNSSEC_MISMATCH", false, true},
 		{"unknown_code_is_neither", "SOMETHING_ELSE", false, false},

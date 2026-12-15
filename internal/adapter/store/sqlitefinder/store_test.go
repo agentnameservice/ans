@@ -603,11 +603,7 @@ func TestApply_ReplayDoesNotUnRevoke(t *testing.T) {
 	}
 }
 
-// TestApply_TombstoneNoOpReported is the M7 guard: a revoke whose
-// created_at is older than the Active registration suppresses nothing
-// (clock step-back) but the agent stays discoverable, so Apply must
-// report it for the caller to WARN on.
-func TestApply_TombstoneNoOpReported(t *testing.T) {
+func TestApply_BackdatedTombstoneSuppressesAndReports(t *testing.T) {
 	t.Parallel()
 	s := newStore(t)
 	const ansName = "ans://v1.0.0.a.example.com"
@@ -615,28 +611,24 @@ func TestApply_TombstoneNoOpReported(t *testing.T) {
 		"https://a.example.com/x", withAnsName(ansName),
 		withDisplay("Alpha", "alpha"), withCreated("2025-03-01T00:00:00Z")))
 
-	// Revoke dated BEFORE the registration → suppresses zero rows.
 	report, err := s.Apply(context.Background(), []project.ProjectedEntry{
 		tombstone("a.example.com", "a", ansName, "2025-01-01T00:00:00Z", project.LifecycleRevoked),
 	})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if len(report.TombstoneNoOps) != 1 {
-		t.Fatalf("expected 1 tombstone no-op report, got %d", len(report.TombstoneNoOps))
+	if len(report.BackdatedTombstones) != 1 {
+		t.Fatalf("expected 1 clock step-back report, got %d", len(report.BackdatedTombstones))
 	}
-	if report.TombstoneNoOps[0].AnsName != ansName {
-		t.Errorf("no-op report ansName: %q", report.TombstoneNoOps[0].AnsName)
+	if report.BackdatedTombstones[0].AnsName != ansName {
+		t.Errorf("clock step-back report ansName: %q", report.BackdatedTombstones[0].AnsName)
 	}
-	// The agent is indeed still discoverable (the WARN is justified).
-	if got := search(t, s, index.SearchQuery{Text: "alpha", Limit: 10}); len(got.Results) != 1 {
-		t.Errorf("expected the agent to remain active, got %d", len(got.Results))
+	if got := search(t, s, index.SearchQuery{Text: "alpha", Limit: 10}); len(got.Results) != 0 {
+		t.Errorf("expected the registration to be suppressed, got %d", len(got.Results))
 	}
 }
 
-// TestApply_TombstoneEffectiveNotReported confirms the no-op report fires
-// ONLY when rows remain Active — an effective revoke reports nothing.
-func TestApply_TombstoneEffectiveNotReported(t *testing.T) {
+func TestApply_InOrderTombstoneNotReported(t *testing.T) {
 	t.Parallel()
 	s := newStore(t)
 	const ansName = "ans://v1.0.0.a.example.com"
@@ -649,8 +641,8 @@ func TestApply_TombstoneEffectiveNotReported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if len(report.TombstoneNoOps) != 0 {
-		t.Errorf("effective revoke must not report a no-op, got %+v", report.TombstoneNoOps)
+	if len(report.BackdatedTombstones) != 0 {
+		t.Errorf("in-order revoke must not report a clock step-back, got %+v", report.BackdatedTombstones)
 	}
 }
 
@@ -675,17 +667,22 @@ func TestApply_TombstoneSuppresses(t *testing.T) {
 	}
 }
 
-func TestApply_StaleTombstoneDoesNotSuppressNewer(t *testing.T) {
+func TestApply_VersionlessReassignmentKeepsHistoriesSeparate(t *testing.T) {
 	t.Parallel()
 	s := newStore(t)
-	const ansName = "ans://v1.0.0.a.example.com"
-	// A registration created 2025-03 ...
-	mustApply(t, s, activeEntry("a.example.com", "a", "application/mcp-server-card+json", "https://a.example.com/x",
-		withDisplay("Fresh", "fresh"), withCreated("2025-03-01T00:00:00Z")))
-	// ... must NOT be suppressed by an out-of-order revoke dated 2025-01.
-	mustApply(t, s, tombstone("a.example.com", "a", ansName, "2025-01-01T00:00:00Z", project.LifecycleRevoked))
-	if got := search(t, s, index.SearchQuery{Text: "Fresh", Limit: 10}); len(got.Results) != 1 {
-		t.Fatalf("stale tombstone wrongly suppressed newer registration: %d", len(got.Results))
+	const name = "ans://a.example.com"
+	const at = "2025-01-01T00:00:00Z"
+	first := activeEntry("a.example.com", "original", "application/mcp-server-card+json",
+		"https://a.example.com/x", withAnsName(name), withCreated(at))
+	revoked := tombstone("a.example.com", "original", name, at, project.LifecycleRevoked)
+	second := activeEntry("a.example.com", "successor", first.Entry.Type, first.Entry.URL,
+		withAnsName(name), withCreated(at))
+	mustApply(t, s, first, revoked, second)
+	mustApply(t, s, first)
+	mustApply(t, s, revoked)
+	got := search(t, s, index.SearchQuery{Limit: 10})
+	if len(got.Results) != 1 || got.Results[0].Entry.DisplayName != "successor" {
+		t.Fatalf("replay affected the new holder: %+v", got.Results)
 	}
 }
 
@@ -701,18 +698,19 @@ func TestApply_DeprecatedSuppresses(t *testing.T) {
 	}
 }
 
-func TestApply_ReregisterAfterRevokeRevives(t *testing.T) {
+func TestApply_RenewalCannotUndoSuppression(t *testing.T) {
 	t.Parallel()
-	s := newStore(t)
-	const ansName = "ans://v1.0.0.a.example.com"
-	mustApply(t, s, activeEntry("a.example.com", "a", "application/mcp-server-card+json", "https://a.example.com/x",
-		withDisplay("Alpha", "alpha"), withCreated("2025-01-01T00:00:00Z")))
-	mustApply(t, s, tombstone("a.example.com", "a", ansName, "2025-02-01T00:00:00Z", project.LifecycleRevoked))
-	// A fresh registration (e.g. renew) revives the agent.
-	mustApply(t, s, activeEntry("a.example.com", "a", "application/mcp-server-card+json", "https://a.example.com/x",
-		withDisplay("Reborn", "reborn"), withCreated("2025-03-01T00:00:00Z")))
-	if got := search(t, s, index.SearchQuery{Text: "Reborn", Limit: 10}); len(got.Results) != 1 {
-		t.Fatalf("re-registration after revoke should revive: %d", len(got.Results))
+	for _, state := range []project.Lifecycle{project.LifecycleRevoked, project.LifecycleDeprecated} {
+		s := newStore(t)
+		original := activeEntry("a.example.com", "a", "application/mcp-server-card+json", "https://a.example.com/x")
+		mustApply(t, s, original)
+		mustApply(t, s, tombstone("a.example.com", "a", original.AnsName, "2025-02-01T00:00:00Z", state))
+		renewal := original
+		renewal.CreatedAt, renewal.LogID = "2025-03-01T00:00:00Z", "renewal"
+		mustApply(t, s, renewal)
+		if got := search(t, s, index.SearchQuery{Limit: 10}); len(got.Results) != 0 {
+			t.Errorf("renewal undid %s", state)
+		}
 	}
 }
 

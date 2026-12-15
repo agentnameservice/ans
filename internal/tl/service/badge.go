@@ -7,6 +7,7 @@ import (
 	"time"
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
+	"github.com/agentnameservice/ans/internal/tl/event"
 )
 
 // BadgeStatus is the real-time lifecycle label surfaced on the badge
@@ -80,13 +81,11 @@ type TransparencyLog struct {
 // and builds the Merkle inclusion proof against the latest
 // checkpoint.
 type BadgeService struct {
-	log           *LogService
-	warningWindow time.Duration
+	log *LogService
 }
 
-// NewBadgeService constructs a BadgeService with a 30-day warning window.
 func NewBadgeService(log *LogService) *BadgeService {
-	return &BadgeService{log: log, warningWindow: 30 * 24 * time.Hour}
+	return &BadgeService{log: log}
 }
 
 // Get returns the full TransparencyLog view of an agent's most
@@ -94,7 +93,7 @@ func NewBadgeService(log *LogService) *BadgeService {
 // checkpoint doesn't yet cover the leaf — clients can retry shortly
 // after the next checkpoint tick.
 func (s *BadgeService) Get(ctx context.Context, agentID string) (*TransparencyLog, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +107,7 @@ func (s *BadgeService) Get(ctx context.Context, agentID string) (*TransparencyLo
 // §5.6.3 visibility predicate but discards the proof, so calling the
 // full Get() per linked agent was O(total) wasted proof builds.
 func (s *BadgeService) StatusOf(ctx context.Context, agentID string) (BadgeStatus, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return "", err
 	}
@@ -116,19 +115,10 @@ func (s *BadgeService) StatusOf(ctx context.Context, agentID string) (BadgeStatu
 	if err != nil {
 		return "", err
 	}
-	return s.statusFromRecord(rec, wrapper.certExpiresAt()), nil
+	return currentAgentStatus(rec, wrapper, s.log.nowFn()), nil
 }
 
-// buildTransparencyLog assembles a TransparencyLog from a stored
-// event record. Used by both Get (latest event) and Audit (each
-// record in the page).
-//
-// Schema-version-agnostic: we don't try to parse the envelope into a
-// concrete Go type (that would require picking V1 or V2 at compile
-// time). Instead we parse the outer wrapper generically — fields
-// every version shares: `payload`, `schemaVersion`, `signature` —
-// and pass `payload` through as opaque JSON. Clients read
-// `schemaVersion` and parse `payload.producer.event` accordingly.
+// The response includes the signed payload in its original schema.
 func (s *BadgeService) buildTransparencyLog(ctx context.Context, rec *sqlitetl.EventRecord) (*TransparencyLog, error) {
 	wrapper, err := parseEnvelopeWrapper(rec.RawEvent)
 	if err != nil {
@@ -144,59 +134,33 @@ func (s *BadgeService) buildTransparencyLog(ctx context.Context, rec *sqlitetl.E
 		proof = nil
 	}
 
-	// `payload` is the middle piece of the envelope — logId +
-	// producer{event, keyId, signature}. Everything under
-	// `payload.producer.event` is what the RA signed. Matches the
-	// reference TL's V1 transparency-log payload shape byte-for-byte,
-	// and carries through for V2 envelopes unchanged.
 	schema := rec.SchemaVersion
 	if schema == "" {
 		schema = wrapper.SchemaVersion
 	}
-	// `exp` is read out of the inner event payload to compute the
-	// read-time `status` transitions (WARNING / EXPIRED). Per spec
-	// the wire field lives on `payload.producer.event.expiresAt`, not
-	// on the wrapper, so we don't surface it here — callers that
-	// need the raw value parse `payload` themselves.
-	exp := wrapper.certExpiresAt()
 	return &TransparencyLog{
 		MerkleProof:   proof,
 		Payload:       wrapper.Payload,
 		SchemaVersion: schema,
 		Signature:     wrapper.Signature,
-		Status:        s.statusFromRecord(rec, exp),
+		Status:        currentAgentStatus(rec, wrapper, s.log.nowFn()),
 	}, nil
 }
 
-// statusFromRecord derives the badge status from the stored event
-// record's event_type column + the effective cert expiry drilled out
-// of the envelope attestations. Terminal transitions come from the
-// event type (AGENT_REVOKED, AGENT_DEPRECATED); WARNING / EXPIRED
-// come from `now` vs `certExpiresAt` and carry no corresponding
-// event.
-func (s *BadgeService) statusFromRecord(rec *sqlitetl.EventRecord, certExpiresAt time.Time) BadgeStatus {
-	now := time.Now().UTC()
-	if s.log != nil {
-		now = s.log.nowFn()
-	}
-	return currentAgentStatus(rec, certExpiresAt, now, s.warningWindow)
-}
-
-// currentAgentStatus is shared by badges and status tokens. Revocation is
-// terminal; expiry also applies to deprecated agents still serving traffic.
-func currentAgentStatus(rec *sqlitetl.EventRecord, certExpiresAt, now time.Time, warningWindow time.Duration) BadgeStatus {
-	if rec.EventType == "AGENT_REVOKED" {
+// Badge and token reads use the same certificate snapshot and clock.
+// Revocation is permanent. Expiry can be cleared by a sealed replacement.
+func currentAgentStatus(rec *sqlitetl.EventRecord, w *envelopeWrapper, now time.Time) BadgeStatus {
+	const warningWindow = 30 * 24 * time.Hour
+	if rec.EventType == string(event.TypeAgentRevoked) {
 		return BadgeRevoked
 	}
-	if !certExpiresAt.IsZero() {
-		if !now.Before(certExpiresAt) {
-			return BadgeExpired
-		}
+	if w.noServer || (!w.expiry.IsZero() && now.After(w.expiry)) {
+		return BadgeExpired
 	}
-	if rec.EventType == "AGENT_DEPRECATED" {
+	if rec.Deprecated || rec.EventType == string(event.TypeAgentDeprecated) {
 		return BadgeDeprecated
 	}
-	if !certExpiresAt.IsZero() && certExpiresAt.Sub(now) < warningWindow {
+	if !w.expiry.IsZero() && w.expiry.Sub(now) < warningWindow {
 		return BadgeWarning
 	}
 	return BadgeActive

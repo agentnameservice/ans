@@ -573,7 +573,7 @@ func TestSubmitIdentityCSR_ServiceError(t *testing.T) {
 	rctx := chi.NewRouteContext()
 	rctx.URLParams.Add("agentId", "no-such")
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
-	h.SubmitIdentityCSR(rec, req)
+	h.SubmitIdentityCertificate(rec, req)
 	if rec.Code == http.StatusOK || rec.Code == http.StatusAccepted {
 		t.Fatalf("expected error status; got %d body=%s", rec.Code, rec.Body)
 	}

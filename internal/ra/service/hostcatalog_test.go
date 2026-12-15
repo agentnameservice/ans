@@ -20,7 +20,7 @@ import (
 // fakeHostAgentStore implements port.AgentStore but only FindAllByAgentHost;
 // the embedded nil interface makes any other call panic (none are reached).
 type fakeHostAgentStore struct {
-	port.AgentStore
+	RegistrationStore
 	byHost map[string][]*domain.AgentRegistration
 }
 
@@ -109,8 +109,8 @@ func TestHoldsHostExclusivity(t *testing.T) {
 		domain.StatusFailed:            false,
 	}
 	for st, want := range cases {
-		if got := holdsHostExclusivity(st); got != want {
-			t.Errorf("holdsHostExclusivity(%s) = %v, want %v", st, got, want)
+		if got := st.IsActivated(); got != want {
+			t.Errorf("%s.IsActivated() = %v, want %v", st, got, want)
 		}
 	}
 }

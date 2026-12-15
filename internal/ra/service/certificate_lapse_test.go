@@ -24,114 +24,111 @@ import (
 // renewal of the lapsed family restores current status without trusting its
 // expired predecessor.
 func TestCertificateRenewal_PreservesLapsedOtherFamily(t *testing.T) {
-	for _, lane := range []string{"V1", "V2"} {
-		for _, kind := range []string{"CSR", "BYOC"} {
-			for _, lapsedFamily := range []string{"identity", "server"} {
-				t.Run(lane+"/"+kind+"/lapsed-"+lapsedFamily, func(t *testing.T) {
-					ctx := context.Background()
-					fx := newRegFixture(t)
-					id := registerAndActivate(t, fx, fx.svc)
-					log, tokens, pub := newRenewalTestLog(t, fx)
-					for _, initial := range fx.sealer.sealed() {
-						appendRenewalTestEvent(t, log, initial.SchemaVersion,
-							initial.InnerCanonical, initial.ProducerSig)
-					}
+	for _, kind := range []string{"CSR", "BYOC"} {
+		for _, lapsedFamily := range []string{"identity", "server"} {
+			t.Run(kind+"/lapsed-"+lapsedFamily, func(t *testing.T) {
+				ctx := context.Background()
+				fx := newRegFixture(t)
+				// Age the stored leaves before signing the activation so their
+				// notAfter values stay immutable across the entire history.
+				start := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+				fx.svc.WithClock(func() time.Time { return start })
+				id := driveToPendingDNS(t, fx)
+				expiredAt := start.Add(time.Minute)
+				if _, err := fx.db.DBX().Exec("UPDATE issued_certificates SET issue_timestamp_ms=?; UPDATE byoc_certificates SET valid_from_ms=?", start.UnixMilli(), start.UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+				expireCertificateFamily(t, fx, id, lapsedFamily, expiredAt)
+				if _, err := fx.svc.VerifyDNS(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				fx.svc.WithClock(time.Now)
+				var activation renewalTestSnapshot
+				if err := json.Unmarshal(fx.sealer.sealed()[0].InnerCanonical, &activation); err != nil {
+					t.Fatal(err)
+				}
+				lapsedFingerprint := activation.certificates(lapsedFamily)[0].Fingerprint
+				log, tokens, pub := newRenewalTestLog(t, fx)
+				for _, initial := range fx.sealer.sealed() {
+					appendRenewalTestEvent(t, log, initial.SchemaVersion,
+						initial.InnerCanonical, initial.ProducerSig)
+				}
 
-					// Model stored certificate validity after time has passed,
-					// without waiting for the fixture CA's certificate lifetime.
-					expiredAt := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
-					lapsedFingerprint := expireCertificateFamily(t, fx, id, lapsedFamily, expiredAt)
-					renewedFamily := "server"
-					if lapsedFamily == "server" {
-						renewedFamily = "identity"
-					}
-					renewTestCertificate(t, fx, id, lane, renewedFamily, kind)
-					snapshot := publishRenewalTestOutbox(t, fx, log)
-					if snapshot.ExpiresAt != expiredAt.Format(time.RFC3339) {
-						t.Fatalf("renewal extended a lapsed registration: expiresAt=%s, want %s",
-							snapshot.ExpiresAt, expiredAt.Format(time.RFC3339))
-					}
-					certs := snapshot.certificates(lane, lapsedFamily)
-					if len(certs) != 1 || certs[0].Fingerprint != lapsedFingerprint ||
-						certs[0].NotAfter != expiredAt.Format(time.RFC3339) {
-						t.Fatalf("lapsed certificate evidence was lost or changed: %+v", certs)
-					}
-					status, err := tlservice.NewBadgeService(log).StatusOf(ctx, id)
-					if err != nil || status != tlservice.BadgeExpired {
-						t.Fatalf("badge after partial renewal = %s, err=%v", status, err)
-					}
-					if _, err := tokens.ForAgent(ctx, id); !errors.Is(err, tlservice.ErrStatusTokenNotIssued) {
-						t.Fatalf("partial renewal authorized an expired registration: %v", err)
-					}
+				renewedFamily := "server"
+				if lapsedFamily == "server" {
+					renewedFamily = "identity"
+				}
+				renewTestCertificate(t, fx, id, renewedFamily, kind)
+				snapshot := publishRenewalTestOutbox(t, fx, log)
+				if snapshot.ExpiresAt != expiredAt.Format(time.RFC3339) {
+					t.Fatalf("renewal extended a lapsed registration: expiresAt=%s, want %s",
+						snapshot.ExpiresAt, expiredAt.Format(time.RFC3339))
+				}
+				certs := snapshot.certificates(lapsedFamily)
+				if len(certs) != 1 || certs[0].Fingerprint != lapsedFingerprint ||
+					certs[0].NotAfter != expiredAt.Format(time.RFC3339) {
+					t.Fatalf("lapsed certificate evidence was lost or changed: %+v", certs)
+				}
+				status, err := tlservice.NewBadgeService(log).StatusOf(ctx, id)
+				if err != nil || status != tlservice.BadgeExpired {
+					t.Fatalf("badge after partial renewal = %s, err=%v", status, err)
+				}
+				if _, err := tokens.ForAgent(ctx, id); !errors.Is(err, tlservice.ErrStatusTokenNotIssued) {
+					t.Fatalf("partial renewal authorized an expired registration: %v", err)
+				}
 
-					renewTestCertificate(t, fx, id, lane, lapsedFamily, kind)
-					publishRenewalTestOutbox(t, fx, log)
-					status, err = tlservice.NewBadgeService(log).StatusOf(ctx, id)
-					if err != nil || status != tlservice.BadgeActive {
-						t.Fatalf("badge after both families renewed = %s, err=%v", status, err)
+				renewTestCertificate(t, fx, id, lapsedFamily, kind)
+				publishRenewalTestOutbox(t, fx, log)
+				status, err = tlservice.NewBadgeService(log).StatusOf(ctx, id)
+				if err != nil || status != tlservice.BadgeActive {
+					t.Fatalf("badge after both families renewed = %s, err=%v", status, err)
+				}
+				token, err := tokens.ForAgent(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claims, err := receipt.VerifyStatusToken(token.Bytes, pub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if claims.Status != string(tlservice.BadgeActive) ||
+					len(claims.ValidIdentityCerts) == 0 || len(claims.ValidServerCerts) == 0 {
+					t.Fatalf("recovered token lacks required certificate families: %+v", claims)
+				}
+				for _, cert := range append(claims.ValidIdentityCerts, claims.ValidServerCerts...) {
+					if cert.Fingerprint == lapsedFingerprint {
+						t.Fatal("recovered token authorizes the expired predecessor")
 					}
-					token, err := tokens.ForAgent(ctx, id)
-					if err != nil {
-						t.Fatal(err)
-					}
-					claims, err := receipt.VerifyStatusToken(token.Bytes, pub)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if claims.Status != string(tlservice.BadgeActive) ||
-						len(claims.ValidIdentityCerts) == 0 || len(claims.ValidServerCerts) == 0 {
-						t.Fatalf("recovered token lacks required certificate families: %+v", claims)
-					}
-					for _, cert := range append(claims.ValidIdentityCerts, claims.ValidServerCerts...) {
-						if cert.Fingerprint == lapsedFingerprint {
-							t.Fatal("recovered token authorizes the expired predecessor")
-						}
-					}
-				})
-			}
+				}
+			})
 		}
 	}
 }
 
-func expireCertificateFamily(t *testing.T, fx *regFixture, id, family string, expiry time.Time) string {
+func expireCertificateFamily(t *testing.T, fx *regFixture, id, family string, expiry time.Time) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	if family == "identity" {
-		sealed := fx.sealer.sealed()
-		var initial renewalTestSnapshot
-		if err := json.Unmarshal(sealed[len(sealed)-1].InnerCanonical, &initial); err != nil {
-			t.Fatal(err)
-		}
 		if _, err := fx.db.DBX().ExecContext(ctx,
 			"UPDATE issued_certificates SET expiration_timestamp_ms = ? WHERE agent_id = ?",
 			expiry.UnixMilli(), id); err != nil {
 			t.Fatal(err)
 		}
-		return initial.Attestations.IdentityCerts[0].Fingerprint
-	}
-	cert, err := fx.byoc.FindLatestValidByAgentID(ctx, id)
-	if err != nil {
-		t.Fatal(err)
+		return
 	}
 	if _, err := fx.db.DBX().ExecContext(ctx,
 		"UPDATE byoc_certificates SET valid_to_ms = ? WHERE agent_id = ?",
 		expiry.UnixMilli(), id); err != nil {
 		t.Fatal(err)
 	}
-	return "SHA256:" + cert.Fingerprint
 }
 
-func renewTestCertificate(t *testing.T, fx *regFixture, id, lane, family, kind string) {
+func renewTestCertificate(t *testing.T, fx *regFixture, id, family, kind string) {
 	t.Helper()
 	ctx := context.Background()
 	if family == "identity" {
 		csr := testCSR(t, fx.req.AnsName.String())
-		var err error
-		if lane == "V1" {
-			_, err = fx.svc.SubmitIdentityCSRV1(ctx, id, csr)
-		} else {
-			_, err = fx.svc.SubmitIdentityCSR(ctx, id, csr)
-		}
+		_, err := fx.svc.SubmitIdentityCSR(ctx, id, csr)
 		if err != nil {
 			t.Fatalf("identity renewal must complete despite server lapse: %v", err)
 		}
@@ -140,13 +137,7 @@ func renewTestCertificate(t *testing.T, fx *regFixture, id, lane, family, kind s
 	if _, err := fx.svc.SubmitServerCertRenewal(ctx, id, renewalInput(t, fx, kind)); err != nil {
 		t.Fatal(err)
 	}
-	var result *service.VerifyRenewalACMEResult
-	var err error
-	if lane == "V1" {
-		result, err = fx.svc.VerifyRenewalACMEV1(ctx, id)
-	} else {
-		result, err = fx.svc.VerifyRenewalACME(ctx, id)
-	}
+	result, err := fx.svc.VerifyRenewalACME(ctx, id)
 	if err != nil {
 		t.Fatalf("server renewal must complete despite identity lapse: %v", err)
 	}
@@ -165,20 +156,12 @@ type renewalTestSnapshot struct {
 	RenewalStatus string `json:"renewalStatus"`
 	ExpiresAt     string `json:"expiresAt"`
 	Attestations  struct {
-		IdentityCerts      []renewalTestCertificate `json:"identityCerts"`
-		ServerCerts        []renewalTestCertificate `json:"serverCerts"`
-		ValidIdentityCerts []renewalTestCertificate `json:"validIdentityCerts"`
-		ValidServerCerts   []renewalTestCertificate `json:"validServerCerts"`
+		IdentityCerts []renewalTestCertificate `json:"identityCerts"`
+		ServerCerts   []renewalTestCertificate `json:"serverCerts"`
 	} `json:"attestations"`
 }
 
-func (s renewalTestSnapshot) certificates(lane, family string) []renewalTestCertificate {
-	if lane == "V1" {
-		if family == "identity" {
-			return s.Attestations.ValidIdentityCerts
-		}
-		return s.Attestations.ValidServerCerts
-	}
+func (s renewalTestSnapshot) certificates(family string) []renewalTestCertificate {
 	if family == "identity" {
 		return s.Attestations.IdentityCerts
 	}
@@ -213,7 +196,10 @@ func publishRenewalTestOutbox(t *testing.T, fx *regFixture, log *tlservice.LogSe
 
 func appendRenewalTestEvent(t *testing.T, log *tlservice.LogService, lane string, body []byte, signature string) string {
 	t.Helper()
-	appendEvent := log.AppendV2
+	appendEvent := log.AppendV3
+	if lane == "V2" {
+		appendEvent = log.AppendV2
+	}
 	if lane == "V1" {
 		appendEvent = log.AppendV1
 	}

@@ -29,6 +29,11 @@ func (s RegistrationStatus) IsValid() bool {
 	}
 }
 
+// IsActivated includes superseded registrations that still serve traffic.
+func (s RegistrationStatus) IsActivated() bool {
+	return s == StatusActive || s == StatusDeprecated
+}
+
 // IsPending returns true if the status is any pending state.
 // The V2 lifecycle has exactly two pending states: PENDING_VALIDATION
 // (registration created, awaiting ACME domain-control challenge) and

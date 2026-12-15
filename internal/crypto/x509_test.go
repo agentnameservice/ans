@@ -394,9 +394,9 @@ func TestMatchCertificateToFQDN(t *testing.T) {
 	t.Parallel()
 	_, cert := issueSelfSigned(t, "primary.example.com", []string{"alt.example.com", "alt2.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
 
-	t.Run("cn match", func(t *testing.T) {
-		if err := anscrypto.MatchCertificateToFQDN(cert, "primary.example.com"); err != nil {
-			t.Errorf("want nil, got %v", err)
+	t.Run("CN does not supply DNS coverage", func(t *testing.T) {
+		if err := anscrypto.MatchCertificateToFQDN(cert, "primary.example.com"); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+			t.Fatal(err)
 		}
 	})
 

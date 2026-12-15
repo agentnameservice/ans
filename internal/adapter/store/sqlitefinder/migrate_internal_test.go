@@ -3,6 +3,7 @@ package sqlitefinder
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,37 +12,28 @@ import (
 	"github.com/agentnameservice/ans/internal/finder/index"
 )
 
-// TestMigration002_RepopulatesFTSFromExistingRows exercises the upgrade
-// path a deployed Finder takes: a database created at schema 001 —
-// with entries already indexed under the four-column FTS shape — is
-// opened by a binary that ships 002. FTS5 has no ALTER TABLE, so 002
-// drops and recreates the FTS table; this test proves the repopulation
-// preserves the existing searchable text (display, capabilities) AND
-// makes the publisher host searchable, without replaying the feed.
-//
-// Setup applies 001 verbatim from the embedded FS (not a hand-copied
-// schema, so the test cannot drift from what shipped), seeds one ACTIVE
-// and one REVOKED row exactly as the 001-era store would have left them
-// (the revoked row has no FTS row — tombstones clear it), then lets
-// Open apply 002.
-func TestMigration002_RepopulatesFTSFromExistingRows(t *testing.T) {
+// Existing entries must remain searchable and suppressed registrations
+// must stay hidden without replaying the feed.
+func TestMigrationPreservesSearchAndSuppression(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "finder.db")
 
 	seedSchema001(ctx, t, path)
 
-	// Open applies pending migrations — only 002 here.
 	s, err := Open(ctx, path)
 	if err != nil {
-		t.Fatalf("open at schema 002: %v", err)
+		t.Fatalf("open migrated database: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	// The upgrade must be observable: callers log AppliedMigrations at
-	// startup, so it has to report exactly the migration that ran.
-	if got := s.AppliedMigrations(); len(got) != 1 || got[0] != "002_fts_publisher.sql" {
-		t.Fatalf("AppliedMigrations = %v, want [002_fts_publisher.sql]", got)
+	want := []string{"002_fts_publisher.sql", "003_registration_tombstones.sql"}
+	if got := s.AppliedMigrations(); !slices.Equal(got, want) {
+		t.Fatalf("AppliedMigrations = %v, want %v", got, want)
+	}
+	var id string
+	if err := s.db.GetContext(ctx, &id, "SELECT agent_id FROM finder_tombstones"); err != nil || id != "agent-2" {
+		t.Fatalf("expected suppression of agent-2, got %q: %v", id, err)
 	}
 
 	cases := []struct {

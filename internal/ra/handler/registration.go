@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -32,15 +33,17 @@ func NewRegistrationHandler(svc *service.RegistrationService, logger zerolog.Log
 // `ServerCertificateIssuer` port; the BYOC path routes through
 // the certificate validator.
 type registrationRequest struct {
-	AgentDisplayName          string        `json:"agentDisplayName"`
-	AgentDescription          string        `json:"agentDescription,omitempty"`
-	Version                   string        `json:"version"`
-	AgentHost                 string        `json:"agentHost"`
-	Endpoints                 []endpointDTO `json:"endpoints"`
-	IdentityCSRPEM            string        `json:"identityCsrPEM"`
-	ServerCsrPEM              string        `json:"serverCsrPEM,omitempty"`
-	ServerCertificatePEM      string        `json:"serverCertificatePEM,omitempty"`
-	ServerCertificateChainPEM string        `json:"serverCertificateChainPEM,omitempty"`
+	AgentDisplayName            string          `json:"agentDisplayName"`
+	AgentDescription            string          `json:"agentDescription,omitempty"`
+	Version                     json.RawMessage `json:"version"`
+	AgentHost                   string          `json:"agentHost"`
+	Endpoints                   []endpointDTO   `json:"endpoints"`
+	IdentityCertificatePEM      string          `json:"identityCertificatePEM"`
+	IdentityCertificateChainPEM string          `json:"identityCertificateChainPEM"`
+	IdentityCSRPEM              string          `json:"identityCsrPEM"`
+	ServerCsrPEM                string          `json:"serverCsrPEM,omitempty"`
+	ServerCertificatePEM        string          `json:"serverCertificatePEM,omitempty"`
+	ServerCertificateChainPEM   string          `json:"serverCertificateChainPEM,omitempty"`
 
 	// DiscoveryProfiles is the set of DNS record families the RA emits
 	// for this registration. Each element is one of "ANS_DNSAID" or
@@ -123,7 +126,22 @@ type linkDTO struct {
 	Href string `json:"href"`
 }
 
-// Register is the handler for POST /v2/ans/agents.
+func (r registrationRequest) name() (domain.AnsName, error) {
+	if r.Version == nil {
+		return domain.NewVersionlessAnsName(r.AgentHost)
+	}
+	var version string
+	if err := json.Unmarshal(r.Version, &version); err != nil || version == "" {
+		return domain.AnsName{}, domain.NewValidationError("MALFORMED_SEMVER", "omit version or supply a nonempty MAJOR.MINOR.PATCH string")
+	}
+	v, err := domain.ParseSemVer(version)
+	if err != nil {
+		return domain.AnsName{}, err
+	}
+	return domain.NewAnsName(v, r.AgentHost)
+}
+
+// Register accepts an optional version on the V2 management API.
 func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// Limit body size to prevent memory exhaustion from malicious clients.
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MiB
@@ -141,13 +159,7 @@ func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse version + host into an AnsName.
-	semver, err := domain.ParseSemVer(req.Version)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	ansName, err := domain.NewAnsName(semver, req.AgentHost)
+	ansName, err := req.name()
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -160,16 +172,18 @@ func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := h.svc.RegisterAgent(r.Context(), service.RegisterRequest{
-		OwnerID:                   id.Subject,
-		AnsName:                   ansName,
-		DisplayName:               req.AgentDisplayName,
-		Description:               req.AgentDescription,
-		Endpoints:                 eps,
-		IdentityCSRPEM:            req.IdentityCSRPEM,
-		ServerCsrPEM:              req.ServerCsrPEM,
-		ServerCertificatePEM:      req.ServerCertificatePEM,
-		ServerCertificateChainPEM: req.ServerCertificateChainPEM,
-		DiscoveryProfiles:         toDomainDiscoveryProfiles(req.DiscoveryProfiles),
+		OwnerID:                     id.Subject,
+		AnsName:                     ansName,
+		DisplayName:                 req.AgentDisplayName,
+		Description:                 req.AgentDescription,
+		Endpoints:                   eps,
+		IdentityCertificatePEM:      req.IdentityCertificatePEM,
+		IdentityCertificateChainPEM: req.IdentityCertificateChainPEM,
+		IdentityCSRPEM:              req.IdentityCSRPEM,
+		ServerCsrPEM:                req.ServerCsrPEM,
+		ServerCertificatePEM:        req.ServerCertificatePEM,
+		ServerCertificateChainPEM:   req.ServerCertificateChainPEM,
+		DiscoveryProfiles:           toDomainDiscoveryProfiles(req.DiscoveryProfiles),
 	})
 	if err != nil {
 		h.writeError(w, err)
@@ -248,32 +262,28 @@ func mapRegistrationResponse(resp *service.RegisterResponse, r *http.Request) *r
 	}
 	base := schemeOf(r) + "://" + r.Host + "/v2/ans/agents/" + resp.Registration.AgentID
 
-	// Register-time next-steps reflect the deferred-cert flow: certs
-	// only issue once verify-acme proves domain control, so the only
-	// step the operator can take right now is publish a challenge
-	// artifact and call verify-acme.
-	// Production DNS records (TRUST / BADGE / DISCOVERY / TLSA)
-	// don't appear until after verify-acme issues certs — the TLSA
-	// fingerprint can't exist before the server cert does.
-	// The records surface on GET agent detail via registrationPending.dnsRecords
 	return &registrationPendingResponse{
 		AgentID:    resp.Registration.AgentID,
 		Status:     string(resp.Registration.Status),
 		AnsName:    resp.Registration.AnsName.String(),
 		Challenges: buildRegistrationChallenges(resp.Registration),
 		DNSRecords: dnsRecords,
-		NextSteps: []nextStepDTO{
-			{Action: "CONFIGURE_DNS",
-				Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath",
-				Endpoint:    base + "/verify-acme"},
-			{Action: "VALIDATE_DOMAIN",
-				Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live",
-				Endpoint:    base + "/verify-acme"},
-		},
-		ExpiresAt: rfc3339Zero(resp.Registration.CertOrder.ExpiresAt),
+		NextSteps:  registrationSteps(resp.Registration, base),
+		ExpiresAt:  rfc3339Zero(resp.Registration.CertOrder.ExpiresAt),
 		Links: []linkDTO{
 			{Rel: "self", Href: base},
 		},
+	}
+}
+
+func registrationSteps(reg *domain.AgentRegistration, base string) []nextStepDTO {
+	endpoint := base + "/verify-acme"
+	if len(reg.CertOrder.Challenges) == 0 {
+		return []nextStepDTO{{Action: "VALIDATE_DOMAIN", Description: "POST verify-acme to use the account's domain proof", Endpoint: endpoint}}
+	}
+	return []nextStepDTO{
+		{Action: "CONFIGURE_DNS", Description: "Publish one challenge artifact from challenges[]: the DNS-01 TXT record, or the HTTP-01 resource at its httpPath", Endpoint: endpoint},
+		{Action: "VALIDATE_DOMAIN", Description: "Call POST /v2/ans/agents/{agentId}/verify-acme once the challenge artifact is live", Endpoint: endpoint},
 	}
 }
 
@@ -291,28 +301,31 @@ func buildRegistrationChallenges(reg *domain.AgentRegistration) []challengeDTO {
 	if reg.CertOrder.IsZero() {
 		return nil
 	}
-	expiresAt := rfc3339Zero(reg.CertOrder.ExpiresAt)
 	out := make([]challengeDTO, 0, len(reg.CertOrder.Challenges))
 	for _, ch := range reg.CertOrder.Challenges {
-		dto := challengeDTO{
-			Type:             string(ch.Type),
-			Token:            ch.Token,
-			KeyAuthorization: ch.KeyAuthorization,
-			ExpiresAt:        expiresAt,
-		}
-		switch ch.Type {
-		case domain.ChallengeTypeDNS01:
-			dto.DNSRecord = &challengeDNSRecordDTO{
-				Name:  ch.EffectiveDNSRecordName(reg.FQDN()),
-				Type:  "TXT",
-				Value: ch.EffectiveDNSRecordValue(),
-			}
-		case domain.ChallengeTypeHTTP01:
-			dto.HTTPPath = ch.EffectiveHTTPPath()
-		}
-		out = append(out, dto)
+		out = append(out, mapChallenge(ch, reg.FQDN(), reg.CertOrder.ExpiresAt))
 	}
 	return out
+}
+
+func mapChallenge(ch domain.Challenge, host string, expires time.Time) challengeDTO {
+	dto := challengeDTO{
+		Type:             string(ch.Type),
+		Token:            ch.Token,
+		KeyAuthorization: ch.KeyAuthorization,
+		ExpiresAt:        rfc3339Zero(expires),
+	}
+	switch ch.Type {
+	case domain.ChallengeTypeDNS01:
+		dto.DNSRecord = &challengeDNSRecordDTO{
+			Name:  ch.EffectiveDNSRecordName(host),
+			Type:  "TXT",
+			Value: ch.EffectiveDNSRecordValue(),
+		}
+	case domain.ChallengeTypeHTTP01:
+		dto.HTTPPath = ch.EffectiveHTTPPath()
+	}
+	return dto
 }
 
 // schemeOf returns "https" if the request was served over TLS or
