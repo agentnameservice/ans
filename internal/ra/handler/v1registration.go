@@ -160,7 +160,7 @@ type v1AgentDetailResponse struct {
 	AnsName               string                         `json:"ansName"`
 	AgentDisplayName      string                         `json:"agentDisplayName"`
 	AgentDescription      string                         `json:"agentDescription,omitempty"`
-	Version               string                         `json:"version"`
+	Version               string                         `json:"version,omitempty"`
 	AgentHost             string                         `json:"agentHost"`
 	AgentStatus           string                         `json:"agentStatus"`
 	Endpoints             []v1EndpointDTO                `json:"endpoints"`
@@ -419,7 +419,7 @@ func mapV1AgentDetail(reg *domain.AgentRegistration, endpoints []domain.AgentEnd
 		AnsName:               reg.AnsName.String(),
 		AgentDisplayName:      reg.Details.DisplayName,
 		AgentDescription:      reg.Details.Description,
-		Version:               reg.AnsName.Version().String(),
+		Version:               reg.AnsName.VersionString(),
 		AgentHost:             reg.FQDN(),
 		AgentStatus:           string(reg.Status),
 		Endpoints:             eps,

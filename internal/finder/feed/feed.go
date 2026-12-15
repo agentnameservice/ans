@@ -56,9 +56,7 @@ func (r EventPageResponse) MarshalJSON() ([]byte, error) {
 
 // EventItem is one ANS lifecycle event in the feed stream.
 //
-// Mirrors swagger_ans.json `definitions.EventItem`. Required fields per
-// the swagger: logId, eventType, createdAt, agentId, ansName, agentHost,
-// version. All display and endpoint fields are optional on the wire.
+// A version is present only for a versioned name.
 type EventItem struct {
 	// LogID uniquely identifies this event in the stream.
 	LogID string `json:"logId"`
@@ -71,7 +69,7 @@ type EventItem struct {
 	ExpiresAt string `json:"expiresAt,omitempty"`
 	// AgentID is the agent's UUID.
 	AgentID string `json:"agentId"`
-	// AnsName is the fully qualified ANS name: ans://{version}.{agentHost}.
+	// AnsName is the fully qualified ANS name: ans://[v{version}.]{agentHost}.
 	AnsName string `json:"ansName"`
 	// AgentHost is the agent's hosting domain (FQDN).
 	AgentHost string `json:"agentHost"`
@@ -80,7 +78,7 @@ type EventItem struct {
 	// AgentDescription describes the agent. Optional.
 	AgentDescription string `json:"agentDescription,omitempty"`
 	// Version is the agent's semantic version.
-	Version string `json:"version"`
+	Version string `json:"version,omitempty"`
 	// ProviderID is the provider identifier associated with the agent,
 	// if any. Optional.
 	ProviderID string `json:"providerId,omitempty"`
@@ -155,59 +153,21 @@ const (
 	TransportHTTP           = "HTTP"
 )
 
-// Validate enforces the EventItem's contract rules — the structural
-// invariants the Finder relies on before projecting an event. Contract
-// rules live with the contract type so every consumer of the feed gets
-// the same gate. It checks the full contract:
-//
-//   - required-field presence (logId, eventType, createdAt, agentId,
-//     ansName, agentHost, version);
-//   - all the tombstone-key invariants below (ValidateIdentityKeys).
-//
-// Validate does NOT check eventType against the known enum — an
-// unrecognized eventType is a projection-time concern (the producer's
-// enum may grow), not a structural feed error.
-//
-// The lifecycle-aware caller runs ValidateIdentityKeys before deciding
-// whether an event tombstones, and only runs this full Validate on the
-// Active path. A field this method requires but ValidateIdentityKeys
-// does not (eventType, agentHost, version) is therefore an Active-path
-// requirement: a REVOKED/DEPRECATED event missing it still tombstones.
+// Validate checks a live projection. Tombstones only need the identity keys.
 func (e EventItem) Validate() error {
-	required := []struct {
-		name  string
-		value string
-	}{
-		{"eventType", e.EventType},
-		{"agentHost", e.AgentHost},
-		{"version", e.Version},
+	if strings.TrimSpace(e.EventType) == "" {
+		return fmt.Errorf("feed: EventItem missing required field %q", "eventType")
 	}
-	for _, f := range required {
-		if strings.TrimSpace(f.value) == "" {
-			return fmt.Errorf("feed: EventItem missing required field %q", f.name)
-		}
-	}
-	return e.ValidateIdentityKeys()
+	return e.validateIdentityKeys(true)
 }
 
-// ValidateIdentityKeys checks only the tombstone-key fields — the
-// minimal set a tombstone is built from, and the only fields a
-// REVOKED/DEPRECATED event needs to be structurally sound:
-//
-//   - logId is present;
-//   - agentId is a UUID;
-//   - createdAt is an RFC 3339 timestamp;
-//   - ansName parses as an ANS name AND its FQDN equals the lowercased
-//     agentHost (binds the host to the ansName in one step, which also
-//     syntax-validates agentHost via domain.ParseAnsName's RFC 1123
-//     hostname check, so a present-and-bound agentHost is implied here).
-//
-// It deliberately does NOT require eventType, agentHost-presence, or
-// version: those are Active-path requirements (see Validate). Splitting
-// the checks this way is the validation-layer half of the lifecycle
-// safety rule — a revocation must not be dropped because of a field it
-// never reads.
+// ValidateIdentityKeys ignores version metadata so an incomplete revocation
+// still removes the registration from discovery.
 func (e EventItem) ValidateIdentityKeys() error {
+	return e.validateIdentityKeys(false)
+}
+
+func (e EventItem) validateIdentityKeys(checkVersion bool) error {
 	if strings.TrimSpace(e.LogID) == "" {
 		return fmt.Errorf("feed: EventItem missing required field %q", "logId")
 	}
@@ -231,6 +191,9 @@ func (e EventItem) ValidateIdentityKeys() error {
 		)
 	}
 
+	if checkVersion && parsed.HasVersion() != (strings.TrimSpace(e.Version) != "") {
+		return fmt.Errorf("feed: EventItem version %q is inconsistent with the name form", e.Version)
+	}
 	return nil
 }
 

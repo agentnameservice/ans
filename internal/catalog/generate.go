@@ -85,13 +85,8 @@ func BuildEntry(reg *domain.AgentRegistration, opts Options) (Entry, error) {
 		}
 	}
 
-	// Gate 1: versioned only. Every catalog-eligible registration
-	// carries a version (the ANSName is ans://{version}.{agentHost}),
-	// which also keeps (identifier, version) unique by construction
-	// (§3.4). Structurally always true in this RA — there is no
-	// versionless registration path — but enforced honestly for spec
-	// fidelity and any future base-only profile.
-	if reg.AnsName.IsZero() || reg.AnsName.Version().IsZero() {
+	// The catalog keys entries by (identifier, version).
+	if !reg.AnsName.HasVersion() {
 		return Entry{}, &NotEligibleError{
 			Reason: ReasonNoVersion,
 			msg:    "registration has no version; only versioned registrations are catalog-eligible",

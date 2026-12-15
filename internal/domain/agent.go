@@ -39,13 +39,13 @@ type AgentRegistration struct {
 	// ID is the database primary key (zero for unsaved registrations).
 	ID int64 `json:"id,omitempty"`
 
-	// AgentID is the immutable UUID that persists across versions.
+	// AgentID is the immutable UUID of this registration.
 	AgentID string `json:"agentId"`
 
 	// OwnerID identifies the authenticated user who owns this registration.
 	OwnerID string `json:"ownerId"`
 
-	// AnsName is the versioned agent name (ans://v1.0.0.agent.example.com).
+	// AnsName is the assigned name, with or without a version.
 	AnsName AnsName `json:"ansName"`
 
 	// Status is the current lifecycle state.
@@ -357,7 +357,7 @@ func (r *AgentRegistration) AllowsSupersede(newVersion SimplifiedSemVer) bool {
 	if r.Status != StatusActive {
 		return false
 	}
-	return newVersion.GreaterThan(r.AnsName.Version())
+	return r.AnsName.HasVersion() && newVersion.GreaterThan(r.AnsName.Version())
 }
 
 // FQDN returns the lowercase FQDN from the ANS name.

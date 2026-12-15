@@ -23,7 +23,7 @@ type listItem struct {
 	AgentID               string        `json:"agentId"`
 	AgentDisplayName      string        `json:"agentDisplayName"`
 	AgentDescription      string        `json:"agentDescription,omitempty"`
-	Version               string        `json:"version"`
+	Version               string        `json:"version,omitempty"`
 	AgentHost             string        `json:"agentHost"`
 	AnsName               string        `json:"ansName"`
 	Status                string        `json:"status"`
@@ -44,7 +44,7 @@ func mapListResponse(res *service.ListResult) listResponse {
 			AgentID:               reg.AgentID,
 			AgentDisplayName:      reg.Details.DisplayName,
 			AgentDescription:      reg.Details.Description,
-			Version:               reg.AnsName.Version().String(),
+			Version:               reg.AnsName.VersionString(),
 			AgentHost:             reg.AnsName.FQDN(),
 			AnsName:               reg.AnsName.String(),
 			Status:                string(reg.Status),
@@ -76,7 +76,7 @@ type agentDetails struct {
 	AgentID               string                       `json:"agentId"`
 	AgentDisplayName      string                       `json:"agentDisplayName"`
 	AgentDescription      string                       `json:"agentDescription,omitempty"`
-	Version               string                       `json:"version"`
+	Version               string                       `json:"version,omitempty"`
 	AgentHost             string                       `json:"agentHost"`
 	AnsName               string                       `json:"ansName"`
 	AgentStatus           string                       `json:"agentStatus"`
@@ -130,7 +130,7 @@ func mapAgentDetails(res *service.DetailResult, r *http.Request, svc *service.Re
 		AgentID:               reg.AgentID,
 		AgentDisplayName:      reg.Details.DisplayName,
 		AgentDescription:      reg.Details.Description,
-		Version:               reg.AnsName.Version().String(),
+		Version:               reg.AnsName.VersionString(),
 		AgentHost:             reg.AnsName.FQDN(),
 		AnsName:               reg.AnsName.String(),
 		AgentStatus:           string(reg.Status),

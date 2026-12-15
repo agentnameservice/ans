@@ -68,7 +68,7 @@ type FeedEventItem struct {
 	AgentHost        string         `json:"agentHost"`
 	AgentDisplayName string         `json:"agentDisplayName,omitempty"`
 	AgentDescription string         `json:"agentDescription,omitempty"`
-	Version          string         `json:"version"`
+	Version          string         `json:"version,omitempty"`
 	ProviderID       string         `json:"providerId,omitempty"`
 	Endpoints        []FeedEndpoint `json:"endpoints,omitempty"`
 }

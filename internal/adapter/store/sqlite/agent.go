@@ -239,7 +239,7 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
 			agent.OwnerID,
 			agent.AnsName.String(),
 			agent.AnsName.FQDN(),
-			agent.AnsName.Version().String(),
+			agent.AnsName.VersionString(),
 			string(agent.Status),
 			agent.Details.DisplayName,
 			agent.Details.Description,

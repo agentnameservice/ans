@@ -30,18 +30,13 @@ func BadgeRecord(reg *domain.AgentRegistration, tlPublicBaseURL string) []domain
 	if len(reg.Endpoints) == 0 {
 		return nil
 	}
-	// version= carries the v-prefixed ANSName version segment (ANS-3
-	// §6.3), matching the leading label of the ANS name — not the bare
-	// semver.
-	version := reg.AnsName.VersionSegment()
 	badgeURL := reg.Endpoints[0].AgentURL
 	if tlPublicBaseURL != "" && reg.AgentID != "" {
 		// tlPublicBaseURL is validated at config load (https, no
 		// query/fragment/userinfo), so JoinPath cannot fail here.
 		badgeURL, _ = url.JoinPath(tlPublicBaseURL, "v1", "agents", reg.AgentID)
 	}
-	value := fmt.Sprintf("v=ans-badge1; version=%s; url=%s",
-		version, badgeURL)
+	value := "v=ans-badge1;" + txtVersion(reg.AnsName) + " url=" + badgeURL
 	return []domain.ExpectedDNSRecord{{
 		Name:     fmt.Sprintf("_ans-badge.%s", reg.FQDN()),
 		Type:     domain.DNSRecordTXT,
@@ -50,4 +45,11 @@ func BadgeRecord(reg *domain.AgentRegistration, tlPublicBaseURL string) []domain
 		Required: true,
 		TTL:      3600,
 	}}
+}
+
+func txtVersion(name domain.AnsName) string {
+	if version := name.VersionSegment(); version != "" {
+		return " version=" + version + ";"
+	}
+	return ""
 }

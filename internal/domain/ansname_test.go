@@ -95,14 +95,41 @@ func TestParseAnsName(t *testing.T) {
 		assert.ErrorIs(t, err, ErrValidation)
 	})
 
-	t.Run("should reject missing v prefix", func(t *testing.T) {
-		_, err := ParseAnsName("ans://1.0.0.agent.example.com")
-		assert.ErrorIs(t, err, ErrValidation)
+	t.Run("host labels that do not form a complete prefix", func(t *testing.T) {
+		for _, host := range []string{"1.0.0.agent.example.com", "v1.0.agent.example.com", "v1.payments.example.com", "example.org"} {
+			n, err := ParseAnsName("ans://" + host)
+			require.NoError(t, err)
+			assert.False(t, n.HasVersion())
+			assert.Empty(t, n.VersionString())
+			assert.Empty(t, n.VersionSegment())
+			assert.Equal(t, host, n.FQDN())
+			assert.Equal(t, "ans://"+host, n.String())
+		}
 	})
 
-	t.Run("should reject malformed version", func(t *testing.T) {
-		_, err := ParseAnsName("ans://v1.0.agent.example.com")
-		assert.ErrorIs(t, err, ErrValidation)
+	t.Run("explicit zero is versioned", func(t *testing.T) {
+		n, err := ParseAnsName("ANS://V0.0.0.Agent.Example.COM")
+		require.NoError(t, err)
+		assert.True(t, n.HasVersion())
+		assert.Equal(t, "0.0.0", n.VersionString())
+		assert.Equal(t, "ans://v0.0.0.agent.example.com", n.String())
+	})
+
+	t.Run("reserved prefixes require an explicit version", func(t *testing.T) {
+		for _, host := range []string{"v1.2.3.example.com", "V01.02.3.example.com"} {
+			_, err := NewVersionlessAnsName(host)
+			assert.ErrorIs(t, err, ErrValidation)
+			n, err := NewAnsName(mustSemVer(1, 0, 0), host)
+			require.NoError(t, err)
+			assert.Equal(t, strings.ToLower(host), n.FQDN())
+		}
+	})
+
+	t.Run("malformed names", func(t *testing.T) {
+		for _, authority := range []string{"v01.2.3.example.com", "v99999999999999999999999.2.3.example.com", "v1.2.3.local", "example.org.", "user@example.org", "example.org:443", "example.org/", "example.org?", "example.org#", " example.org"} {
+			_, err := ParseAnsName("ans://" + authority)
+			assert.ErrorIs(t, err, ErrValidation, authority)
+		}
 	})
 
 	t.Run("should reject missing host", func(t *testing.T) {

@@ -10,6 +10,19 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
+func TestVersionlessTXT(t *testing.T) {
+	reg := mustReg(t, "agent.example.com", []domain.AgentEndpoint{
+		{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com/a2a"},
+	}, nil)
+	name, err := domain.NewVersionlessAnsName(reg.FQDN())
+	require.NoError(t, err)
+	reg.AnsName = name
+	records := TXTProfile{}.Records(reg)
+	require.Len(t, records, 3)
+	assert.Equal(t, "v=ans1; p=a2a; mode=direct; url=https://agent.example.com/a2a", records[0].Value)
+	assert.Equal(t, "v=ans-badge1; url=https://agent.example.com/a2a", records[2].Value)
+}
+
 func TestTXTProfile_ID(t *testing.T) {
 	assert.Equal(t, domain.DiscoveryProfileANSTXT, TXTProfile{}.ID())
 }

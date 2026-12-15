@@ -38,11 +38,15 @@ func ParseSemVer(s string) (SimplifiedSemVer, error) {
 	}
 
 	parts := strings.Split(s, ".")
-	major, _ := strconv.Atoi(parts[0])
-	minor, _ := strconv.Atoi(parts[1])
-	patch, _ := strconv.Atoi(parts[2])
-
-	return SimplifiedSemVer{major: major, minor: minor, patch: patch}, nil
+	var v SimplifiedSemVer
+	for i, component := range []*int{&v.major, &v.minor, &v.patch} {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return SimplifiedSemVer{}, NewValidationError("MALFORMED_SEMVER", "version component exceeds supported range")
+		}
+		*component = n
+	}
+	return v, nil
 }
 
 // Major returns the major version component.
