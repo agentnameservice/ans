@@ -285,39 +285,8 @@ type VerifyACMEResult struct {
 	Pending bool
 }
 
-// VerifyACME advances the registration from PENDING_VALIDATION to
-// PENDING_DNS. This is the choke point where "caller proved domain
-// control" meets "caller gets certs": the RA does NOT sign anything
-// at register time, because without domain validation the cert
-// would vouch for a hostname nobody verified the caller owns.
-//
-// Steps:
-//
-//  1. Challenge gate: confirm at least one of the order's
-//     domain-control challenge artifacts (DNS-01 TXT record or
-//     HTTP-01 resource) is published. Unconditional while the order
-//     awaits validation — the issuer is never invoked before the
-//     gate passes, regardless of which issuer adapter is wired.
-//  2. If a server CSR was submitted at registration (CSR path),
-//     finalize the certificate order via the issuer port and persist
-//     the resulting cert through the BYOC store (same struct covers
-//     both paths downstream). Asynchronous providers may leave the
-//     order ISSUING — the call returns Pending (nothing signed) and
-//     a later verify-acme re-drives the finalize. BYOC registrations
-//     skip this step — the operator's cert was saved at register
-//     time.
-//  3. Sign the identity CSR via the private identityCA — only after
-//     ownership is fully proven (the public provider's validation on
-//     the CSR path, the RA's gate for BYOC). Persist the resulting
-//     cert + mark the CSR SIGNED.
-//  4. Transition the aggregate to PENDING_DNS (the order reaches
-//     COMPLETED in the same transaction).
-//
-// Idempotent: if the registration is already past PENDING_VALIDATION,
-// return the current state without erroring — matches the reference's
-// "if already progressed, succeed silently" semantics. Re-driven
-// calls on an ISSUING order skip the gate only when an earlier RA
-// verification was persisted, and only re-attempt the finalize.
+// VerifyACME checks owner proof before issuance. An asynchronous issuer
+// leaves the registration pending until a later call completes the order.
 func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*VerifyACMEResult, error) {
 	now := s.clock()
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
@@ -350,46 +319,25 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 		reg.Endpoints = eps.Endpoints
 	}
 
-	// 1. Domain-control challenge gate.
 	verified, err := s.gateOrderChallenges(ctx, reg, now)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. CSR-path server cert: finalize the certificate order via the
-	//    issuer port — validate + mark up front, persist below inside
-	//    the tx. Asynchronous providers may report the order still
-	//    pending: persist only the ISSUING order state without
-	//    advancing the lifecycle, and let a later verify-acme re-drive
-	//    the finalize. Nothing is signed on the pending path — on the
-	//    ACME path the provider's own validation is the authoritative
-	//    ownership proof, and the identity cert below is provisioned
-	//    only once it succeeds.
 	serverCSR, err := s.certs.FindLatestPendingCSRByType(ctx, agentID, domain.CSRTypeServer)
 	if err != nil {
 		return nil, err
 	}
 	var byocCert *domain.ByocServerCertificate
 	var signedSrv domain.AgentCSR
-	// Finalize only the server CSR that belongs to this registration's
-	// certificate order — one created via the issuer's CreateOrder,
-	// which always stamps an OrderRef (the self-CA uses a "selfca-…"
-	// handle, ACME the order URL). A BYOC registration's order is
-	// self-issued with an empty ref and its cert already exists; a
-	// stray server CSR submitted out-of-band to such an agent (the
-	// POST /certificates/server route accepts CSRs in any state) must
-	// NOT be finalized here — doing so would issue a second cert over
-	// the operator's BYOC cert, and against an ACME issuer would 500
-	// on the empty order ref. Leave it untouched; the agent advances.
+	// A BYOC order has no issuer reference. An independently submitted
+	// server CSR cannot replace the registration's BYOC certificate.
 	if serverCSR != nil && reg.CertOrder.OrderRef != "" {
 		outcome, err := s.finalizeServerOrder(ctx, reg, serverCSR, verified, now)
 		if err != nil {
 			return nil, err
 		}
 		if outcome.pending {
-			if err := s.agents.Save(ctx, reg); err != nil {
-				return nil, err
-			}
 			return &VerifyACMEResult{Registration: reg, Now: now, Pending: true}, nil
 		}
 		byocCert = outcome.cert
@@ -404,32 +352,18 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 	}
 	reg.IdentityCSR = signedID
 
-	// 4. Transition to PENDING_DNS in-memory; the tx below commits it.
-	//    The order completes in the same step: for the CSR path the
-	//    certificate landed, for BYOC domain control was proven — the
-	//    only thing its self-issued order tracks. Legacy registrations
-	//    without a persisted order have nothing to complete.
-	if !reg.CertOrder.IsZero() {
-		if err := reg.CertOrder.MarkCompleted(); err != nil {
-			return nil, err
-		}
+	if err := reg.CertOrder.MarkCompleted(); err != nil {
+		return nil, err
 	}
 	if err := reg.AdvanceToPendingDNS(); err != nil {
 		return nil, err
 	}
 
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
-		// Identity cert: persisted only when the agent registered with
-		// an identity CSR. SaveCSR upserts on csr_id so the same row
-		// flips PENDING → SIGNED.
-		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
-		if err != nil {
+		if err := s.requireProof(txCtx, reg); err != nil {
 			return err
 		}
-		if current.Status != domain.StatusPendingValidation {
-			return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration is no longer awaiting validation")
-		}
-		if err := s.requireProof(txCtx, reg); err != nil {
+		if err := s.saveValidationState(txCtx, reg); err != nil {
 			return err
 		}
 		if signedID != nil {
@@ -450,40 +384,28 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 				return err
 			}
 		}
-		return s.agents.Save(txCtx, reg)
+		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	// No TL emit on verify-acme. Both V1 and V2 lanes use the
-	// V1-aligned terminal-only event model: the single
-	// AGENT_REGISTERED leaf fires at verify-dns (ACTIVE transition).
-
 	return &VerifyACMEResult{Registration: reg, Now: now}, nil
 }
 
-// gateOrderChallenges is the domain-control challenge gate. It runs
-// before every issuer invocation, regardless of which issuer adapter
-// is wired:
-//
-//   - PENDING order → at least one challenge artifact must be
-//     verified as published (DNS-01 TXT or HTTP-01 resource);
-//     otherwise 422 ACME_CHALLENGE_MISSING. Expired challenge
-//     windows are 422 ACME_CHALLENGE_EXPIRED.
-//   - ISSUING order → gate skipped only when the RA has persisted a
-//     verified challenge from an earlier call. Provider authorization
-//     alone never substitutes for the current owner's proof.
-//   - FAILED order → 422 CERT_ORDER_FAILED; the operator cancels and
-//     re-registers.
-//
-// Returns the challenge types found published so ACME-style issuers
-// can answer exactly the satisfied challenge (answering an
-// unsatisfied one would invalidate the authorization). A passing gate
-// also records the satisfied type on reg.CertOrder — the terminal
-// attestation's `domainValidation` method token is derived from it in
-// a later call (verify-dns), so it must survive on the aggregate.
-//
-// Legacy zero-value orders fail closed because no proof can be checked.
+// Provider calls run outside the transaction. A late response must not
+// supersede another request's completed, failed or cancelled order.
+func (s *RegistrationService) saveValidationState(tx context.Context, reg *domain.AgentRegistration) error {
+	current, err := s.agents.FindByAgentID(tx, reg.AgentID)
+	if err != nil {
+		return err
+	}
+	if current.Status != domain.StatusPendingValidation || current.CertOrder.State == domain.OrderStateFailed {
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration is no longer awaiting validation")
+	}
+	return s.agents.Save(tx, reg)
+}
+
+// gateOrderChallenges returns only the verified artifacts to the issuer.
+// An issuing order still requires eligible owner proof on resumption.
 func (s *RegistrationService) gateOrderChallenges(
 	ctx context.Context, reg *domain.AgentRegistration, now time.Time,
 ) ([]domain.ChallengeType, error) {
@@ -495,10 +417,6 @@ func (s *RegistrationService) gateOrderChallenges(
 	case order.State == domain.OrderStateIssuing && order.VerifiedChallenge.IsValid():
 		return nil, s.requireProof(ctx, reg)
 	case order.State == domain.OrderStateFailed:
-		// 422 (validation), not 409: the spec documents only 422 on
-		// verify-acme. Recovery is to cancel (POST /revoke — cancel
-		// permits a failed order) then register a new version; the
-		// ANS name is immutable once used.
 		return nil, domain.NewValidationError("CERT_ORDER_FAILED",
 			"certificate order failed terminally; cancel this registration (POST /revoke) and register a new version")
 	case order.State != domain.OrderStatePending && order.State != domain.OrderStateIssuing:
@@ -506,10 +424,6 @@ func (s *RegistrationService) gateOrderChallenges(
 			"registration has no pending order with verifiable domain-control proof")
 	}
 	if order.IsExpired(now) {
-		// A lapsed-window order stays PENDING (expiry doesn't change
-		// State), so cancel refuses it — the agent-expiry sweeper
-		// retires it instead. Guide the operator to the action that
-		// actually works.
 		return nil, domain.NewValidationError("ACME_CHALLENGE_EXPIRED",
 			"the domain-control challenge window has expired; this registration will auto-expire — register a new version to retry")
 	}
@@ -597,11 +511,7 @@ type serverOrderOutcome struct {
 // VerifyACME to keep the orchestrator under the funlen bound; the
 // issuance + validation don't need to hold the SQLite write lock.
 //
-// Pending orders (port.ErrOrderPending) flip the order to ISSUING and
-// report pending. Terminal provider failures (port.ErrOrderFailed)
-// mark the order FAILED, persist it, and surface 422 — the lifecycle
-// status stays PENDING_VALIDATION so the operator can cancel and
-// re-register without the ANS name being burned by a FAILED agent.
+// Only a completed server order permits identity issuance.
 func (s *RegistrationService) finalizeServerOrder(
 	ctx context.Context, reg *domain.AgentRegistration,
 	serverCSR *domain.AgentCSR, verified []domain.ChallengeType, now time.Time,
@@ -618,20 +528,26 @@ func (s *RegistrationService) finalizeServerOrder(
 		Verified: verified,
 	})
 	switch {
-	case errors.Is(err, port.ErrOrderPending):
-		if merr := reg.CertOrder.MarkIssuing(); merr != nil {
-			return serverOrderOutcome{}, merr
+	case errors.Is(err, port.ErrOrderPending), errors.Is(err, port.ErrOrderFailed):
+		pending := errors.Is(err, port.ErrOrderPending)
+		if pending {
+			err = reg.CertOrder.MarkIssuing()
+		} else {
+			err = reg.CertOrder.MarkFailed()
 		}
-		return serverOrderOutcome{pending: true}, nil
-	case errors.Is(err, port.ErrOrderFailed):
-		if merr := reg.CertOrder.MarkFailed(); merr != nil {
-			return serverOrderOutcome{}, merr
+		if err != nil {
+			return serverOrderOutcome{}, err
 		}
-		if perr := s.agents.Save(ctx, reg); perr != nil {
-			return serverOrderOutcome{}, perr
+		if err := s.uow.Run(ctx, func(tx context.Context) error {
+			return s.saveValidationState(tx, reg)
+		}); err != nil {
+			return serverOrderOutcome{}, err
+		}
+		if pending {
+			return serverOrderOutcome{pending: true}, nil
 		}
 		return serverOrderOutcome{}, domain.NewValidationError("CERT_ORDER_FAILED",
-			"certificate provider reported a terminal order failure; cancel this registration (POST /revoke) and register a new version")
+			"certificate provider reported a terminal order failure; cancel this registration (POST /revoke) and register again")
 	case err != nil:
 		return serverOrderOutcome{}, certificateProviderError(err, "SERVER_CERT_ISSUE_FAILED", "failed to issue server cert")
 	}

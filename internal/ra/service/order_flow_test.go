@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/agentnameservice/ans/internal/adapter/cert"
 	"github.com/agentnameservice/ans/internal/adapter/cert/acmetest"
 	"github.com/agentnameservice/ans/internal/adapter/dns"
@@ -124,9 +126,10 @@ func mustErrCode(t *testing.T, err error, wantCode string) {
 // CreateOrder delegates to the real CA so challenge relay stays
 // realistic.
 type asyncIssuer struct {
-	real         port.ServerCertificateIssuer
-	pendingCalls int
-	failOrder    bool
+	real           port.ServerCertificateIssuer
+	pendingCalls   int
+	failOrder      bool
+	beforeResponse func()
 	// lastVerified records what the service claimed was verified, so
 	// tests can assert the RA only tells providers about challenges
 	// it actually checked.
@@ -139,6 +142,9 @@ func (a *asyncIssuer) CreateOrder(ctx context.Context, req port.CreateOrderReque
 
 func (a *asyncIssuer) FinalizeOrder(ctx context.Context, req port.FinalizeOrderRequest) (*port.IssuedCert, error) {
 	a.lastVerified = req.Verified
+	if a.beforeResponse != nil {
+		a.beforeResponse()
+	}
 	if a.failOrder {
 		return nil, port.ErrOrderFailed
 	}
@@ -183,12 +189,35 @@ func rebuildWithIssuer(fx *regFixture, issuer port.ServerCertificateIssuer, dnsV
 	return svc
 }
 
-// TestVerifyACME_AsyncIssuer_PendingThenCompletes drives the full
-// asynchronous-provider flow: the first verify-acme passes the gate,
-// signs the identity cert, parks the order in ISSUING without
-// advancing the lifecycle, and a re-POSTed verify-acme skips the gate
-// and finalizes to PENDING_DNS. This is the contract an ACME adapter
-// (Let's Encrypt) plugs into.
+func TestLateProviderResponseCannotUndoActivation(t *testing.T) {
+	for _, result := range []string{"pending", "failed"} {
+		t.Run(result, func(t *testing.T) {
+			fx := newRegFixture(t)
+			ctx := t.Context()
+			reg, err := fx.svc.RegisterAgent(ctx, fx.req)
+			require.NoError(t, err)
+			id := reg.Registration.AgentID
+			issuer := &asyncIssuer{
+				real: fx.serverCA, pendingCalls: 1, failOrder: result == "failed",
+				beforeResponse: func() {
+					_, err := fx.svc.VerifyACME(ctx, id)
+					require.NoError(t, err)
+					_, err = fx.svc.VerifyDNS(ctx, id)
+					require.NoError(t, err)
+				},
+			}
+			svc := rebuildWithIssuer(fx, issuer, dns.NewNoopVerifier(), nil)
+			_, err = svc.VerifyACME(ctx, id)
+			require.ErrorIs(t, err, domain.ErrConflict)
+			current, err := fx.agents.FindByAgentID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, domain.StatusActive, current.Status)
+			require.Equal(t, domain.OrderStateCompleted, current.CertOrder.State)
+			require.Len(t, fx.sealer.sealed(), 1)
+		})
+	}
+}
+
 func TestVerifyACME_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
