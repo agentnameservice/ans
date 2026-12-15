@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"gopkg.in/yaml.v3"
 
 	"github.com/agentnameservice/ans/internal/adapter/docsui"
 )
@@ -94,6 +95,10 @@ func TestEmbeddedSpecs_MatchCanonical(t *testing.T) {
 			canon, err := io.ReadAll(f)
 			if err != nil {
 				t.Fatalf("read canonical: %v", err)
+			}
+			var spec map[string]any
+			if err := yaml.Unmarshal(canon, &spec); err != nil {
+				t.Fatalf("invalid OpenAPI YAML in %s: %v", p.canonical, err)
 			}
 			if !bytes.Equal(canon, p.embedded) {
 				t.Fatalf("embedded %s spec drifted from %s — run `make docs-sync`",

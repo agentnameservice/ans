@@ -556,7 +556,7 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusGone)
-			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are not issued for terminal-state agents"}`))
+			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are unavailable while the registration is expired or revoked"}`))
 			return
 		}
 		h.writeError(w, err)

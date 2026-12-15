@@ -3,33 +3,11 @@ info:
   title: ANS Transparency Log API
   version: "2.0.0"
   description: |
-    OpenAPI contract for the ANS Transparency Log (`ans-tl`). Paths
-    match the reference TL's swagger byte-for-byte — `/v1/agents/*`,
-    `/v1/log/*`, `/v1/internal/*`, C2SP tlog-tiles at root
-    (`/checkpoint`, `/root-keys`, `/tile/*`), and
-    `/internal/v1/producer-keys/*` for admin CRUD.
-
-    Behavioral parity with the reference TL:
-
-      - Event envelope is the V2 shape — nested `{payload:{logId,
-        producer:{event, keyId, signature}}, schemaVersion:"V2",
-        signature, status}`. V2 evolves the reference V1 with
-        unified `identityCerts[]` / `serverCerts[]` arrays, typed
-        `dnsRecordsProvisioned[]` records, and `SHA256:`-prefixed
-        fingerprints. V0 + V1 schemas are served for historical
-        verifier backwards compatibility (never emitted).
-      - Receipts are SCITT COSE_Sign1 (RFC 8152 tag 18) with VDS 1
-        (RFC 9162_SHA256) and the VDP inclusion proof in the
-        unprotected header (label 396). The signature covers the
-        protected header and the attached event; the inclusion proof
-        is not signed. See `internal/tl/receipt/constants.go` for the
-        concrete labels.
-      - `/root-keys` emits the sumdb-note verification format
-        byte-for-byte compatible with the reference.
-      - `/internal/v1/producer-keys` admin routes match the reference
-        swagger.yaml snake_case DTOs; the only ans-only extension is
-        `GET /internal/v1/producer-keys/{key_id}` (reference doesn't
-        expose single-record lookup).
+    New agent events use V3. Deliver earlier signed V1 and V2 submissions
+    on their original routes, with the original bytes and signatures. The
+    public badge and audit URLs serve each entry in its signed format.
+    Read schemaVersion before interpreting the payload. Verified Identity
+    entries use V2. The schema references resolve on this log's origin.
 
 servers:
   - url: /
@@ -63,24 +41,9 @@ paths:
   /v1/internal/agents/event:
     post:
       tags: [Transparency Log]
-      summary: Append a signed event to the log
-      description: |
-        Accepts a JCS-canonicalized producer-event body signed with a
-        detached JWS (`X-Signature` header). Successful appends return
-        the Tessera-assigned leaf index and hash; duplicate submissions
-        (same SHA-256(inner event JCS)) return 200 with the original
-        leaf so outbox retries are idempotent. Repeating the latest
-        agent state with only timestamp/issuedAt changed also echoes
-        its original leaf. Conflicting agent bindings, repeated
-        registration, reversed terminal states, and older lifecycle
-        events are rejected before append. A renewal with changed
-        attestation state can append again for the same FQDN/version.
-        The versioned ANS name remains bound to its first agent ID, including
-        after revocation. Current agent-state policy also requires the original
-        raId; additional signing keys for that raId are governed by producer-key trust.
-        These agent lifecycle checks are separate from content-hash deduplication.
+      summary: Append a signed V1 agent event to the log
       operationId: appendEvent
-      parameters:
+      parameters: &agentEventSignature
         - name: X-Signature
           in: header
           required: true
@@ -88,44 +51,46 @@ paths:
             Detached JWS compact serialization over the raw request
             body. Header shape:
             `{alg:ES256, kid:<producer-keyId>, typ:JWT, timestamp:<unix-seconds>, raid:<raId>}`.
-            The `raid` value must match the `raId` in the body.
+            The `raid` value identifies the signing RA instance for this run and
+            must match the `raId` in the body when present. Another enrolled
+            instance may sign a later event for the registration (ANS-4 section 6).
           schema:
             type: string
       requestBody:
         required: true
-        description: JCS-canonicalized inner producer event (≤ 256 KiB).
+        description: &agentEventBody |
+          JCS-canonicalized inner producer event (≤ 256 KiB). After producer
+          authentication, an exact retry on the original route returns the
+          existing append result. For a new leaf, including first delivery of
+          an event signed before adoption, the TL MUST validate against `NewV1AgentEvent`
+          on V1 or `NewV2AgentEvent` on V2. For a renewal it also checks the
+          registration's required certificate groups. Once the first V3 event
+          seals for a registration, these routes accept only exact retries for
+          that registration (ANS-4 §§4.1 and 5.2).
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ProducerEvent'
-      responses:
+              $ref: '#/components/schemas/V1AgentEvent'
+      responses: &agentEventResponses
         '200':
           description: |
-            Event logged. On a duplicate submission (identical
-            inner-event JCS hash) the response carries
-            `duplicate: true` + the pre-existing leaf so retries are
-            idempotent. Matches the reference TL's status-code and
-            body shape.
-            Only identical canonical producer-event bytes are duplicates;
-            changes to signed timestamps do not qualify as retries.
+            The event has been sealed. An exact retry returns the original
+            log position with `duplicate: true`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AppendResponse'
-        '413':
-          description: Request body exceeds 256 KiB.
+        '409':
+          description: |
+            AGENT_STATE_CONFLICT or STALE_AGENT_EVENT. Agent IDs retain their
+            assigned host and name. A versionless name may move to another ID
+            only after a sealed revocation. A renewal preserves deprecation.
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
-        '409':
-          description: |
-            Lifecycle conflict (`AGENT_STATE_CONFLICT`) or stale nonterminal
-            event (`STALE_AGENT_EVENT`). A versioned name and agent ID remain
-            bound to their original registration authority. REVOKED is terminal;
-            DEPRECATED may only transition to REVOKED. Revocation is accepted
-            despite a producer clock rollback. Identity events do not use this
-            agent lifecycle policy.
+        '413':
+          description: Request body exceeds 256 KiB.
           content:
             application/problem+json:
               schema:
@@ -141,89 +106,38 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
 
-  # ──────────────────────────────────────────────────────────────
-  # Transparency Log — verifier reads (public under public-read)
-  # ──────────────────────────────────────────────────────────────
   /v2/internal/agents/event:
     post:
       tags: [Transparency Log]
       summary: Append a signed V2 agent event to the log
-      description: |
-        Accepts a V2 JCS-canonicalized producer-event body signed with a
-        detached JWS (`X-Signature` header). Successful appends return
-        the Tessera-assigned leaf index and hash; duplicate submissions
-        (same SHA-256(inner event JCS)) return 200 with the original
-        leaf so outbox retries are idempotent. Repeating the latest
-        agent state with only timestamp/issuedAt changed also echoes
-        its original leaf. Conflicting agent bindings, repeated
-        registration, reversed terminal states, and older lifecycle
-        events are rejected before append. A renewal with changed
-        attestation state can append again for the same FQDN/version.
-        The versioned ANS name remains bound to its first agent ID, including
-        after revocation. Current agent-state policy also requires the original
-        raId; additional signing keys for that raId are governed by producer-key trust.
-        These agent lifecycle checks are separate from content-hash deduplication.
       operationId: appendEventV2
-      parameters:
-        - name: X-Signature
-          in: header
-          required: true
-          description: |
-            Detached JWS compact serialization over the raw request
-            body. Header shape:
-            `{alg:ES256, kid:<producer-keyId>, typ:JWT, timestamp:<unix-seconds>, raid:<raId>}`.
-            The `raid` value must match the `raId` in the body.
-          schema:
-            type: string
+      parameters: *agentEventSignature
       requestBody:
         required: true
-        description: JCS-canonicalized inner producer event (≤ 256 KiB).
+        description: *agentEventBody
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ProducerEvent'
-      responses:
-        '200':
-          description: |
-            Event logged. On a duplicate submission (identical
-            inner-event JCS hash) the response carries
-            `duplicate: true` + the pre-existing leaf so retries are
-            idempotent. Matches the reference TL's status-code and
-            body shape.
-            Only identical canonical producer-event bytes are duplicates;
-            changes to signed timestamps do not qualify as retries.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AppendResponse'
-        '413':
-          description: Request body exceeds 256 KiB.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '409':
-          description: |
-            Lifecycle conflict (`AGENT_STATE_CONFLICT`) or stale nonterminal
-            event (`STALE_AGENT_EVENT`). A versioned name and agent ID remain
-            bound to their original registration authority. REVOKED is terminal;
-            DEPRECATED may only transition to REVOKED. Revocation is accepted
-            despite a producer clock rollback. Identity events do not use this
-            agent lifecycle policy.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-        '422':
-          description: |
-            Body fails validation. Codes include
-            `NO_PRODUCER_SIGNATURE`, `INVALID_SIGNATURE_HEADER`,
-            `NOT_FOUND_PRODUCER_KEY`, `INVALID_PRODUCER_KEY`,
-            `MISMATCH_SIGNATURE`, `RAID_MISMATCH`, `INVALID_EVENT`.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
+              $ref: '/v1/log/schema/V2#/definitions/Event'
+      responses: *agentEventResponses
+
+  /v3/internal/agents/event:
+    post:
+      tags: [Transparency Log]
+      summary: Append a signed V3 agent event to the log
+      operationId: appendEventV3
+      parameters: *agentEventSignature
+      requestBody:
+        required: true
+        description: |
+          A JCS-canonicalized V3 agent event (≤ 256 KiB). After authenticating
+          the producer, the TL returns the original result for an exact retry.
+          New events must meet the V3 schema and registration rules in ANS-4 §4.1.
+        content:
+          application/json:
+            schema:
+              $ref: '/v1/log/schema/V3#/definitions/Event'
+      responses: *agentEventResponses
 
   # ──────────────────────────────────────────────────────────────
   # Transparency Log — verifier reads (public under public-read)
@@ -233,9 +147,9 @@ paths:
       tags: [Transparency Log]
       summary: Current badge for an agent
       description: |
-        Returns the reference-shaped TransparencyLog envelope for the
-        agent's most recent event — including the full inclusion
-        proof so clients can verify without a separate tile walk.
+        Returns the signed envelope supplying the latest eligible certificate
+        evidence and the current lifecycle status. The inclusion proof is
+        available once the checkpoint covers the entry.
       operationId: getBadge
       parameters:
         - $ref: '#/components/parameters/AgentIdPath'
@@ -279,7 +193,7 @@ paths:
   /v1/agents/{agentId}/receipt:
     get:
       tags: [Transparency Log]
-      summary: SCITT COSE_Sign1 receipt for the agent's latest event
+      summary: SCITT COSE_Sign1 receipt for the selected agent event
       description: |
         Returns the CBOR-encoded COSE_Sign1 receipt (RFC 8152 tag 18)
         containing an RFC 9162 inclusion proof in the VDP header
@@ -347,16 +261,12 @@ paths:
       tags: [Transparency Log]
       summary: Signed status token for offline state verification
       description: |
-        Returns a short-lived COSE_Sign1 status token (CBOR tag 18)
-        asserting the agent's current lifecycle state plus enough
-        identity data (cert fingerprints, metadata hashes) that
-        verifiers can check a connection without hitting the badge
-        endpoint. AHPs fetch this every ~30 minutes and staple it
-        alongside the receipt in the Agent Card — analogous to OCSP
-        stapling in TLS.
-
-        Content-Type: `application/ans-status-token+cbor`.
-        Do not attempt to parse as JSON.
+        Returns a short-lived COSE_Sign1 status token (CBOR tag 18).
+        Each role lists the current leaf fingerprints from the eligible
+        snapshot. The expiration time is bounded by every listed leaf.
+        Fingerprints use SHA256 followed by a colon and 64 lowercase hex
+        digits. Readers also accept the 32-byte CBOR digest. An absent or
+        empty list authorizes no certificate for that role.
       operationId: getStatusToken
       parameters:
         - $ref: '#/components/parameters/AgentIdPath'
@@ -376,9 +286,13 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '410':
           description: |
-            Agent is in a terminal state (EXPIRED or REVOKED). Status
-            tokens are not issued for terminal-state agents; stop
-            polling and fall back to the badge for final status.
+            No token is issued while the registration is EXPIRED or REVOKED.
+            A fresh badge distinguishes the two. Token issuance resumes when
+            a sealed renewal restores an expired registration. Revocation is final.
+          headers:
+            Cache-Control:
+              description: Prevent caching a denial across certificate recovery.
+              schema: { type: string, enum: [no-store] }
           content:
             application/problem+json:
               schema:
@@ -820,12 +734,8 @@ paths:
       summary: TL event JSON schema for a given version
       description: |
         Returns the JSON schema for the requested TL event version.
-        V0 and V1 bodies are the production schemas fetched from
-        `transparency.ans.godaddy.com/v1/log/schema/{V0,V1}`,
-        served here for historical-verifier backwards compatibility.
-        V2 is the shape *this* server emits on the wire (evolution
-        of V1 with unified cert arrays + typed DNS records). Matches
-        reference swagger §424.
+        V0 describes historical events. V1, V2 and V3 describe the payload
+        (logId and producer) for their respective agent event versions.
       operationId: getSchemaByVersion
       parameters:
         - name: version
@@ -833,7 +743,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [V0, V1, V2]
+            enum: [V0, V1, V2, V3]
       responses:
         '200':
           description: Embedded JSON schema document.
@@ -1141,32 +1051,104 @@ components:
 
   schemas:
     # ── Ingest ─────────────────────────────────────────────────
-    ProducerEvent:
+    V1AgentEvent:
       type: object
-      description: |
-        The canonical inner-event shape an RA POSTs. Must be
-        JCS-canonicalized when signed; the server validates the
-        signature over the raw request body and re-canonicalizes.
+      description: V1 agent event carried in a signed submission or a sealed entry.
       required: [ansId, ansName, eventType, timestamp, raId, agent]
       properties:
         ansId:      { type: string, format: uuid }
         ansName:    { type: string, example: "ans://v1.0.0.agent.example.com" }
         eventType:
           type: string
-          enum: [AGENT_REGISTERED, AGENT_RENEWED, AGENT_DEPRECATED, AGENT_REVOKED]
+          enum: [AGENT_REGISTERED, AGENT_RENEWED, AGENT_REVOKED, AGENT_DEPRECATED, AGENT_UPDATED, AGENT_REGISTRATION, DOMAIN_VALIDATION, AGENT_ACTIVE, AGENT_REVOCATION]
         raId:       { type: string, example: "ans-ra-local" }
         issuedAt:   { type: string, format: date-time }
+        expiresAt:  { type: string, format: date-time }
         timestamp:  { type: string, format: date-time }
-        agent:
-          type: object
-          required: [host, name, version]
-          properties:
-            host:    { type: string }
-            name:    { type: string }
-            version: { type: string }
+        renewalStatus: { type: string, enum: [SUCCESS, PENDING, FAILED] }
+        agent: { $ref: '/v1/log/schema/V2#/definitions/Agent' }
         attestations:
           type: object
-          description: Event-type specific attestation payload.
+          not:
+            anyOf:
+              - required: [identityCerts]
+              - required: [serverCerts]
+          properties:
+            dnsRecordsProvisioned:
+              type: object
+              additionalProperties: { type: string }
+            identityCert: { $ref: '/v1/log/schema/V2#/definitions/CertificateExtended' }
+            serverCert: { $ref: '/v1/log/schema/V2#/definitions/CertificateExtended' }
+            validIdentityCerts:
+              type: array
+              items: { $ref: '/v1/log/schema/V2#/definitions/CertificateExtended' }
+            validServerCerts:
+              type: array
+              items: { $ref: '/v1/log/schema/V2#/definitions/CertificateExtended' }
+
+    NewV1AgentEvent:
+      description: Admission requirements for a new leaf on the V1 agent route.
+      allOf:
+        - $ref: '#/components/schemas/V1AgentEvent'
+        - oneOf:
+            - properties:
+                eventType: { type: string, enum: [AGENT_REGISTERED, AGENT_DEPRECATED, AGENT_REVOKED] }
+            - allOf:
+                - $ref: '#/components/schemas/NewRenewal'
+                - properties:
+                    attestations:
+                      required: [serverCert, validServerCerts]
+                      properties:
+                        validServerCerts: { $ref: '#/components/schemas/RenewalCertificateList' }
+                        validIdentityCerts: { $ref: '#/components/schemas/RenewalCertificateList' }
+                      oneOf:
+                        - required: [identityCert, validIdentityCerts]
+                        - not:
+                            anyOf:
+                              - required: [identityCert]
+                              - required: [validIdentityCerts]
+
+    NewV2AgentEvent:
+      description: Admission requirements for a new leaf on the V2 agent route.
+      allOf:
+        - $ref: '/v1/log/schema/V2#/definitions/Event'
+        - required: [issuedAt]
+          properties:
+            agent:
+              properties:
+                version: { type: string, pattern: '^\d+\.\d+\.\d+$' }
+          oneOf:
+            - required: [attestations]
+              properties:
+                eventType: { type: string, enum: [AGENT_REGISTERED, AGENT_DEPRECATED] }
+            - properties:
+                eventType: { type: string, enum: [AGENT_REVOKED] }
+            - allOf:
+                - $ref: '#/components/schemas/NewRenewal'
+                - properties:
+                    attestations:
+                      required: [serverCerts]
+                      properties:
+                        serverCerts: { $ref: '#/components/schemas/RenewalCertificateList' }
+                        identityCerts: { $ref: '#/components/schemas/RenewalCertificateList' }
+
+    NewRenewal:
+      description: |
+        Each new renewal submission carries the complete resulting certificate
+        snapshot as defined in ANS-1 §6.3. The RA retains every still-valid
+        certificate, or the last-expiring one in a lapsed required group.
+      required: [issuedAt, expiresAt, attestations, renewalStatus]
+      properties:
+        eventType: { type: string, enum: [AGENT_RENEWED] }
+        renewalStatus: { type: string, enum: [SUCCESS] }
+
+    RenewalCertificateList:
+      type: array
+      minItems: 1
+      items:
+        allOf:
+          - $ref: '/v1/log/schema/V2#/definitions/CertificateExtended'
+          - required: [notAfter]
 
     AppendResponse:
       type: object
@@ -1191,9 +1173,32 @@ components:
       type: object
       description: |
         Reference-shaped envelope carrying one event + its inclusion
-        proof. The `payload` field matches the signed-envelope
-        payload shape (`logId` + `producer`).
-      required: [payload, schemaVersion, signature, status, merkleProof]
+        proof when the checkpoint covers the entry. The signed `payload`
+        contains `logId` and `producer`. Historical renewal events may omit
+        `renewalStatus` or record PENDING or FAILED. ANS-4 §5.2 defines
+        which renewal snapshots can supply current certificate evidence.
+      required: [payload, schemaVersion, signature, status]
+      oneOf:
+        - properties:
+            schemaVersion: { enum: [V1] }
+            payload:
+              properties:
+                producer:
+                  properties:
+                    event: { $ref: '#/components/schemas/V1AgentEvent' }
+        - properties:
+            schemaVersion: { enum: [V2] }
+            payload:
+              properties:
+                producer:
+                  properties:
+                    event:
+                      oneOf:
+                        - $ref: '/v1/log/schema/V2#/definitions/Event'
+                        - $ref: '#/components/schemas/IdentityProducerEvent'
+        - properties:
+            schemaVersion: { enum: [V3] }
+            payload: { $ref: '/v1/log/schema/V3#/definitions/Payload' }
       properties:
         merkleProof:
           $ref: '#/components/schemas/MerkleProof'
@@ -1206,19 +1211,13 @@ components:
               type: object
               required: [event, keyId, signature]
               properties:
-                event:     { $ref: '#/components/schemas/ProducerEvent' }
                 keyId:     { type: string }
                 signature: { type: string, description: "Detached JWS" }
-        schemaVersion: { type: string, enum: [V2] }
+        schemaVersion: { type: string, enum: [V1, V2, V3] }
         signature:     { type: string, description: "TL attestation (detached JWS)" }
         status:
           type: string
-          description: |
-            Read-time computed status. Agent badges derive ACTIVE /
-            REVOKED / DEPRECATED / EXPIRED / WARNING from the latest
-            event + attested cert expiry; identity badges derive
-            VERIFIED / REVOKED from the identity stream.
-          enum: [ACTIVE, REVOKED, DEPRECATED, EXPIRED, WARNING, VERIFIED]
+          enum: [ACTIVE, REVOKED, DEPRECATED, EXPIRED, WARNING, VERIFIED, UNKNOWN]
         identities:
           type: array
           description: |
@@ -1543,7 +1542,7 @@ components:
         key_id:         { type: string }
         public_key_pem: { type: string, description: "PEM-wrapped SPKI" }
         algorithm:      { type: string, enum: [ES256] }
-        ra_id:          { type: string }
+        ra_id:          { type: string, description: "Runtime identifier of the signing RA instance." }
         valid_from:     { type: string, format: date-time }
         expires_at:     { type: string, format: date-time }
         metadata:
@@ -1563,7 +1562,7 @@ components:
         # + present on list items — matches reference §1481).
         public_key_pem: { type: string }
         algorithm:      { type: string }
-        ra_id:          { type: string }
+        ra_id:          { type: string, description: "Runtime identifier of the signing RA instance." }
         valid_from:     { type: string, format: date-time }
         expires_at:     { type: string, format: date-time }
         revoked_at:     { type: string, format: date-time, nullable: true }
@@ -1617,8 +1616,7 @@ components:
           type: string
           format: date-time
           description: |
-            Wall-clock time at which the TL persisted the checkpoint
-            row. ans-specific field; reference clients ignore it.
+            Time at which the TL persisted the checkpoint.
         signatures:
           type: array
           items:
