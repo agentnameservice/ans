@@ -95,7 +95,7 @@ sequenceDiagram
     Note over RA: PENDING_DNS — identity + server certs issued
     Pub->>RA: POST .../verify-dns
     Note over RA: ACTIVE — outbox row written:<br/>JCS-canonical inner event + producer signature
-    RA->>TL: POST /v2/internal/agents/event (signed, replayed byte-for-byte on retry)
+    RA->>TL: POST /v3/internal/agents/event (signed, replayed byte-for-byte on retry)
     TL->>TL: append leaf = SHA-256(0x00 ‖ canonical signed envelope)
     TL-->>RA: logId
     RA->>RA: MarkSent(rowID, logId) — row becomes feed-visible
@@ -128,16 +128,16 @@ conformance test with the consumer mirror in `internal/finder/feed`.
   exemptions used elsewhere normalize trailing slashes; the TL
   registers `/v1/agents/` *with* a slash and the matcher tolerates
   both forms.)
-- **TL-acked rows only**, ordered by outbox id, limit 1–200 (default
-  100), `lastLogId` cursor; an unknown or aged-out cursor restarts from
-  the oldest retained row. Retention defaults to 720h and is a read
-  filter (`events-feed.retention`).
-- **Indexed for anonymous traffic**: a partial (deliberately
-  non-unique) index on `log_id` serves cursor resolution — uniqueness
-  would wedge `MarkSent` retries under TL content-hash dedup — and a
-  `(created_at_ms, id)` partial index makes the retention floor
-  seekable; `ANALYZE` runs after migrations so the planner actually
-  uses them (pinned by a query-plan regression test).
+- **Only acknowledged events appear.** The RA assigns each TL `logId` a
+  feed position when it records the acknowledgement. This keeps a
+  delayed renewal or revocation visible after a later activation. A
+  duplicate acknowledgement has the same position. Migration 021
+  preserves the existing order and retention dates for earlier entries.
+- **Pagination** uses `lastLogId` and a limit of 1–200 (default 100).
+  The RA resolves the cursor and reads the page in one SQLite snapshot.
+  Unknown or aged-out cursors resume at the oldest retained position.
+  The `events-feed.retention` window defaults to 720h and starts at
+  publication. Both the log ID and retention lookup are indexed.
 - **`providerId` is never emitted.** The underlying column is the
   authenticated owner identity; publishing it on an anonymous route
   would be an identity leak. The SELECT does not fetch it.

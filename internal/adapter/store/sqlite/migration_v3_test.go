@@ -12,6 +12,7 @@ import (
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
+	"github.com/agentnameservice/ans/internal/port"
 )
 
 func openV021(t *testing.T, path string) *sqlx.DB {
@@ -63,6 +64,10 @@ func TestRegistrationUpgradeFromV021(t *testing.T) {
 		INSERT INTO identity_links(identity_id,agent_id,status,created_at_ms,updated_at_ms)
 			VALUES('verified-id','legacy','LINKED',100,100);
 		INSERT INTO activation_seals VALUES ('legacy','V1',?2,100);
+		INSERT INTO outbox_events(id,event_type,agent_id,payload_json,next_attempt_at_ms,created_at_ms,sent_at_ms,log_id)
+			VALUES(87,'AGENT_REGISTERED','legacy',?2,100,100,101,'before'),
+			      (88,'AGENT_REGISTERED','legacy',?2,100,100,102,'before'),
+			      (89,'AGENT_RENEWED','legacy',?2,101,101,103,'after');
 		INSERT INTO outbox_events(id,event_type,agent_id,payload_json,attempts,next_attempt_at_ms,created_at_ms,schema_version,claim_token,claimed_until_ms)
 			VALUES(91,'AGENT_RENEWED','legacy',?2,7,200,100,'V2','claim',300);`, certPEM, payload)
 	require.NoError(t, err)
@@ -92,6 +97,9 @@ func TestRegistrationUpgradeFromV021(t *testing.T) {
 		require.True(t, shared)
 		_, err = store.IdentityKeyShared(ctx, "other", "bob", keyHash)
 		require.ErrorIs(t, err, domain.ErrConflict)
+		page, err := NewFeedStore(db, 0).ReadFeed(ctx, port.FeedQuery{AfterLogID: "before"})
+		require.NoError(t, err)
+		require.Equal(t, []string{"after"}, logIDs(page))
 		var count int
 		for _, query := range []string{
 			"PRAGMA foreign_keys",

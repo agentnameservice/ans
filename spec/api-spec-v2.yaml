@@ -100,7 +100,8 @@ paths:
       summary: Retrieve ANS agent lifecycle events
       description: |
         Returns a paginated, strictly-ordered stream of ANS agent
-        lifecycle events (registrations and revocations). This is the
+        lifecycle events including activations, renewals and revocations.
+        Feed order follows TL acknowledgements recorded by the RA. This is the
         ingestion contract the ANS Finder polls to build its discovery
         catalog.
 

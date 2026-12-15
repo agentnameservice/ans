@@ -220,7 +220,7 @@ type FeedQuery struct {
 // adapter implements it; the events service depends on it.
 type FeedReader interface {
 	// ReadFeed returns delivered, logged outbox rows within the
-	// retention window, ordered by outbox id ascending, starting after
+	// retention window in publication order, starting after
 	// the cursor (or the oldest retained row when the cursor is empty
 	// or unknown). It returns at most q.Limit rows.
 	ReadFeed(ctx context.Context, q FeedQuery) ([]FeedRow, error)
