@@ -234,6 +234,14 @@ func TestLegacyRetirementWithoutRecordedProof(t *testing.T) {
 	_, err = tb.logSvc.AppendV3(t.Context(), tb.signedInput(t))
 	require.ErrorIs(t, err, domain.ErrValidation)
 	a.MetadataHashes = nil
+	// The same leaf can be serialized with different RFC 3339 precision
+	// by the next producer. A later deadline changes the certificate fact.
+	a.ServerCerts[0].NotAfter = "2031-01-01T00:00:01Z"
+	tb.inner.ExpiresAt = a.ServerCerts[0].NotAfter
+	_, err = tb.logSvc.AppendV3(t.Context(), tb.signedInput(t))
+	require.ErrorIs(t, err, domain.ErrValidation)
+	a.ServerCerts[0].NotAfter = "2031-01-01T00:00:00.000000Z"
+	tb.inner.ExpiresAt = server.NotAfter
 	_, err = tb.logSvc.AppendV3(t.Context(), tb.signedInput(t))
 	require.NoError(t, err)
 	assertTreeSize(t, tb, 2)

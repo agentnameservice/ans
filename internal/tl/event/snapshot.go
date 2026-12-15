@@ -247,11 +247,22 @@ func checkCarried(current, prior []CertificateInfo, retirement bool) error {
 		}
 		if c.CertType != old.CertType || c.IssuerRevocationStatus != old.IssuerRevocationStatus ||
 			(c.SharedKey == nil) != (old.SharedKey == nil) || (c.SharedKey != nil && *c.SharedKey != *old.SharedKey) ||
-			(old.NotAfter != "" && c.NotAfter != old.NotAfter) || (retirement && old.NotAfter == "") {
+			(old.NotAfter != "" && !sameExpiry(c.NotAfter, old.NotAfter)) || (retirement && old.NotAfter == "") {
 			return errors.New("certificate facts changed for an existing binding")
 		}
 	}
 	return nil
+}
+
+// Different producers can encode the same RFC 3339 instant with different
+// offsets or fractional precision. The signed strings remain untouched.
+func sameExpiry(a, b string) bool {
+	if a == b {
+		return true
+	}
+	current, err := time.Parse(time.RFC3339, a)
+	previous, priorErr := time.Parse(time.RFC3339, b)
+	return err == nil && priorErr == nil && current.Equal(previous)
 }
 
 func (ev *Event) ValidateV3(previous *Attestations) error {
