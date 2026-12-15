@@ -2,7 +2,10 @@ package service_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -148,7 +151,14 @@ func TestCancelAfterDefinitiveRejectionReleasesVersionlessName(t *testing.T) {
 	fx := newRegFixture(t)
 	ctx := t.Context()
 	id := pendingVersionless(t, fx)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnprocessableEntity) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = fmt.Fprintf(w, `{"code":"INVALID_EVENT","details":{"unsealedEventHash":"%x"}}`, sha256.Sum256(body))
+	}))
 	defer server.Close()
 	fx.svc.WithAgentSealer(tlclient.New(server.URL, "test", time.Second))
 	_, err := fx.svc.VerifyDNS(ctx, id)
@@ -159,4 +169,30 @@ func TestCancelAfterDefinitiveRejectionReleasesVersionlessName(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, id, res.Registration.AgentID)
 	assertNoRenewalOutbox(t, fx.outboxStore)
+}
+
+func TestActivationRetainsOriginalOnEnrollmentFailure(t *testing.T) {
+	fx := newRegFixture(t)
+	id := pendingVersionless(t, fx)
+	ctx := t.Context()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"code":"NOT_FOUND_PRODUCER_KEY"}`))
+	}))
+	defer server.Close()
+	fx.svc.WithAgentSealer(tlclient.New(server.URL, "test", time.Second))
+	_, err := fx.svc.VerifyDNS(ctx, id)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, domain.ErrActivationRejected)
+	lane, prepared, err := fx.outboxStore.LoadActivationSeal(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "V3", lane)
+	var original service.OutboxPayload
+	require.NoError(t, json.Unmarshal(prepared, &original))
+	_, err = fx.svc.WithAgentSealer(fx.sealer).VerifyDNS(ctx, id)
+	require.NoError(t, err)
+	got := fx.sealer.sealed()
+	require.Len(t, got, 1)
+	require.Equal(t, []byte(original.InnerEventCanonical), got[0].InnerCanonical)
+	require.Equal(t, original.ProducerSignature, got[0].ProducerSig)
 }

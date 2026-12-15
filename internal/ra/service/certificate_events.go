@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -44,6 +45,27 @@ func (s *RegistrationService) enqueueCertificateRenewal(ctx context.Context, reg
 		return domain.NewConflictError("INVALID_CERTIFICATE_SNAPSHOT", err.Error())
 	}
 	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
+}
+
+// CorrectRejectedRenewal publishes an already committed certificate change
+// only after the TL confirms the original submission never sealed.
+func (s *RegistrationService) CorrectRejectedRenewal(ctx context.Context, agentID string, id int64, token string) error {
+	return s.uow.Run(ctx, func(tx context.Context) error {
+		if err := s.outbox.CancelRejectedRenewal(tx, agentID, id, token); err != nil {
+			return fmt.Errorf("only the latest claimed legacy renewal can be corrected: %w", err)
+		}
+		reg, err := s.agents.FindByAgentID(tx, agentID)
+		if err != nil {
+			return err
+		}
+		if !reg.Status.IsActivated() {
+			return domain.NewConflictError("AGENT_STATE_CONFLICT", "renewal no longer applies")
+		}
+		if err := s.requireProof(tx, reg); err != nil {
+			return err
+		}
+		return s.enqueueCertificateRenewal(tx, reg, false)
+	})
 }
 
 // Preserve the published classification. An expired overlap leaf superseded in

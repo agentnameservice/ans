@@ -2,7 +2,9 @@ package tlclient_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -10,7 +12,6 @@ import (
 	"time"
 
 	"github.com/agentnameservice/ans/internal/adapter/tlclient"
-
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
@@ -176,22 +177,21 @@ func TestAppend_ContextCancelled(t *testing.T) {
 	}
 }
 
-func TestAppend_303IsTransient(t *testing.T) {
+func TestAppend_DoesNotAcceptRedirectedAcknowledgements(t *testing.T) {
 	t.Parallel()
-	// Redirect response — the TL shouldn't redirect for POST, but
-	// if something did, our classifier should treat it as a surprise
-	// worth retrying.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusSeeOther)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			t.Error("followed redirect")
+			_, _ = w.Write([]byte(`{"logId":"another-log"}`))
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
 	}))
 	defer srv.Close()
-
 	c := tlclient.New(srv.URL, "k", time.Second)
-	_, err := c.Append(context.Background(), "V2", []byte(`{"e":1}`), "sig")
-	// httptest doesn't auto-follow on POST by default with this client.
-	// The classifier in `default:` handles 3xx → transient.
-	if err != nil && !tlclient.IsTransient(err) {
-		t.Fatalf("3xx should be transient; got %T: %v", err, err)
+	_, err := c.Append(t.Context(), "V2", []byte(`{"e":1}`), "sig")
+	if !tlclient.IsTransient(err) {
+		t.Fatalf("expected retry after redirect, got %v", err)
 	}
 }
 
@@ -332,4 +332,27 @@ func TestSealIdentityEvent_DomainErrorMapping(t *testing.T) {
 			t.Fatalf("want TL_REJECTED_EVENT, got %v", err)
 		}
 	})
+}
+
+func TestConfirmedRejectionRequiresMatchingUnsealedEvent(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"name":"A&B"}`)
+	problem := fmt.Sprintf(`{"code":"INVALID_EVENT","details":{"unsealedEventHash":"%x"}}`, sha256.Sum256(body))
+	rejection := &tlclient.PermanentError{Status: http.StatusUnprocessableEntity, Body: problem}
+	if !tlclient.ConfirmedRejection(rejection, body) ||
+		!tlclient.ConfirmedRejection(rejection, []byte(`{"name":"A\u0026B"}`)) ||
+		tlclient.ConfirmedRejection(rejection, []byte(`{}`)) {
+		t.Fatal("rejection must match the original bytes")
+	}
+	for _, err := range []error{
+		&tlclient.PermanentError{Status: http.StatusConflict, Body: problem},
+		&tlclient.PermanentError{Status: http.StatusUnprocessableEntity, Body: `{"code":"INVALID_EVENT"}`},
+		&tlclient.PermanentError{Status: http.StatusUnprocessableEntity, Body: `{"code":"MISMATCH_SIGNATURE"}`},
+		&tlclient.TransientError{Status: http.StatusServiceUnavailable, Body: problem},
+		context.DeadlineExceeded,
+	} {
+		if tlclient.ConfirmedRejection(err, body) {
+			t.Errorf("treated %v as a confirmed rejection", err)
+		}
+	}
 }

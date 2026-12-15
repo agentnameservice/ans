@@ -112,7 +112,11 @@ func (s *LogService) checkAgentState(ctx context.Context, env event.Signable, ca
 		err = incoming.ValidateSnapshot(env.Version(), previous)
 	}
 	if err != nil {
-		return domain.NewValidationError("INVALID_EVENT", err.Error())
+		// Under the writer gate, the verified event is absent from the
+		// recovered index and has failed admission before append.
+		rejection := domain.NewValidationError("INVALID_EVENT", err.Error())
+		rejection.Details = map[string]string{"unsealedEventHash": sqlitetl.ComputeEventHash(canonical)}
+		return rejection
 	}
 	return nil
 }

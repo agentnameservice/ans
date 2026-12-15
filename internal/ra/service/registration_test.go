@@ -450,6 +450,10 @@ func (failingOutbox) PrepareActivationSeal(context.Context, string, string, []by
 	return "", nil, errors.New("activation storage failure")
 }
 
+func (failingOutbox) CancelRejectedRenewal(context.Context, string, int64, string) error {
+	return errors.New("outbox unavailable")
+}
+
 func (failingOutbox) CancelPending(context.Context, string) error { return nil }
 
 func (failingOutbox) LatestAgentSnapshot(context.Context, string) (string, []byte, error) {

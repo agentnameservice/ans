@@ -26,6 +26,7 @@ type OutboxEnqueuer interface {
 	NextCancelledActivation(ctx context.Context, now time.Time) (agentID, signature string, err error)
 	ResolveCancelledActivation(ctx context.Context, agentID string) (bool, error)
 	LatestAgentSnapshot(ctx context.Context, agentID string) (string, []byte, error)
+	CancelRejectedRenewal(ctx context.Context, agentID string, id int64, token string) error
 	// CancelPending fences undelivered modifications in the revocation transaction.
 	CancelPending(ctx context.Context, agentID string) error
 	// Activation uses durable evidence but still seals synchronously. These

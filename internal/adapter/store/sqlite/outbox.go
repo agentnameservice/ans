@@ -31,18 +31,8 @@ type OutboxStore struct{ db *DB }
 // NewOutboxStore returns a new OutboxStore.
 func NewOutboxStore(db *DB) *OutboxStore { return &OutboxStore{db: db} }
 
-// Enqueue appends a new outbox event. When the caller wraps this
-// call inside `port.UnitOfWork.Run`, the row is written through the
-// active transaction (via the context-threaded tx in `extx`) and
-// commits or rolls back atomically with whatever domain-state writes
-// preceded it — that's how we guarantee at-least-once delivery
-// without a dual-write window.
-//
-// schemaVersion must be "V1" or "V2"; the worker reads this value to
-// pick the matching TL ingest lane. An empty value is rejected.
-// Identity events do NOT ride the outbox — they seal synchronously
-// (design §5.6.1: seal-before-success), so there is no "IDENTITY"
-// lane here.
+// Enqueue joins the caller's transaction. The schema version selects
+// the original ingest route for every delivery attempt.
 func (s *OutboxStore) Enqueue(
 	ctx context.Context,
 	eventType, agentID, schemaVersion string,
@@ -239,6 +229,25 @@ func (s *OutboxStore) CancelPending(ctx context.Context, agentID string) error {
  WHERE agent_id = ? AND event_type != 'AGENT_REVOKED' AND sent_at_ms IS NULL
    AND cancelled_at_ms IS NULL`, time.Now().UnixMilli(), agentID)
 	return mapSQLErr(err)
+}
+
+// CancelRejectedRenewal keeps the original signature for audit. Rebuilding
+// from current bindings is safe only for the last change to this registration.
+// The caller must enqueue the correction in the same transaction.
+func (s *OutboxStore) CancelRejectedRenewal(ctx context.Context, agentID string, id int64, token string) error {
+	res, err := s.db.extx(ctx).ExecContext(ctx, `UPDATE outbox_events
+ SET cancelled_at_ms = ?, last_error = 'TL rejected unsealed renewal, replaced by V3',
+     claim_token = NULL, claimed_until_ms = NULL
+ WHERE id = ? AND agent_id = ? AND claim_token = ?
+   AND sent_at_ms IS NULL AND dead_at_ms IS NULL AND cancelled_at_ms IS NULL
+   AND event_type = 'AGENT_RENEWED' AND schema_version IN ('V1', 'V2')
+   AND json_extract(payload_json, '$.innerEventCanonical.eventType') = event_type
+   AND json_extract(payload_json, '$.innerEventCanonical.ansId') = agent_id
+   AND json_extract(payload_json, '$.innerEventCanonical.renewalStatus') = 'SUCCESS'
+   AND NOT EXISTS (SELECT 1 FROM outbox_events later
+     WHERE later.agent_id = outbox_events.agent_id AND later.id > outbox_events.id
+       AND later.cancelled_at_ms IS NULL)`, time.Now().UnixMilli(), id, agentID, token)
+	return claimResult(res, err)
 }
 
 // MarkDead parks an undeliverable modification for operator repair.

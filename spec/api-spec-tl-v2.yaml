@@ -1672,3 +1672,13 @@ components:
         status: { type: integer }
         code:   { type: string, pattern: "^[A-Z_][A-Z0-9_]*$" }
         detail: { type: string }
+        details:
+          type: object
+          properties:
+            unsealedEventHash:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: |
+                SHA-256 of the canonical inner event, present on INVALID_EVENT
+                when the TL authenticated the submission, ruled out a prior
+                seal and rejected the snapshot before append.

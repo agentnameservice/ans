@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/agentnameservice/ans/internal/adapter/store/sqlite"
 )
 
@@ -96,4 +98,28 @@ func TestOutbox_ParkedLegacyChangeHoldsNewSnapshotsUntilReplayed(t *testing.T) {
 	if ok, err := store.Acquire(ctx, revoke, 0, "worker", time.Minute); err != nil || !ok {
 		t.Fatalf("revocation blocked: %v, %v", ok, err)
 	}
+}
+
+func TestRejectedRenewalMustStillBeLatestAndClaimed(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlite.Open(ctx, ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	store := sqlite.NewOutboxStore(db)
+	payload := []byte(`{"innerEventCanonical":{"ansId":"agent","eventType":"AGENT_RENEWED","renewalStatus":"SUCCESS"}}`)
+	row, err := store.Enqueue(ctx, "AGENT_RENEWED", "agent", "V1", payload, time.Now())
+	require.NoError(t, err)
+	acquired, err := store.Acquire(ctx, row, 0, "current", time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	require.Error(t, store.CancelRejectedRenewal(ctx, "agent", row, "stale"))
+	require.Error(t, store.CancelRejectedRenewal(ctx, "other", row, "current"))
+	_, err = store.Enqueue(ctx, "AGENT_RENEWED", "agent", "V3", payload, time.Now())
+	require.NoError(t, err)
+	require.Error(t, store.CancelRejectedRenewal(ctx, "agent", row, "current"))
+	b, err := store.Backlog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, b.Pending)
+	require.NoError(t, store.CancelPending(ctx, "agent"))
+	require.Error(t, store.CancelRejectedRenewal(ctx, "agent", row, "current"))
 }

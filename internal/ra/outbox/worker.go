@@ -38,6 +38,8 @@ import (
 
 // Options configures the Worker.
 type Options struct {
+	// CorrectRejectedRenewal can replace a confirmed unsealed legacy snapshot.
+	CorrectRejectedRenewal func(ctx context.Context, agentID string, id int64, token string) error
 	// ReconcileActivation checks one pending cancellation after normal delivery.
 	ReconcileActivation func(context.Context) error
 	// BatchSize is how many rows each tick claims. Default 10.
@@ -194,48 +196,18 @@ func (w *Worker) process(ctx context.Context, ev *sqlite.OutboxEvent) {
 	}
 
 	if ev.SchemaVersion != "V1" && ev.SchemaVersion != "V2" && ev.SchemaVersion != "V3" {
-		// Pre-migration rows default to V2 at the column level, but
-		// if a row somehow lacks a version (manual insert, bad
-		// fixture), bail rather than guess — guessing risks posting
-		// a V2 envelope to /v1 and triggering obscure 422s.
 		log.Error().Msg("outbox row has unsupported schema_version")
 		w.reject(ctx, ev, "outbox row has unsupported schema_version", true)
 		return
 	}
 	res, err := w.appendWithTimeout(ctx, ev, payload)
 	if err != nil {
-		switch {
-		case tlclient.IsPermanent(err):
-			// Most common: producer-key trust store rejected the
-			// signature. Logged at ERROR so operators see it
-			// immediately. Modifications have a bounded permanent retry budget.
-			log.Error().Err(err).Msg("TL rejected event permanently")
-		case tlclient.IsTransient(err):
-			log.Warn().Err(err).Msg("TL append transient failure; will retry")
-		default:
-			log.Error().Err(err).Msg("TL append unexpected error")
-		}
-		if tlclient.IsPermanent(err) {
-			w.reject(ctx, ev, err.Error(), ev.PermanentAttempts >= 4)
-		} else {
-			w.markFailed(ctx, ev, err.Error(), false)
-		}
+		w.deliveryFailed(ctx, ev, payload, log, err)
 		return
 	}
 
 	if res == nil || res.LogID == "" {
-		// The TL accepted the event but returned no logId. A
-		// compliant ans-tl always echoes one (including on duplicate
-		// retries), but an older or reference-shaped TL can answer 201
-		// with the logId field omitted. Persisting an empty logId
-		// would defeat the feed gate (`log_id IS NOT NULL` would still
-		// pass on ""), surface `"logId":""` to consumers — which fails
-		// their EventItem.Validate() — and, if that row is last on a
-		// page, reset the client cursor to the stream head. Treat it as
-		// a delivery anomaly: leave the row pending (NOT marked sent)
-		// and retry with backoff. The TL dedupes on content hash, so a
-		// later retry against a fixed TL records the real logId without
-		// duplicating the leaf.
+		// No feed cursor can be published until the log acknowledges its ID.
 		log.Error().
 			Msg("TL accepted event but returned empty logId; row kept pending for retry")
 		w.markFailed(ctx, ev, "TL returned empty logId", false)
@@ -254,6 +226,25 @@ func (w *Worker) process(ctx context.Context, ev *sqlite.OutboxEvent) {
 		Uint64("leafIndex", res.LeafIndex).
 		Bool("duplicate", res.Duplicate).
 		Msg("delivered")
+}
+
+func (w *Worker) deliveryFailed(ctx context.Context, ev *sqlite.OutboxEvent, payload service.OutboxPayload, log zerolog.Logger, err error) {
+	if !tlclient.IsPermanent(err) {
+		log.Warn().Err(err).Msg("TL append failed, will retry")
+		w.markFailed(ctx, ev, err.Error(), false)
+		return
+	}
+	if ev.EventType == "AGENT_RENEWED" && ev.SchemaVersion != "V3" && w.opts.CorrectRejectedRenewal != nil &&
+		tlclient.ConfirmedRejection(err, payload.InnerEventCanonical) {
+		correctionErr := w.opts.CorrectRejectedRenewal(ctx, ev.AgentID, ev.ID, ev.ClaimToken)
+		if correctionErr == nil {
+			log.Info().Msg("TL confirmed unsealed renewal, queued V3 correction")
+			return
+		}
+		err = errors.Join(err, correctionErr)
+	}
+	log.Error().Err(err).Msg("TL rejected event")
+	w.reject(ctx, ev, err.Error(), ev.PermanentAttempts >= 4)
 }
 
 // markFailed wraps OutboxStore.MarkFailed with error logging. On a

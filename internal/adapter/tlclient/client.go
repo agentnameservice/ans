@@ -26,6 +26,7 @@ package tlclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
@@ -94,8 +96,11 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 	return &Client{
 		baseURL: baseURL,
 		apiKey:  apiKey,
-		http:    &http.Client{Timeout: timeout},
-		logger:  zerolog.Nop(),
+		// Only the configured TL can confirm enrollment, seals and rejections.
+		http: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		logger: zerolog.Nop(),
 	}
 }
 
@@ -224,6 +229,28 @@ func (e *PermanentError) Error() string {
 	return fmt.Sprintf("tlclient: permanent %s (status %d): %s", e.Message, e.Status, e.Body)
 }
 
+// ConfirmedRejection requires the TL to identify the exact event it
+// rejected after checking for any prior seal. Other 4xx responses may
+// reflect a missing enrollment or an intermediary's response.
+func ConfirmedRejection(err error, signed []byte) bool {
+	var failure *PermanentError
+	if !errors.As(err, &failure) || failure.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	var problem struct {
+		Code    string `json:"code"`
+		Details struct {
+			UnsealedEventHash string `json:"unsealedEventHash"`
+		} `json:"details"`
+	}
+	if json.Unmarshal([]byte(failure.Body), &problem) != nil || problem.Code != "INVALID_EVENT" || problem.Details.UnsealedEventHash == "" {
+		return false
+	}
+	// The outbox JSON wrapper can escape characters such as '&'.
+	canonical, err := anscrypto.Canonicalize(signed)
+	return err == nil && problem.Details.UnsealedEventHash == fmt.Sprintf("%x", sha256.Sum256(canonical))
+}
+
 // IsTransient reports whether an error returned by Append is
 // retryable. Convenience wrapper over errors.As for the worker.
 func IsTransient(err error) bool {
@@ -303,8 +330,7 @@ func (c *Client) SealAgentEvent(ctx context.Context, schemaVersion string, inner
 		return "", domain.NewUnavailableError("TL_UNAVAILABLE",
 			"the transparency log did not confirm the seal; activation is retryable and nothing was consumed")
 	default:
-		var rejection *PermanentError
-		if errors.As(err, &rejection) && (rejection.Status == http.StatusBadRequest || rejection.Status == http.StatusUnprocessableEntity) {
+		if ConfirmedRejection(err, innerCanonical) {
 			err = errors.Join(domain.ErrActivationRejected, err)
 		}
 		return "", domain.NewInternalError("TL_REJECTED_EVENT",

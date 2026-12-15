@@ -1,12 +1,10 @@
 // Package handler wires HTTP routes for the Transparency Log API.
 //
-// Paths match the reference TL swagger byte-for-byte.
-// Operator/infra-only endpoints (health, ready, docs) are ans
-// conventions with no reference counterpart.
+// Agent events retain their producer schema on replay.
 //
-// Reference routes (mirrored exactly):
-//
-//	POST   /v1/internal/agents/event          — append a signed event (RA only)
+//	POST   /v1/internal/agents/event          — append a V1 event (RA only)
+//	POST   /v2/internal/agents/event          — append a V2 event (RA only)
+//	POST   /v3/internal/agents/event          — append a V3 event (RA only)
 //	GET    /v1/agents/{agentId}               — badge (real-time status)
 //	GET    /v1/agents/{agentId}/audit         — paginated event history
 //	GET    /v1/agents/{agentId}/receipt       — SCITT COSE_Sign1 receipt
@@ -701,11 +699,12 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 type problem struct {
-	Type   string `json:"type"`
-	Title  string `json:"title"`
-	Status int    `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	Code   string `json:"code,omitempty"`
+	Type    string            `json:"type"`
+	Title   string            `json:"title"`
+	Status  int               `json:"status"`
+	Detail  string            `json:"detail,omitempty"`
+	Code    string            `json:"code,omitempty"`
+	Details map[string]string `json:"details,omitempty"`
 }
 
 // genericInternalDetail is the 500 detail for errors that are not a
@@ -751,11 +750,12 @@ func mapError(err error) problem {
 	var de *domain.Error
 	if errors.As(err, &de) {
 		return problem{
-			Type:   "about:blank",
-			Title:  titleForCause(de.Cause),
-			Status: statusForCause(de.Cause),
-			Detail: de.Message,
-			Code:   de.Code,
+			Type:    "about:blank",
+			Title:   titleForCause(de.Cause),
+			Status:  statusForCause(de.Cause),
+			Detail:  de.Message,
+			Code:    de.Code,
+			Details: de.Details,
 		}
 	}
 	return problem{Type: "about:blank", Title: "Internal Server Error", Status: 500, Detail: genericInternalDetail}

@@ -411,6 +411,7 @@ func run(cfgPath string) error {
 	var workerCancel context.CancelFunc
 	if !cfg.TLClient.Disabled {
 		worker := raoutbox.NewWorker(outbox, tlSealer, logger, raoutbox.Options{
+			CorrectRejectedRenewal: regSvc.CorrectRejectedRenewal,
 			ReconcileActivation: func(ctx context.Context) error {
 				return regSvc.ReconcileCancelledActivation(ctx, tlSealer.ConfirmActivation)
 			},

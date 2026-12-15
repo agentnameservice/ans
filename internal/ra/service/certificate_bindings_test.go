@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,16 +9,22 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
+	"github.com/agentnameservice/ans/internal/adapter/tlclient"
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
+	"github.com/agentnameservice/ans/internal/ra/outbox"
 	"github.com/agentnameservice/ans/internal/ra/service"
 	"github.com/agentnameservice/ans/internal/tl/event"
+	tlhandler "github.com/agentnameservice/ans/internal/tl/handler"
 	"github.com/agentnameservice/ans/internal/tl/receipt"
 	tlservice "github.com/agentnameservice/ans/internal/tl/service"
 )
@@ -199,6 +206,29 @@ func TestPendingServerOrderCannotRestoreRetiredCertificate(t *testing.T) {
 	require.ErrorIs(t, err, domain.ErrNotFound)
 }
 
+func signLegacyEvent(t *testing.T, fx *regFixture, ev *event.Event) service.OutboxPayload {
+	t.Helper()
+	for i := range ev.Attestations.IdentityCerts {
+		ev.Attestations.IdentityCerts[i].SharedKey = nil
+	}
+	raw, err := event.CanonicalizeEvent(ev)
+	require.NoError(t, err)
+	sig, err := fx.signer.Sign(t.Context(), raw, time.Now())
+	require.NoError(t, err)
+	return service.OutboxPayload{InnerEventCanonical: raw, ProducerSignature: sig}
+}
+
+func publishLegacyActivation(t *testing.T, fx *regFixture, log *tlservice.LogService, activation *event.Event) (service.OutboxPayload, string) {
+	t.Helper()
+	sealed := signLegacyEvent(t, fx, activation)
+	logID := appendRenewalTestEvent(t, log, "V2", sealed.InnerEventCanonical, sealed.ProducerSignature)
+	payload, err := json.Marshal(sealed)
+	require.NoError(t, err)
+	_, err = fx.db.DBX().Exec(`UPDATE outbox_events SET schema_version='V2',payload_json=?,log_id=? WHERE agent_id=?`, payload, logID, activation.AnsID)
+	require.NoError(t, err)
+	return sealed, logID
+}
+
 func TestFirstV3RetirementWithLegacyEvidence(t *testing.T) {
 	fx := newRegFixture(t)
 	ctx := t.Context()
@@ -208,23 +238,13 @@ func TestFirstV3RetirementWithLegacyEvidence(t *testing.T) {
 	require.NotNil(t, a.IdentityCerts[0].SharedKey)
 	require.False(t, *a.IdentityCerts[0].SharedKey)
 	a.DomainValidation = ""
-	a.IdentityCerts[0].SharedKey = nil
 	a.IdentityCerts[0].CertType = "X509-DV-CLIENT"
 	a.MetadataHashes = map[string]string{"MCP": "SHA256:" + strings.Repeat("ab", 32)}
 	a.DNSRecordsProvisioned = append(a.DNSRecordsProvisioned, event.DNSRecord{
 		Name: "_443._tcp.agent.example.com", Type: "TLSA", Data: "3 0 1 " + strings.Repeat("12", 32),
 	})
-	raw, err := event.CanonicalizeEvent(legacy)
-	require.NoError(t, err)
-	sig, err := anscrypto.SignDetachedJWS(ctx, fx.signer.KeyManager, fx.signer.KeyID,
-		anscrypto.JWSProtectedHeader{RAID: fx.signer.RaID, Typ: "JWT", Timestamp: time.Now().Unix()}, raw)
-	require.NoError(t, err)
 	log, _, _ := newRenewalTestLog(t, fx)
-	logID := appendRenewalTestEvent(t, log, "V2", raw, sig)
-	payload, err := json.Marshal(service.OutboxPayload{InnerEventCanonical: raw, ProducerSignature: sig})
-	require.NoError(t, err)
-	_, err = fx.db.DBX().Exec(`UPDATE outbox_events SET schema_version='V2',payload_json=?,log_id=? WHERE agent_id=?`, payload, logID, id)
-	require.NoError(t, err)
+	sealed, logID := publishLegacyActivation(t, fx, log, legacy)
 	invalidateProofs(t, fx)
 	server := strings.TrimPrefix(a.ServerCerts[0].Fingerprint, "SHA256:")
 	require.NoError(t, fx.svc.RetireCertificate(ctx, id, domain.CertTypeServer, server))
@@ -237,7 +257,79 @@ func TestFirstV3RetirementWithLegacyEvidence(t *testing.T) {
 	require.Empty(t, renewal.Attestations.ServerCerts)
 	require.Equal(t, renewal.Timestamp, renewal.ExpiresAt)
 	publishRenewalTestOutbox(t, fx, log)
-	require.Equal(t, logID, appendRenewalTestEvent(t, log, "V2", raw, sig))
+	require.Equal(t, logID, appendRenewalTestEvent(t, log, "V2", sealed.InnerEventCanonical, sealed.ProducerSignature))
+}
+
+func TestWorkerCorrectsOnlyConfirmedUnsealedRenewal(t *testing.T) {
+	ctx := t.Context()
+	fx := newRegFixture(t)
+	id := registerAndActivate(t, fx, fx.svc)
+	log, tokens, pub := newRenewalTestLog(t, fx)
+	_, activationID := publishLegacyActivation(t, fx, log, latestBindingEvent(t, fx, id))
+	renewTestCertificate(t, fx, id, "identity", "CSR")
+	renewal := latestBindingEvent(t, fx, id)
+	renewal.ExpiresAt = "2037-02-01T00:00:00Z"
+	original := signLegacyEvent(t, fx, renewal)
+	payload, err := json.Marshal(original)
+	require.NoError(t, err)
+	var rowID int64
+	require.NoError(t, fx.db.DBX().Get(&rowID, `UPDATE outbox_events SET schema_version='V2',payload_json=?
+		WHERE agent_id=? AND sent_at_ms IS NULL RETURNING id`, payload, id))
+
+	h := tlhandler.NewHandlers(log, nil, nil, nil, nil, nil, nil, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v2/internal/agents/event", h.AppendEventV2)
+	mux.HandleFunc("POST /v3/internal/agents/event", h.AppendEventV3)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	client := tlclient.New(srv.URL, "test", 5*time.Second)
+	_, err = client.Append(ctx, "V2", original.InnerEventCanonical, original.ProducerSignature)
+	require.True(t, tlclient.ConfirmedRejection(err, original.InnerEventCanonical), "%v", err)
+	prior, err := log.LatestEventByAgent(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, activationID, prior.LogID)
+
+	invalidateProofs(t, fx)
+	ok, err := fx.outboxStore.Acquire(ctx, rowID, 0, "worker", time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	mustErrCode(t, fx.svc.CorrectRejectedRenewal(ctx, id, rowID, "worker"), "DOMAIN_VALIDATION_REQUIRED")
+	lane, pending, err := fx.outboxStore.LatestAgentSnapshot(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "V2", lane)
+	require.Equal(t, payload, pending)
+
+	challenge, err := fx.svc.StartDomainValidation(ctx, fx.req.OwnerID, id, "", domain.ChallengeTypeDNS01)
+	require.NoError(t, err)
+	_, err = fx.svc.CompleteDomainValidation(ctx, fx.req.OwnerID, id, challenge.ID)
+	require.NoError(t, err)
+	_, err = fx.db.DBX().Exec("UPDATE outbox_events SET claimed_until_ms=0 WHERE id=?", rowID)
+	require.NoError(t, err)
+	worker := outbox.NewWorker(fx.outboxStore, client, zerolog.Nop(), outbox.Options{
+		CorrectRejectedRenewal: fx.svc.CorrectRejectedRenewal, PollInterval: 10 * time.Millisecond,
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(runCtx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	require.Eventually(t, func() bool {
+		b, err := fx.outboxStore.Backlog(ctx)
+		return err == nil && b.Pending == 0 && b.Dead == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	var audit []byte
+	require.NoError(t, fx.db.DBX().Get(&audit, `SELECT payload_json FROM outbox_events
+		WHERE id=? AND schema_version='V2' AND cancelled_at_ms IS NOT NULL AND sent_at_ms IS NULL`, rowID))
+	require.Equal(t, payload, audit)
+	latest, err := log.LatestEventByAgent(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "V3", latest.SchemaVersion)
+	require.Equal(t, prior.LeafIndex+1, latest.LeafIndex)
+	token, err := tokens.ForAgent(ctx, id)
+	require.NoError(t, err)
+	claims, err := receipt.VerifyStatusToken(token.Bytes, pub)
+	require.NoError(t, err)
+	require.Len(t, claims.ValidIdentityCerts, 2)
+	require.Len(t, claims.ValidServerCerts, 1)
 }
 
 func TestRetireWithoutSignedEvidencePreservesBinding(t *testing.T) {

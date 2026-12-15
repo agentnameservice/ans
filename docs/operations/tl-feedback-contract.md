@@ -15,6 +15,13 @@ revocation of its previous public holder.
 
 State and timestamp conflicts return `409 AGENT_STATE_CONFLICT` or
 `409 STALE_AGENT_EVENT`. Structural and signature checks return 422.
+A `422 INVALID_EVENT` with `details.unsealedEventHash` identifies a
+rejected snapshot by the lowercase SHA-256 digest of the canonical inner
+event. The TL returns it only after verifying the producer, checking the
+recovered log for a prior seal and rejecting the snapshot before append.
+The RA checks that digest against its signed event. Any other rejection
+leaves the delivery unresolved. See [rejected renewals](revocation-delivery.md#rejected-renewals).
+
 Revocation is terminal and takes precedence over clock ordering.
 Deprecation survives renewal. A successful replacement can restore
 eligibility after expiry on the same registration ID.
