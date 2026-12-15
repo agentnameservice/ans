@@ -142,3 +142,39 @@ func TestBYOCReuseDoesNotExtendVerification(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, old.DomainValidation, got.DomainValidation)
 }
+
+func TestPublicSuffixExcludedOnResumedOrdersAndStoredProofs(t *testing.T) {
+	fx := newRegFixture(t)
+	ctx := t.Context()
+	res, err := fx.svc.RegisterAgent(ctx, fx.req)
+	require.NoError(t, err)
+	id := res.Registration.AgentID
+	// Both the order and earlier proofs may predate a suffix list change.
+	_, err = fx.db.DBX().Exec(`UPDATE agent_registrations SET agent_host='co.uk',
+		ans_name='ans://v' || version || '.co.uk' WHERE agent_id=?`, id)
+	require.NoError(t, err)
+	_, err = fx.svc.VerifyACME(ctx, id)
+	mustErrCode(t, err, "INVALID_VALIDATION_DOMAIN")
+	var count int
+	require.NoError(t, fx.db.DBX().Get(&count, "SELECT count(*) FROM domain_validations"))
+	require.Zero(t, count)
+
+	now := time.Now().UTC()
+	for _, scope := range []string{"example.co.uk", "co.uk"} {
+		proof := &domain.HostValidation{
+			ID: scope, AgentID: id, OwnerID: fx.req.OwnerID, Domain: scope,
+			Challenge: domain.Challenge{Type: domain.ChallengeTypeDNS01},
+			ExpiresAt: now.Add(time.Hour), ValidatedAt: now, ReusableUntil: now.Add(24 * time.Hour),
+		}
+		require.NoError(t, fx.agents.SaveDomainValidation(ctx, proof))
+	}
+	for _, host := range []string{"co.uk", "other.co.uk"} {
+		proof, err := fx.agents.FindDomainProof(ctx, fx.req.OwnerID, host, now)
+		require.NoError(t, err)
+		require.Nil(t, proof)
+	}
+	proof, err := fx.agents.FindDomainProof(ctx, fx.req.OwnerID, "agent.example.co.uk", now)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	require.Equal(t, "example.co.uk", proof.Domain)
+}

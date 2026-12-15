@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
+
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
@@ -60,13 +62,16 @@ func (s *AgentStore) FindDomainValidation(ctx context.Context, ownerID, agentID,
 // FindDomainProof prefers a currently usable proof and otherwise returns the
 // latest result so the owner can inspect its deadline. DNS scope ends at a label.
 func (s *AgentStore) FindDomainProof(ctx context.Context, ownerID, host string, now time.Time) (*domain.HostValidation, error) {
+	// Filter by the current suffix before ranking proofs. A previously
+	// verified ancestor must not displace a narrower, eligible scope.
+	suffix, _ := publicsuffix.PublicSuffix(host)
 	var row validationRow
 	const query = `SELECT * FROM domain_validations
-		WHERE owner_id=? AND validated_at_ms IS NOT NULL
+		WHERE owner_id=? AND validated_at_ms IS NOT NULL AND length(domain) > ?
 		  AND (domain=? OR (method='DNS_01' AND substr(?, -length(domain)-1) = '.' || domain))
 		ORDER BY (invalidated_at_ms IS NULL AND validated_at_ms <= ? AND reusable_until_ms > ?) DESC,
 			validated_at_ms DESC, rowid DESC LIMIT 1`
-	err := s.db.extx(ctx).GetContext(ctx, &row, query, ownerID, host, host, now.UnixMilli(), now.UnixMilli())
+	err := s.db.extx(ctx).GetContext(ctx, &row, query, ownerID, len(suffix), host, host, now.UnixMilli(), now.UnixMilli())
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil //nolint:nilnil // Registrations without proof have no validation detail.
 	}

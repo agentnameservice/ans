@@ -169,6 +169,10 @@ func (s *RegistrationService) recordProof(ctx context.Context, v *domain.HostVal
 
 // An issuer's challenge must be completed even when the account has ANS proof.
 func (s *RegistrationService) verifyOrderProof(ctx context.Context, reg *domain.AgentRegistration, id, ref string, challenges []domain.Challenge, deadline time.Time) ([]domain.ChallengeType, error) {
+	// An order can outlive a change to the public suffix list.
+	if err := checkProofScope(reg.FQDN(), reg.FQDN(), domain.ChallengeTypeDNS01); err != nil {
+		return nil, err
+	}
 	if len(challenges) == 0 {
 		return nil, s.requireProof(ctx, reg)
 	}
