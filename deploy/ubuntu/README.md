@@ -28,9 +28,10 @@ Replace the example values in these templates before installing them:
 | `ra.yaml` | OIDC issuer and audience; `tl-client.public-base-url` with the same public TL URL |
 | `tl.yaml` | `merkle.origin` with the same public TL hostname |
 
-Choose stable signer key IDs and RA IDs before first startup. Preserve them
-and their keys on upgrades. The `__TL_SERVICE_KEY__` marker is replaced by the
-installation command below; do not substitute a real secret into the repository.
+Preserve the TL origin, signing key and service state on upgrades. Use a
+fresh RA enrollment per run. This loopback profile enables automatic
+enrollment in `/etc/ans/ra.yaml` as described below. The installer replaces
+`__TL_SERVICE_KEY__`. Keep real secrets out of the repository.
 
 Configure an OIDC provider with a discoverable issuer, JWKS, and tokens whose
 `aud` matches `auth.oidc.audience`. As one example, with Clerk create a JWT template named `ans-ra` with an `aud` claim matching
@@ -147,20 +148,20 @@ curl --fail http://127.0.0.1:18080/v2/admin/ready
 curl --fail http://127.0.0.1:18081/v2/admin/ready
 ```
 
-Wait for both readiness checks to pass. Then seed the RA public key into the
-TL through its loopback producer-key admin API. No private signing key is
-copied and no YAML rewrite or TL restart is needed. The initial key uses a
-ten-year validity interval; plan rotations before expiry. Re-running the script
-verifies an existing identical, active key and refuses conflicting/revoked keys.
+Check both readiness endpoints and the `RA signer ready` log entry.
+The template uses `signer.enroll-on-start: true` because the loopback
+credential already has TL administration rights. The RA registers its
+public key with fresh identifiers each time it starts. Plan a restart or
+rotation before the one-year enrollment expires. Keep previous IDs active
+until their signed work is delivered.
 
-```sh
-sudo bash deploy/ubuntu/bootstrap-trust.sh
-```
-
-The script reads the administrator credential from root-controlled config; it
-does not place it in command arguments, output, or shell history. A successful
-bootstrap confirms trust-store configuration; health alone does not prove
-end-to-end event delivery.
+For existing configurations the default remains operator provisioning.
+Use a fresh `signer.raId` and `signer.keyId` for each run. With static
+YAML values and a local file key, run
+`sudo bash deploy/ubuntu/bootstrap-trust.sh` after the signer files exist
+and before accepting registration traffic. This script checks the enrolled
+public key and validity interval. See [producer enrollment](../../docs/operations/deployment-fix-upgrade.md#producer-enrollment)
+for both modes.
 
 ## 5. DNS, firewall, and HTTPS
 
@@ -207,8 +208,9 @@ loopback-only. Check backend ports are unreachable from another machine.
 Back up `/etc/ans`, `/etc/caddy`, `/var/lib/ans-ra`, `/var/lib/ans-tl`, and
 `/var/lib/caddy`, protecting keys/secrets. For a simple consistent backup,
 stop RA and TL while copying their complete state directories, then restart
-them. Run only one TL writer per tile directory. On upgrades stop a service
-before replacing its binary, then start it again.
+them. Run only one TL writer per tile directory. Follow the
+[upgrade guide](../../docs/operations/deployment-fix-upgrade.md) before
+replacing binaries.
 
 When moving agent issuance to Let's Encrypt production, change the RA ACME
 directory URL, use a separate production ACME data directory, and remove the
@@ -221,8 +223,9 @@ Use the RA Swagger UI with an OIDC bearer token to register an agent, publish
 one returned ACME challenge, and call `verify-acme`. Retrieve the issued
 certificates, publish the returned permanent DNS records, and call `verify-dns`.
 Wait for ACTIVE and verify the TL receipt/status before serving the agent with
-its registered certificate. Registration version and metadata hashes must
-match the exact metadata documents the agent serves. RA/TL readiness alone
+its registered certificate. Verify the declared hashes against the
+metadata documents the agent serves. A registration version is optional
+on V2. RA/TL readiness alone
 does not prove this full lifecycle.
 
 Run ordinary setup validation with a registration owned by your account. A
@@ -250,15 +253,3 @@ install a backup schedule or certificate-installation automation.
 
 This guide covers RA/TL only. An A2A/MCP agent, its ANS authentication,
 metadata, and any application frontend are separate deployments.
-
-For existing installations, follow the [certificate lifecycle and TL recovery upgrade notes](../../docs/operations/deployment-fix-upgrade.md) before replacing binaries.
-
-## Source and merge sequence
-
-The source release must include #125, #126, #127, and #128 in that dependency
-order, plus #135 for Swagger. After each parent merges, rebase its dependent
-branch onto the merged `main` and retarget the PR before merging it. For a
-squash merge, drop the old parent commits during that rebase; do not merge a
-child whose diff still contains a second copy of the parent changes. Merge
-this deployment PR onto `main` last so `Fixes #133` closes against the default
-branch. Check the resulting diff before deleting the old stack branches.

@@ -1,24 +1,26 @@
 # Revocation delivery and pending-work cancellation
 
-The existing `AgentRevocationResponse` in `spec/api-spec-v2.yaml` requires
-`agentId`, `ansName`, `status`, `revokedAt`, `reason`, and `links`, and optionally
-returns `dnsRecordsToRemove`. These fields and both V1/V2 event shapes remain
-unchanged. A successful revoke still reports committed local state with durable
-TL delivery pending; it does not promise synchronous TL confirmation.
+A successful revoke commits local state and a durable delivery intent.
+Check the TL for the sealed revocation. A management response alone
+cannot free an activated versionless name. The RA releases it only
+after the TL acknowledges the revocation. Versioned names stay reserved.
 
-Migration 015 adds delivery claims, cancellation and dead-letter state to the
-outbox. Stop all old RA workers before upgrading: they do not understand these
-columns or token fencing. Back up the RA database, deploy one version across
-workers, then restart them. Keep #127's terminal-aware TL reads and revocation
-clock-rollback exemption with this change.
+Revocation cancels pending renewal and CSR work and prevents delivery
+of queued modifications. An imported certificate is never revoked at
+its issuer. The RA also preserves a leaf still bound to another role
+or registration. `409 CERTIFICATES_CHANGED` asks the client to retry
+when an identity rotation committed during a CA call. Repeating a
+completed revoke produces no extra event.
 
-Revocation re-reads registration/certificate state inside its transaction,
-cancels pending renewal/CSR work, fences undelivered modifications, revokes
-stored identity certificates, and enqueues the signed revocation atomically.
-If identity rotation committed while external CA revocation was underway,
-`409 CERTIFICATES_CHANGED` asks the caller to retry, so the new certificate is
-also revoked at its CA before completion. Repeated revoke calls do not enqueue
-another event. A stale aggregate cannot restore ACTIVE over REVOKED.
+An owner cannot cancel a request still awaiting its initial challenge.
+Once cancellation is permitted, a request with no activation submission
+can end locally. For an uncertain submission the RA holds the name,
+checks the TL badge for the original registration and producer signature,
+and queues one signed revocation if activation sealed. It never resubmits
+a cancelled activation. A missing badge cannot rule out an outstanding
+append. Investigate persistent `cancelled activation is still unconfirmed`
+warnings with the TL operator. Preserve the journal and producer keys
+until the outcome is established.
 
 Workers select eligible events, then acquire a one-minute durable claim before
 a bounded 30-second send. Unique tokens fence stale acknowledgements. Crashed
@@ -45,7 +47,7 @@ SET dead_at_ms = NULL, permanent_attempts = 0, next_attempt_at_ms = 0,
 WHERE id = :reviewed_row_id AND dead_at_ms IS NOT NULL
   AND cancelled_at_ms IS NULL AND sent_at_ms IS NULL
   AND EXISTS (SELECT 1 FROM agent_registrations a
-              WHERE a.agent_id = outbox_events.agent_id AND a.status = 'ACTIVE');
+              WHERE a.agent_id = outbox_events.agent_id AND a.status IN ('ACTIVE','DEPRECATED'));
 ```
 
 Cancelled rows are retained as audit evidence and must not be requeued. Never

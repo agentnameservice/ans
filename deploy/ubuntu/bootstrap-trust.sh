@@ -16,6 +16,8 @@ import yaml
 
 ra = yaml.safe_load(Path('/etc/ans/ra.yaml').read_text())
 tl = yaml.safe_load(Path('/etc/ans/tl.yaml').read_text())
+if ra['signer'].get('enroll-on-start', False):
+    raise SystemExit('Automatic enrollment is enabled. Check the RA signer ready log entry for the active IDs.')
 kid = ra['signer']['keyId']
 if not kid or Path(kid).name != kid or kid in ('.', '..'):
     raise SystemExit('RA signer keyId is not a safe key filename')

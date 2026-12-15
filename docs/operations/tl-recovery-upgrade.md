@@ -2,21 +2,19 @@
 
 ## Activation retries
 
-Migration 014 adds `activation_seals`, keyed by agent ID. It stores the API
-lane, canonical producer event and signature before the first synchronous TL
-submission. Concurrent attempts use the first persisted candidate; retry uses
-those same signed bytes even if timestamps or DNS observations later change.
-These records are not asynchronous outbox work. ACTIVE still requires TL
-confirmation. A retry through another API lane returns a conflict; retry the
-original lane. Keep this table in backups along with the ordinary outbox.
+`activation_seals` retains the original event version, canonical producer
+event and signature before synchronous submission. A retry of `verify-dns`
+uses those exact bytes and their original TL route, even if the management
+client, signer or DNS observations change. ACTIVE requires confirmation.
+Include this table in backups with the ordinary outbox.
 
 ## TL migration, recovery, and readiness
 
-Migration 006 rebuilds the event index to preserve historical duplicate leaves.
-Allow disk space for both the existing index and its replacement, plus SQLite
-journal/WAL overhead. Estimate from the deployed database rather than the tile
-size alone. Never delete old log leaves or recreate signing keys to resolve
-an index error.
+Migration 007 rebuilds the event index to admit V3 alongside legacy
+entries. It preserves raw signed leaves, duplicate hashes, log IDs,
+indices and cursor positions. Receipts, checkpoints and producer keys
+stay in place. Allow disk space for both indexes and SQLite journal/WAL
+overhead. Follow the [staged cutover](deployment-fix-upgrade.md#cutover).
 
 Recovery runs before the listener opens. Large logs can exceed the example
 Compose healthcheck startup allowance; increase `start_period` and deployment

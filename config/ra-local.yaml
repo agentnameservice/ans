@@ -43,9 +43,8 @@ ca:
   #     email: "ops@example.com"
   #     data-dir: "./data/ra/acme"
   #
-  # Server certificate chains are always verified. System roots are
-  # used by default; selecting the self issuer also trusts its own
-  # root. Explicitly add private BYOC or Let's Encrypt staging roots:
+  # System roots plus optional private issuer certificates and signed
+  # X509 CRL blocks. The self issuer also trusts its own server root.
   # validation:
   #   roots-file: "/etc/ans/server-trust-roots.pem"
 

@@ -2,13 +2,16 @@
 
 `ans` is an open-source implementation of the Agent Name Service
 (ANS), a registry + transparency log for discovering and verifying
-AI agents by name. Every registered agent gets:
+AI agents by name. A registration has a public history in the append-only
+log, SCITT COSE_Sign1 receipts and a DNS-style name. For the host
+`my-agent.example.com`, the V2 management API assigns
+`ans://my-agent.example.com` when you omit `version` and
+`ans://v1.0.0.my-agent.example.com` when you supply `"1.0.0"`. V1 requests
+require a version.
 
-- A versioned DNS-style name: `ans://v1.0.0.my-agent.example.com`
-- A publicly-auditable event history (append-only Merkle log)
-- SCITT COSE_Sign1 receipts proving the agent's state at a point in time
-- Identity certificates signed by a private CA for mTLS between agents
-- BYOC server certificates and operator-managed DANE (TLSA)
+**Upgrading a live installation?** Follow the [v0.2.1 upgrade guide](docs/operations/deployment-fix-upgrade.md)
+before replacing binaries. Upgrade mixed-version readers and the TL before
+starting the RA. Operators manage DANE (TLSA) independently.
 
 The wire shape — event envelope, SCITT COSE receipts, sumdb-note
 checkpoints, `/root-keys` format — is the public contract. Offline
@@ -20,6 +23,7 @@ verifiers and TL clients depend on it byte-for-byte.
 | --- | --- | --- |
 | `ans-ra` | 18080 | Registration Authority — accepts registrations, issues identity certs, tracks lifecycle |
 | `ans-tl` | 18081 | Transparency Log — durable Merkle-tree append log, serves badges + receipts |
+| `ans-finder` | 18082 | Indexes published agent events for endpoint discovery |
 | `ans-verify` | — | Offline CLI verifier for SCITT COSE receipts and status tokens |
 | `ans-dns` | 15353 | Dev-only authoritative DNS server with `install` / `clear` subcommands for local end-to-end verify-dns testing |
 
@@ -129,28 +133,53 @@ receipts through `internal/tl/receipt` and checkpoints through
 layer; `cmd/ans-dns` is a miekg/dns authoritative server with
 RA-driven record `install` / `clear`.
 
-See `spec/api-spec-v2.yaml` + `spec/api-spec-tl-v2.yaml` for the
-authoritative OpenAPI contracts.
+The [RA](spec/api-spec-v2.yaml), [TL](spec/api-spec-tl-v2.yaml) and
+[Finder](spec/api-spec-finder-v1.yaml) OpenAPI documents describe the
+deployed endpoints. The [public ANS specifications](https://github.com/agentnameservice/ans-spec/tree/dbb8fd4737d4088d1e9c5a69e4d6e83eeb0a9211/spec)
+define the name, credential and event rules.
+
+## Certificate admission
+
+The owner supplies a server certificate or requests issuance with a CSR.
+A caller identity is optional. Supply `identityCertificatePEM` with optional
+`identityCertificateChainPEM`, request private issuance with `identityCsrPEM`,
+or add an identity later at `POST /v2/ans/agents/{agentId}/certificates/identity`
+using a leaf or `csrPEM`. [Owner proof](docs/operations/acme-owner-upgrade.md#refresh-domain-proof)
+is reusable for up to 30 days. Issuers may require separate validation.
+
+- The RA accepts RSA keys of at least 2048 bits and ECDSA P-256 or
+  P-384. CSR and leaf signatures must use RSA (PKCS#1 or PSS) or ECDSA
+  with SHA-256, SHA-384 or SHA-512. A leaf must be a current signing-capable
+  end entity. Server TLS requires server authentication and mTLS callers
+  require client authentication. A P-256 caller can use Method B (ES256)
+  with serverAuth, clientAuth, unrestricted EKU or no EKU.
+- Both roles require a DNS SAN covering the registered host. A wildcard
+  covers exactly one leftmost label. Each ANS URI on an identity leaf
+  or CSR must match the full assigned name. The private issuer can accept
+  a matching URI-only CSR and adds the verified DNS name to the leaf.
+- The RA uses system roots plus operator roots from `ca.validation.roots-file`.
+  Selecting the self issuer also trusts its server root. The private identity
+  CA is trusted for callers. Owner-supplied intermediates do not add roots.
+  The RA checks its identity issuer and locally configured, issuer-signed
+  `X509 CRL` blocks in the roots bundle. Refresh that file and restart
+  the RA to load updates. Known revoked leaves fail admission. An imported
+  identity records `good` with a current covering CRL or `unknown` without
+  one. This is an admission-time check.
+- Identity key reuse is limited to one owner account. For planned rotation,
+  add the new leaf, confirm it in a fresh TL status token, switch keys, then
+  `DELETE /v2/ans/agents/{agentId}/certificates/{role}/{fingerprint}`.
+  Use `identity` or `server` and the 64 lowercase hex digits of SHA-256
+  over the DER leaf. Retirement affects only that binding. The owner can
+  retire it even after domain proof expires. Previously issued tokens
+  remain subject to their own expiry and certificate validity.
 
 ## Core contracts
 
-**Event envelope (signed on the RA side):**
-
-```json
-{
-  "payload": {
-    "logId": "<uuid>",
-    "producer": {
-      "event": { "ansId": "...", "ansName": "ans://...", "eventType": "AGENT_REGISTRATION", ... },
-      "keyId": "ans-ra-signer",
-      "signature": "<detached JWS over JCS(event)>"
-    }
-  },
-  "schemaVersion": "V1",
-  "signature": "<TL attestation JWS>",
-  "status": "ACTIVE"
-}
-```
+The RA signs the JCS-canonical inner event with a detached JWS. The TL
+adds the log ID and its own signature. New agent events use
+[the V3 payload schema](internal/tl/service/schemas/V3.json). Historical
+V1 and V2 events keep their original bytes, and Verified Identity events
+retain their separate V2 format. Select the decoder per entry.
 
 **Receipts (SCITT COSE_Sign1, RFC 8152 tag 18):**
 
@@ -237,8 +266,11 @@ The shipped quickstart configs are under `config/`:
 - `config/tl-local.yaml` — same for the TL
 - `config/ra-docker.yaml` / `config/tl-docker.yaml` — compose-friendly paths + log format
 
-Every YAML key is overridable via env vars using the `_` → `.` dotted
-form (e.g. `ANS_RA_SERVER__PORT=18090`).
+Environment overrides use `__` between path components, for example
+`ANS_RA_SERVER__PORT=18090`. Configure a fresh producer enrollment per RA
+run. Where the RA already has TL enrollment permission, set
+`signer.enroll-on-start` to `true` and start the TL first. The default
+uses operator-provided IDs and keys. See [producer enrollment](docs/operations/deployment-fix-upgrade.md#producer-enrollment).
 
 ## Auth
 
@@ -266,7 +298,7 @@ of them at the port boundary without touching the service layer.
 | Concern | Default adapter | Common production swap |
 | --- | --- | --- |
 | Auth | Static API key + OIDC | OIDC against your IdP |
-| Identity cert issuance | File-backed self-signed CA | Cloud KMS-backed CA |
+| Identity certificates | File-backed private CA or BYOC | Operator-approved issuer |
 | Server cert issuance | Self-signed CA + BYOC PEM | ACME / public CA / BYOC PEM |
 | DNS verification | `noop` and `lookup` (real miekg/dns queries with DNSSEC AD-bit propagation) | `lookup` against your authoritative DNS |
 | Signing keys | File-based ECDSA P-256 | AWS KMS (`keys.type: aws-kms`) |
@@ -280,8 +312,9 @@ contribution-shaped — see `CONTRIBUTING.md`.
 `keys.type: aws-kms` signs with existing AWS KMS keys instead of PEM
 files. Each key ID the service signs with (`attestation.keyId` on the
 TL, `signer.keyId` on the RA) maps to a KMS key ID, key ARN, or alias.
-The key ID stays the published name: the RA still sends it as the event
-JWS `kid`, and the KMS reference stays inside the process.
+With operator provisioning the RA sends `signer.keyId` as the JWS `kid`.
+Automatic enrollment appends the run UUID to the published ID. In both
+modes the KMS reference stays inside the process.
 
 ```yaml
 keys:
@@ -333,14 +366,14 @@ keys:
   different KMS key is also a rotation. After restart, `/root-keys`
   publishes only the new public key, so a verifier fetching keys there
   can no longer verify receipts signed with the old key.
-- Rotate the RA key under a new key ID. The TL seeds `producerKeys`
+- For operator provisioning, rotate the RA key under a new key ID. The TL seeds `producerKeys`
   only for key IDs it does not already store, so a new public key under
   an existing ID is skipped and the TL rejects events signed with it.
   1. Register the new public key with the TL under the new key ID,
-     through `POST /internal/v1/producer-keys` or a new `producerKeys`
-     entry.
+     and fresh `raId` through `POST /internal/v1/producer-keys` or a new
+     `producerKeys` entry.
   2. Add the new key ID to the RA's `keys.aws-kms.keys`, set
-     `signer.keyId` to it, and restart the RA.
+     `signer.keyId` and `signer.raId` to the enrolled pair, and restart the RA.
   3. Keep the old key registered until the RA has delivered every event
      it signed with the old key. The outbox replays those events with
      their original signatures.
@@ -370,23 +403,6 @@ primary remaining gap — contributions welcome, see
 
 Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 Project conventions for code generation tools: [`CLAUDE.md`](CLAUDE.md).
-
-## Status
-
-Shipped: full V1 + V2 RA surface (register, verify-acme, verify-dns,
-revoke, list, detail, identity/server cert GET + POST, CSR status,
-renewal lifecycle with BYOC + CSR paths, renewal expiry sweep) • TL
-ingest, badge, audit, SCITT COSE receipts (tag 18, ES256), SCITT
-status tokens (1h TTL, terminal-state aware), root-keys (sumdb-note
-format), JSON + raw checkpoint, paginated checkpoint history, schema
-lookup, Merkle tiles • Producer-key admin CRUD
-(`/internal/v1/producer-keys`) • `ans-verify` CLI that fetches +
-verifies both receipts and status tokens • `ans-dns` dev DNS server
-with `install` / `clear` for verify-dns end-to-end testing.
-
-Follow-up opportunities (community): other cloud-KMS / Postgres /
-managed-DNS adapters, real ACME DNS-01 verifier wiring, additional
-schema versions.
 
 ## Contributing
 
