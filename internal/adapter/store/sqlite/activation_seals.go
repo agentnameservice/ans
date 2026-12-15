@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/agentnameservice/ans/internal/domain"
 )
 
 // LoadActivationSeal retrieves the original lane and signed payload, if prepared.
@@ -29,9 +31,15 @@ func (s *OutboxStore) LoadActivationSeal(ctx context.Context, agentID string) (s
 func (s *OutboxStore) PrepareActivationSeal(ctx context.Context, agentID, lane string, payload []byte) (string, []byte, error) {
 	_, err := s.db.extx(ctx).ExecContext(ctx,
 		`INSERT INTO activation_seals (agent_id, schema_version, payload_json, created_at_ms)
-         VALUES (?, ?, ?, ?) ON CONFLICT(agent_id) DO NOTHING`, agentID, lane, string(payload), time.Now().UnixMilli())
+         SELECT ?, ?, ?, ? WHERE EXISTS (
+             SELECT 1 FROM agent_registrations WHERE agent_id = ? AND status = 'PENDING_DNS'
+         ) ON CONFLICT(agent_id) DO NOTHING`, agentID, lane, string(payload), time.Now().UnixMilli(), agentID)
 	if err != nil {
 		return "", nil, mapSQLErr(err)
 	}
-	return s.LoadActivationSeal(ctx, agentID)
+	lane, saved, err := s.LoadActivationSeal(ctx, agentID)
+	if err == nil && saved == nil {
+		return "", nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "registration is no longer pending activation")
+	}
+	return lane, saved, err
 }

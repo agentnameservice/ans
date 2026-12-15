@@ -118,6 +118,14 @@ func (d *DB) migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("sqlite: read %s: %w", f, err)
 		}
+		// SQLite otherwise cascades DROP TABLE to the registration's children.
+		// Open holds one connection and closes it on any migration failure.
+		rebuild := f == "016_registration_names.sql"
+		if rebuild {
+			if _, err := d.db.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+				return fmt.Errorf("sqlite: prepare registration migration: %w", err)
+			}
+		}
 		tx, err := d.db.BeginTxx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("sqlite: begin tx for %s: %w", f, err)
@@ -125,6 +133,13 @@ func (d *DB) migrate(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("sqlite: apply %s: %w", f, err)
+		}
+		if rebuild {
+			var violations int
+			if err := tx.GetContext(ctx, &violations, "SELECT count(*) FROM pragma_foreign_key_check"); err != nil || violations != 0 {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: registration migration failed foreign key check (%d violations): %v", violations, err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations(version, applied_at_ms) VALUES(?, strftime('%s','now')*1000)`,
@@ -134,6 +149,11 @@ func (d *DB) migrate(ctx context.Context) error {
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("sqlite: commit %s: %w", f, err)
+		}
+		if rebuild {
+			if _, err := d.db.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+				return fmt.Errorf("sqlite: restore foreign keys: %w", err)
+			}
 		}
 	}
 

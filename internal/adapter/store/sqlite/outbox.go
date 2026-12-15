@@ -61,9 +61,9 @@ func (s *OutboxStore) Enqueue(
 		return 0, errors.New("sqlite/outbox: payload is empty")
 	}
 	switch schemaVersion {
-	case "V1", "V2":
+	case "V1", "V2", "V3":
 	default:
-		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1 or V2)", schemaVersion)
+		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1, V2 or V3)", schemaVersion)
 	}
 	const q = `
         INSERT INTO outbox_events(event_type, agent_id, schema_version, payload_json,
@@ -106,9 +106,9 @@ func (s *OutboxStore) RecordSealed(
 		return 0, errors.New("sqlite/outbox: logID is empty — a sealed row must carry the TL ack's logId")
 	}
 	switch schemaVersion {
-	case "V1", "V2":
+	case "V1", "V2", "V3":
 	default:
-		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1 or V2)", schemaVersion)
+		return 0, fmt.Errorf("sqlite/outbox: invalid schemaVersion %q (want V1, V2 or V3)", schemaVersion)
 	}
 	const q = `
         INSERT INTO outbox_events(event_type, agent_id, schema_version, payload_json,
