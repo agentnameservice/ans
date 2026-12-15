@@ -2,8 +2,9 @@
 
 The management API stays at V2. Both V1 and V2 clients create V3 agent
 events. A registration keeps its ID, name, owner, certificates and badge
-URL. It moves to V3 with its next new event. No bulk re-registration,
-certificate reissue, DNS rewrite or log replay is required.
+URL. Its next new event uses V3. There is no bulk re-registration, DNS
+rewrite or log replay. Plan to [rotate URI-only caller certificates](#rotate-uri-only-caller-certificates)
+before peers enforce the DNS SAN requirement.
 
 ## Before the maintenance window
 
@@ -42,7 +43,9 @@ certificate reissue, DNS rewrite or log replay is required.
    run before service. Check `/v2/admin/ready`, the published root keys,
    the saved checkpoint at its tree size and a pre-upgrade receipt. Check
    `GET /v1/log/schema/V3` and allow `POST /v3/internal/agents/event` on the
-   private RA-to-TL route alongside the V1 and V2 routes.
+   private RA-to-TL route alongside the V1 and V2 routes. Set
+   `tl-client.base-url` to the direct TL origin. The RA rejects redirects.
+   Automatic enrollment also needs the private producer-key route below.
 3. Upgrade Finder before resuming RA traffic. Migration 003 retains
    suppression by registration ID and preserves the feed cursor. A
    temporary poll failure while the RA is stopped is expected.
@@ -101,14 +104,40 @@ client and the new runtime cannot reproduce the same input.
   and retry the original operation. An already signed activation can be
   retried without refreshing proof. Reading, retiring a binding and
   revoking the registration require no new challenge.
-- Check each existing caller certificate for a DNS SAN covering the agent
-  host. A URI-only leaf stays in history but cannot authenticate under the
-  revised rules. Admit a replacement on the same registration, wait for
-  fresh signed evidence, switch the caller, then retire the old fingerprint.
-  See the [admission policy](../../README.md#certificate-admission).
 - Manage TLSA independently. The RA never updates or removes an operator's
   TLSA records. Coordinate DANE overlap with certificate rotation and DNS TTLs.
   Renewals preserve the other signed DNS and metadata attestations.
+
+## Rotate URI-only caller certificates
+
+The built-in v0.2.1 private issuer put the ANS URI alone in the caller
+certificate. The migration preserves those bindings and signed history.
+Complete the following steps on the same registration before requiring a
+DNS SAN for peer authentication.
+
+1. As the owner, list `GET /v2/ans/agents/{agentId}/certificates/identity`.
+   Save each `certificatePEM` as a separate file. Check the SANs and record
+   the SHA-256 digest of the leaf for retirement.
+
+   ```sh
+   openssl x509 -in caller.pem -noout -ext subjectAltName
+   openssl x509 -in caller.pem -outform DER | openssl dgst -sha256
+   ```
+
+2. For each caller missing a DNS SAN covering the host, [refresh domain
+   proof](acme-owner-upgrade.md#refresh-domain-proof) if needed. Send
+   `POST` to the same collection with `csrPEM` or `identityCertificatePEM`
+   under the [admission policy](../../README.md#certificate-admission).
+   For issuance, match the returned `csrId` to the new certificate in
+   the list. Check its DNS SAN and any ANS URI.
+3. A `202` acknowledges the request. Wait for a fresh signed TL status
+   token to list the replacement and the still-valid old fingerprint
+   in `validIdentityCerts` (CBOR key 6). Switch the caller and test
+   authentication with the new key.
+4. Send `DELETE /v2/ans/agents/{agentId}/certificates/identity/{fingerprint}`
+   with the old digest as 64 lowercase hex digits without a prefix.
+   After `202`, verify a fresh token lists the replacement and omits the
+   retired leaf. Earlier tokens retain their own expiration times.
 
 See [revocation delivery](revocation-delivery.md) for reconciliation,
 delivery alerts and retry procedures, and [TL acceptance](tl-feedback-contract.md)

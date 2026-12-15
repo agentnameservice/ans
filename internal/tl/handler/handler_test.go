@@ -476,7 +476,7 @@ func TestGetStatusToken_ActiveAgent(t *testing.T) {
 }
 
 // TestGetStatusToken_NoEvents confirms 404 when the agent has no
-// events at all in the log — distinct from 410 (terminal state).
+// events at all in the log — distinct from 410 (expired or revoked).
 func TestGetStatusToken_NoEvents(t *testing.T) {
 	tb := newTLTestbed(t)
 	req := httptest.NewRequest(http.MethodGet,

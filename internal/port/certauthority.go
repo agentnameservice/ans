@@ -8,9 +8,7 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
-// ValidatedCert is the result of successfully parsing and validating
-// a BYOC server certificate. It carries all the fields the domain needs
-// without exposing x509 internals.
+// ValidatedCert carries admitted leaf and chain data for either certificate role.
 type ValidatedCert struct {
 	IssuerRevocationStatus string
 	PublicKeyHash          string
@@ -57,10 +55,7 @@ type RevokeCertificateRequest struct {
 	Reason         domain.RevocationReason
 }
 
-// CertificateValidator validates operator-provided server certificates
-// and identity CSRs without issuing anything. It is used at the edges
-// of the system (registration, renewal) to prevent malformed or
-// mismatched certificates from entering the domain model.
+// CertificateValidator checks owner-supplied certificates and CSRs before admission.
 type CertificateValidator interface {
 	// ValidateServerCertificate verifies a BYOC server certificate against
 	// the expected FQDN. It checks PEM parsing, chain validity, DNS SAN
@@ -88,38 +83,10 @@ type CertificateValidator interface {
 	) error
 }
 
-// IdentityCertificateAuthority issues identity certificates from a
-// PRIVATE trust root — identity certs are never publicly issued. The
-// CA binds the versioned ANS name as a URI SAN, creating the
-// verifiable link between an agent and its declared version.
-//
-// Because the trust root is private, no domain-control challenge
-// lifecycle exists on this port: domain ownership is proven by the
-// server-certificate flow (the verify-acme gate, plus the public
-// provider's own validation on the ACME path) BEFORE the RA asks this
-// port to sign anything. Issuance is therefore a plain CSR-in /
-// cert-out call.
-//
-// The in-process default is the file-backed SelfCA. Cloud private CAs
-// (AWS Private CA, GCP Private CA Service, Vault PKI) slot in at this
-// boundary; adapter notes for them:
-//
-//   - All three accept CSRs. AWS PCA issues asynchronously — the
-//     adapter does a short bounded poll (IssueCertificate →
-//     GetCertificate), the same in-call pattern the ACME server
-//     issuer uses. No pending/order state is needed: no third party
-//     or operator action intervenes, so a retryable error suffices
-//     and the caller's idempotent re-entry re-drives.
-//   - The URI SAN is the load-bearing field. The ansName parameter is
-//     passed alongside the CSR so adapters can either verify the
-//     CSR's URI SAN (the SelfCA approach) or stamp it API-side. The
-//     provider must be configured to permit URI SANs and a
-//     ClientAuth EKU (PCA: a CSR/API-passthrough template; CAS: pool
-//     issuance policy; Vault: role allowed_uri_sans).
-//   - Issuance should be idempotent under retry: derive the
-//     provider's idempotency token (PCA IdempotencyToken, CAS
-//     request_id) from a hash of the CSR PEM, which is stable per
-//     CSR row.
+// IdentityCertificateAuthority issues private caller certificates after
+// the RA verifies domain control. The leaf must cover the host in a DNS
+// SAN and any ANS URI must match the complete registration name.
+// Owner-supplied leaves go through CertificateValidator.
 type IdentityCertificateAuthority interface {
 	// IssueIdentityCertificate signs the given identity CSR and returns
 	// the resulting certificate plus chain.

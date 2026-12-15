@@ -506,7 +506,7 @@ func (h *Handlers) GetReceipt(w http.ResponseWriter, r *http.Request) {
 //
 //	200 OK                         — binary CBOR, application/ans-status-token+cbor
 //	404 Not Found                  — no events exist for the agent
-//	410 Gone                       — agent in a terminal state (EXPIRED / REVOKED)
+//	410 Gone                       — no current token (EXPIRED / REVOKED)
 //	501 Not Implemented            — status tokens disabled on this instance
 //
 // A "disabled" deployment is one where the operator did not wire a

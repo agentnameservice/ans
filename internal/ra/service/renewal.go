@@ -103,9 +103,6 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 
 	switch {
 	case csrSet:
-		// Server CSRs must carry the agent FQDN as a DNS SAN — TLS
-		// server-auth convention, distinct from the identity CSR's
-		// URI SAN shape.
 		if err := s.validator.ValidateServerCSR(ctx, in.ServerCsrPEM, reg.AnsName.FQDN()); err != nil {
 			return nil, domain.NewValidationError("INVALID_SERVER_CSR",
 				"Server CSR validation failed: "+err.Error())

@@ -1,27 +1,13 @@
 package event
 
-// View is the version-agnostic surface an envelope exposes to code
-// that persists, indexes, or echoes events without caring about the
-// inner shape. Both `*event.Envelope` (V2) and `*v1.Envelope` (V1)
-// implement it so the SQLite store, ingest handler, and badge/audit
-// read handlers can work uniformly.
-//
-// Keeping this an interface (rather than two parallel store
-// functions) means adding a future V3 just needs new types that
-// satisfy View — no new store/handler code.
+// View exposes the envelope fields needed to store and index signed events.
 type View interface {
-	// Version returns the on-wire `schemaVersion` label (V1 / V2).
-	// Matches the value stored in tl_events.schema_version and
-	// echoed in TransparencyLog.schemaVersion at query time.
+	// Version is the schemaVersion label stored with each event.
 	Version() string
 
 	// LogID returns the TL-assigned logId (UUIDv7) attached at ingest.
 	LogID() string
 
-	// AgentID / AnsName / AgentFQDN / EventType / Timestamp index
-	// the event on the read side. Shape-agnostic at the wrapper
-	// level; the inner event differs between V1 and V2 but these
-	// accessors reach down through the envelope consistently.
 	AgentID() string
 	AnsName() string
 	AgentFQDN() string
@@ -36,16 +22,8 @@ type View interface {
 	ProducerSignature() string
 }
 
-// Signable is View plus the write-side methods needed to build a
-// Merkle leaf. Implemented by both `*event.Envelope` (V2) and
-// `*v1.Envelope` (V1). Split from View so the read path
-// (sqlite_tl.EventStore) only sees what it needs — a wider
-// interface there would force unneeded coupling between persistence
-// and envelope-construction code.
-//
-// The caller owns the lifecycle: Validate first, populate outer
-// Signature, then LeafBytes/LeafHash for the canonical-on-the-wire
-// bytes the log stores.
+// Signable adds the operations used to validate and seal a Merkle leaf.
+// The caller validates the event and signs the envelope before hashing it.
 type Signable interface {
 	View
 

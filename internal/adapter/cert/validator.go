@@ -202,10 +202,7 @@ func (v *X509Validator) ValidateIdentityCSR(
 	return err
 }
 
-// ValidateServerCSR implements port.CertificateValidator for the
-// server-cert issuance path. Server CSRs carry the agent's FQDN as
-// a DNS SAN (TLS server-auth convention, distinct from the identity
-// CSR's URI SAN).
+// ValidateServerCSR checks the signature, key and requested DNS identity.
 func (v *X509Validator) ValidateServerCSR(
 	ctx context.Context,
 	csrPEM string,

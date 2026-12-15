@@ -174,11 +174,8 @@ func (s *LogService) AppendIdentity(ctx context.Context, in AppendInput) (*Appen
 	return s.append(ctx, in, identityCodec{})
 }
 
-// append is the schema-agnostic ingest pipeline. The only per-version
-// steps (parse, canonicalize, wrap) are delegated to the codec; every
-// other step — producer-signature verify, dedup, TL attestation sign,
-// Tessera append, SQLite mirror, checkpoint cache refresh — runs
-// identically for V1 and V2.
+// All event schemas share the same signature, deduplication and append path.
+// The codec parses, canonicalizes and wraps the event.
 func (s *LogService) append(ctx context.Context, in AppendInput, codec envelopeCodec) (*AppendResult, error) {
 	// 1. Verify producer signature over the raw body.
 	raID, keyID, err := s.producerSig.Verify(ctx, in.ProducerSignature, in.RawBody)

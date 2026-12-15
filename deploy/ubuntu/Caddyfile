@@ -21,8 +21,8 @@ tl.ans.example.com {
 	# checkpoint cache policy to the TL instead of overriding every route.
 	@current path /v1/agents/* /v1/identities/* /v1/log/*
 	header @current Cache-Control "no-store"
-	# Public TL access is read-only. Ingestion and producer-key admin
-	# stay on the private backend, including both API versions.
+	# Public TL access is read-only. Keep all ingest routes and
+	# producer-key administration on the private backend.
 	@public {
 		method GET HEAD
 		path /docs /docs/* /root-keys /checkpoint /tile/* /v1/agents/* /v1/identities/* /v1/log/*

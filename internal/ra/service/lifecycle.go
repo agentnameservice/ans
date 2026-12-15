@@ -203,14 +203,8 @@ func (s *RegistrationService) SubmitIdentityCSR(ctx context.Context, agentID, cs
 	return csrID, nil
 }
 
-// SubmitServerCSR accepts a new server CSR for an agent. Unlike the
-// identity path, the reference doesn't gate server CSRs on registration
-// status — operators may want the RA-signed server cert path at any
-// point before the agent goes live.
-//
-// Server CSRs carry the agent's FQDN as a DNS SAN (TLS server-auth
-// convention, distinct from the identity CSR's URI SAN). A CSR with
-// the wrong SAN shape is rejected with INVALID_SERVER_CSR.
+// SubmitServerCSR stores a request for the registered host. An activated
+// registration requires current owner proof before accepting a new CSR.
 func (s *RegistrationService) SubmitServerCSR(ctx context.Context, agentID, csrPEM string) (string, error) {
 	now := s.clock()
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
