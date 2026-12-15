@@ -66,6 +66,8 @@ const (
 type IdentityChallenge struct {
 	// Nonce is the base64url-encoded 32-byte random value.
 	Nonce string
+	// SigningInput binds the nonce and issuer to the exact bytes the owner signs.
+	SigningInput string
 	// ExpiresAt bounds the challenge's validity.
 	ExpiresAt time.Time
 	// ConsumedAt is set when a verify-control succeeded against this

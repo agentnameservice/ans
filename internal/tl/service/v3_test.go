@@ -13,6 +13,7 @@ import (
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/tl/event"
+	"github.com/agentnameservice/ans/internal/tl/producerkey"
 	"github.com/agentnameservice/ans/internal/tl/receipt"
 	"github.com/agentnameservice/ans/internal/tl/service"
 )
@@ -236,4 +237,56 @@ func TestLegacyRetirementWithoutRecordedProof(t *testing.T) {
 	_, err = tb.logSvc.AppendV3(t.Context(), tb.signedInput(t))
 	require.NoError(t, err)
 	assertTreeSize(t, tb, 2)
+}
+
+func TestV3HandoffToAnotherEnrolledRuntime(t *testing.T) {
+	for _, originalLane := range []string{"V2", "V3"} {
+		for _, kind := range []event.Type{event.TypeAgentRenewed, event.TypeAgentRevoked} {
+			t.Run(originalLane+"/"+string(kind), func(t *testing.T) {
+				tb := newReceiptTestbed(t)
+				ctx := t.Context()
+				setV3Registration(tb)
+				appendOriginal := tb.logSvc.AppendV3
+				if originalLane == "V2" {
+					tb.inner.Agent.Version = "1.0.0"
+					tb.inner.AnsName = "ans://v1.0.0." + tb.inner.Agent.Host
+					appendOriginal = tb.logSvc.AppendV2
+				}
+				original := tb.signedInput(t)
+				first, err := appendOriginal(ctx, original)
+				require.NoError(t, err)
+				newKey, pub := newTestKM(t, "second-key")
+				tb.raID, tb.producerID, tb.producerKM = "second-instance", "second-key", newKey
+				tb.inner.EventType = kind
+				if kind == event.TypeAgentRevoked {
+					tb.inner.Attestations = nil
+					tb.inner.ExpiresAt = ""
+					tb.inner.RevokedAt = tb.inner.Timestamp
+					tb.inner.RevocationReasonCode = "SUPERSEDED"
+				} else {
+					tb.inner.RenewalStatus = "SUCCESS"
+					tb.inner.Attestations.ServerCerts[0].Fingerprint = fmt.Sprintf("SHA256:%064x", 2)
+				}
+				tb.inner.RaID = tb.raID
+				next := tb.signedInput(t)
+				_, err = tb.logSvc.AppendV3(ctx, next)
+				require.ErrorContains(t, err, service.CodeNotFoundProducerKey)
+				require.NoError(t, tb.producers.Add(producerkey.Entry{RaID: tb.raID, KeyID: tb.producerID, PublicKeyPEM: pub, Algorithm: "ES256"}))
+				tb.inner.RaID = "wrong-instance"
+				_, err = tb.logSvc.AppendV3(ctx, tb.signedInput(t))
+				require.ErrorContains(t, err, "RAID_MISMATCH")
+				tb.inner.RaID = tb.raID
+				_, err = tb.logSvc.AppendV3(ctx, next)
+				require.NoError(t, err)
+				retry, err := appendOriginal(ctx, original)
+				require.NoError(t, err)
+				require.True(t, retry.Duplicate)
+				require.Equal(t, first.LogID, retry.LogID)
+				require.NoError(t, tb.producers.Revoke(tb.raID, tb.producerID))
+				_, err = tb.logSvc.AppendV3(ctx, next)
+				require.ErrorContains(t, err, service.CodeNotFoundProducerKey)
+				assertTreeSize(t, tb, 2)
+			})
+		}
+	}
 }

@@ -27,6 +27,7 @@ type identityRow struct {
 	PendingValue          string         `db:"pending_value"`
 	SubjectAID            sql.NullString `db:"subject_aid"`
 	PendingSubjectAID     sql.NullString `db:"pending_subject_aid"`
+	ChallengeSigningInput string         `db:"challenge_signing_input"`
 	ChallengeNonce        sql.NullString `db:"challenge_nonce"`
 	ChallengeExpiresAtMs  sql.NullInt64  `db:"challenge_expires_at_ms"`
 	ChallengeConsumedAtMs sql.NullInt64  `db:"challenge_consumed_at_ms"`
@@ -36,7 +37,7 @@ type identityRow struct {
 }
 
 const identityCols = `identity_id, provider_id, kind, value, status, proof_method,
-       pending_value, subject_aid, pending_subject_aid, challenge_nonce, challenge_expires_at_ms,
+       pending_value, subject_aid, pending_subject_aid, challenge_nonce, challenge_signing_input, challenge_expires_at_ms,
        challenge_consumed_at_ms, verified_at_ms, created_at_ms, updated_at_ms`
 
 func (r identityRow) toDomain() *domain.VerifiedIdentity {
@@ -57,7 +58,7 @@ func (r identityRow) toDomain() *domain.VerifiedIdentity {
 		v.VerifiedAt = msToTime(r.VerifiedAtMs.Int64)
 	}
 	if r.ChallengeNonce.Valid && r.ChallengeNonce.String != "" {
-		ch := &domain.IdentityChallenge{Nonce: r.ChallengeNonce.String}
+		ch := &domain.IdentityChallenge{Nonce: r.ChallengeNonce.String, SigningInput: r.ChallengeSigningInput}
 		if r.ChallengeExpiresAtMs.Valid {
 			ch.ExpiresAt = msToTime(r.ChallengeExpiresAtMs.Int64)
 		}
@@ -74,9 +75,11 @@ func (r identityRow) toDomain() *domain.VerifiedIdentity {
 // live-row and proven-uniqueness rules; violations surface as
 // conflict errors (the service maps them to IDENTIFIER_DUPLICATE).
 func (s *IdentityStore) Save(ctx context.Context, v *domain.VerifiedIdentity) error {
+	var input string
 	var nonce sql.NullString
 	var expiresAt, consumedAt sql.NullInt64
 	if v.Challenge != nil {
+		input = v.Challenge.SigningInput
 		nonce = sql.NullString{String: v.Challenge.Nonce, Valid: true}
 		if !v.Challenge.ExpiresAt.IsZero() {
 			expiresAt = sql.NullInt64{Int64: v.Challenge.ExpiresAt.UnixMilli(), Valid: true}
@@ -98,7 +101,7 @@ func (s *IdentityStore) Save(ctx context.Context, v *domain.VerifiedIdentity) er
 	}
 	const q = `
         INSERT INTO identities (` + identityCols + `)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(identity_id) DO UPDATE SET
             value                    = excluded.value,
             status                   = excluded.status,
@@ -107,6 +110,7 @@ func (s *IdentityStore) Save(ctx context.Context, v *domain.VerifiedIdentity) er
             subject_aid              = excluded.subject_aid,
             pending_subject_aid      = excluded.pending_subject_aid,
             challenge_nonce          = excluded.challenge_nonce,
+            challenge_signing_input  = excluded.challenge_signing_input,
             challenge_expires_at_ms  = excluded.challenge_expires_at_ms,
             challenge_consumed_at_ms = excluded.challenge_consumed_at_ms,
             -- Every save resets the provisional seal claim: a save
@@ -120,7 +124,7 @@ func (s *IdentityStore) Save(ctx context.Context, v *domain.VerifiedIdentity) er
 	_, err := s.db.extx(ctx).ExecContext(ctx, q,
 		v.IdentityID, v.ProviderID, string(v.Kind), v.Value, string(v.Status),
 		v.ProofMethod, v.PendingValue, subjectAID, pendingSubjectAID,
-		nonce, expiresAt, consumedAt, verifiedAt,
+		nonce, input, expiresAt, consumedAt, verifiedAt,
 		v.CreatedAt.UnixMilli(), v.UpdatedAt.UnixMilli(),
 	)
 	return mapSQLErr(err)
@@ -332,6 +336,7 @@ func (s *IdentityStore) StageChallenge(
 	res, err := s.db.extx(ctx).ExecContext(ctx, `
         UPDATE identities
         SET challenge_nonce          = ?,
+            challenge_signing_input  = ?,
             challenge_expires_at_ms  = ?,
             challenge_consumed_at_ms = NULL,
             challenge_claimed_at_ms  = NULL,
@@ -342,7 +347,7 @@ func (s *IdentityStore) StageChallenge(
           AND status = ?
           AND (challenge_nonce = ? OR (challenge_nonce IS NULL AND ? = ''))
           AND (challenge_claimed_at_ms IS NULL OR challenge_claimed_at_ms < ?)`,
-		v.Challenge.Nonce, expires, v.PendingValue, pendingSubjectAID, v.UpdatedAt.UnixMilli(),
+		v.Challenge.Nonce, v.Challenge.SigningInput, expires, v.PendingValue, pendingSubjectAID, v.UpdatedAt.UnixMilli(),
 		v.IdentityID, string(expectedStatus), expectedNonce, expectedNonce,
 		staleBefore.UnixMilli())
 	if err != nil {

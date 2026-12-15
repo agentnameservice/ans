@@ -48,6 +48,7 @@ func (f *fakeResolver) Resolve(context.Context, string, []port.KeyHint) (*port.D
 }
 
 type identityFixture struct {
+	signer     service.EventSigner
 	svc        *service.IdentityService
 	db         *sqlite.DB
 	sealer     *recordingSealer
@@ -171,6 +172,7 @@ func newIdentityFixtureWithVerifiers(
 	}).WithClock(clock.Now).WithLogger(zerolog.New(io.Discard))
 
 	return &identityFixture{
+		signer:     service.EventSigner{KeyManager: km, KeyID: "ra-signer", RaID: "ra-test"},
 		svc:        svc,
 		db:         db,
 		sealer:     sealer,
@@ -868,6 +870,52 @@ func TestIdentityVerifyControl_X25519Rejected(t *testing.T) {
 }
 
 // ----- rotation, revocation, duplicates -----
+
+func TestIdentityChallengeHandoff(t *testing.T) {
+	for _, kind := range []string{"register", "rotate", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			fx := newIdentityFixture(t, nil)
+			ctx := t.Context()
+			const did = "did:web:agent.example.com"
+			var ch *service.IdentityChallengeResponse
+			var err error
+			if kind == "rotate" {
+				id, _ := verifyDIDWeb(t, fx, fx.providerID, "did:web:old.example.com")
+				fx.drainSealed(t)
+				ch, err = fx.svc.Rotate(ctx, fx.providerID, id.IdentityID, did)
+			} else {
+				ch, err = fx.svc.Register(ctx, fx.providerID, did)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "legacy" {
+				if _, err = fx.db.DBX().Exec("UPDATE identities SET challenge_signing_input=''"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				fx.signer.RaID = "next-runtime"
+				fx.svc.WithSigner(fx.signer)
+			}
+			proof := signProof(t, genKey(t), did+"#key-1", ch.Challenges[0].SigningInput, true)
+			verified, err := fx.svc.VerifyControl(ctx, fx.providerID, ch.Identity.IdentityID, service.ProofSubmission{SignedProofs: []string{proof}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if verified.Value != did || verified.Status != domain.IdentityVerified {
+				t.Fatalf("wrong verified identity: %+v", verified)
+			}
+			rows := fx.drainSealed(t)
+			if len(rows) != 1 {
+				t.Fatalf("expected exactly one sealed change, got %d", len(rows))
+			}
+			ev := fx.decodeSealed(t, rows[0])
+			if ev.RaID != fx.signer.RaID || ev.Keys[0].SignedProof != proof {
+				t.Fatal("handoff changed the proof or used the previous runtime to sign")
+			}
+		})
+	}
+}
 
 func TestIdentityRotation_SealsUpdated(t *testing.T) {
 	t.Parallel()

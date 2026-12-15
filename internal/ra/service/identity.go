@@ -222,6 +222,18 @@ func (s *IdentityService) raID() string {
 	return ""
 }
 
+func identitySigningInput(identity *domain.VerifiedIdentity, issuer string) (string, error) {
+	input := anscrypto.IdentityProofInput{
+		Identifier: identity.EffectiveValue(),
+		IdentityID: identity.IdentityID,
+		Nonce:      identity.Challenge.Nonce,
+		Purpose:    anscrypto.IdentityProofPurpose,
+		RaID:       issuer,
+		Scheme:     string(identity.Kind),
+	}
+	return input.SigningInput()
+}
+
 // verifierFor returns the kind's control verifier, or the precise
 // IDENTIFIER_KIND_UNSUPPORTED error when this deployment has none.
 // Kinds are recognized lexically but only enabled once their verifier
@@ -379,19 +391,12 @@ func (s *IdentityService) challenge(ctx context.Context, identity *domain.Verifi
 		return nil, err
 	}
 
-	input := anscrypto.IdentityProofInput{
-		Identifier: identity.EffectiveValue(),
-		IdentityID: identity.IdentityID,
-		Nonce:      nonce,
-		Purpose:    anscrypto.IdentityProofPurpose,
-		RaID:       s.raID(),
-		Scheme:     string(identity.Kind),
-	}
-	signingInput, err := input.SigningInput()
+	signingInput, err := identitySigningInput(identity, s.raID())
 	if err != nil {
 		return nil, domain.NewInternalError("CHALLENGE_GENERATION", "could not build signing input", err)
 	}
 
+	identity.Challenge.SigningInput = signingInput
 	challenges, err := verifier.Challenges(ctx, identity, signingInput)
 	if err != nil {
 		return nil, err
@@ -450,17 +455,14 @@ func (s *IdentityService) VerifyControl(ctx context.Context, providerID, identit
 		return nil, err
 	}
 
-	expectedInput := anscrypto.IdentityProofInput{
-		Identifier: identity.EffectiveValue(),
-		IdentityID: identity.IdentityID,
-		Nonce:      identity.Challenge.Nonce,
-		Purpose:    anscrypto.IdentityProofPurpose,
-		RaID:       s.raID(),
-		Scheme:     string(identity.Kind),
-	}
-	expectedPayload, err := expectedInput.SigningInput()
-	if err != nil {
-		return nil, domain.NewInternalError("PROOF_INPUT", "could not rebuild signing input", err)
+	expectedPayload := identity.Challenge.SigningInput
+	if expectedPayload == "" {
+		// An outstanding challenge issued before signing inputs were stored
+		// can still be verified with the original configured issuer.
+		expectedPayload, err = identitySigningInput(identity, s.raID())
+		if err != nil {
+			return nil, domain.NewInternalError("PROOF_INPUT", "could not rebuild signing input", err)
+		}
 	}
 
 	provenKeys, err := verifier.VerifyProofs(ctx, identity, sub, expectedPayload)
