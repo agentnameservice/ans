@@ -104,6 +104,35 @@ vlei:
   # present-timeout bounds each verifier HTTP request (default 5s).
   # present-timeout: 5s
 
+ens:
+  # The ens control verifier behind the `ens` identifier kind:
+  #   "off"  — the kind is left unregistered; a value that looks like a
+  #            .eth name is recognized but returns
+  #            IDENTIFIER_KIND_UNSUPPORTED (the default).
+  #   "noop" — verifies the account signature for real (secp256k1
+  #            recovery) but waives the on-chain owner binding, treating
+  #            the recovered signer as the owner (zero-infra quickstart
+  #            only — NOT for production). Requires chain-id.
+  #   "rpc"  — the real adapter: resolves the name's owner via the
+  #            ENSv2 UniversalHelper (findExactOwner) over a pinned
+  #            JSON-RPC endpoint (no CCIP-Read) and checks the signature
+  #            against that owner (EOA recovery, or ERC-1271 when the
+  #            owner is a contract account). Requires rpc-url and
+  #            chain-id; the endpoint's eth_chainId must match chain-id.
+  type: "off"
+  # rpc-url: required when type is "rpc" — a pinned Ethereum JSON-RPC
+  # endpoint, e.g. mainnet or Sepolia:
+  # rpc-url: "https://ethereum-rpc.publicnode.com"
+  # rpc-url: "https://ethereum-sepolia-rpc.publicnode.com"
+  # chain-id: required for "noop" and "rpc" — binds EIP-712 proofs and
+  # shapes the sealed CAIP-10 account (1 = mainnet, 11155111 = Sepolia).
+  # chain-id: 1
+  # universal-helper: the ENSv2 UniversalHelper on chain-id. Optional on
+  # mainnet (0x46ae127d14683ac74ef151e46ae2117a1a25c676) and Sepolia
+  # (0xd453e5bdb62cc3bea84341b1e306319c8ffd7dfe), where it defaults;
+  # required on any other chain.
+  # universal-helper: "0x46ae127d14683ac74ef151e46ae2117a1a25c676"
+
 keys:
   type: file
   file:

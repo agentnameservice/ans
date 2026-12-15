@@ -3,7 +3,10 @@ package domain
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/adraffy/go-ens-normalize/ensip15"
 )
 
 // IdentifierKind classifies a verified identity's identifier scheme.
@@ -29,6 +32,13 @@ const (
 	// a vLEI credential presentation verified by the LEIControlVerifier
 	// port (noop quickstart adapter, or the real vlei-verifier client).
 	KindLEI IdentifierKind = "lei"
+
+	// KindENS — an ENS name under .eth. The authoritative "key" is the
+	// account that currently owns the name, resolved on-chain through
+	// the ENSv2 UniversalHelper; control is an Ethereum account
+	// signature (EIP-191/EIP-712 for EOAs, ERC-1271 for contract
+	// accounts) from that owner, checked by the ENSControlVerifier port.
+	KindENS IdentifierKind = "ens"
 )
 
 // IdentityStatus is the verified-identity lifecycle state.
@@ -85,7 +95,8 @@ type VerifiedIdentity struct {
 	Value  string
 	Status IdentityStatus
 	// ProofMethod names the control proof that verified this
-	// identity ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc").
+	// identity ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc" |
+	// "ens-account-sig").
 	// Empty until the first successful verify-control.
 	ProofMethod string
 	// PendingValue stages a same-kind replacement during rotation
@@ -119,6 +130,8 @@ func proofMethodForKind(kind IdentifierKind) string {
 		return "did-key-sig"
 	case KindLEI:
 		return "lei-vlei-acdc"
+	case KindENS:
+		return "ens-account-sig"
 	default:
 		return ""
 	}
@@ -147,6 +160,12 @@ func InferIdentifierKind(raw string) (IdentifierKind, string, error) {
 		return KindDIDKey, value, nil
 	case isLEI(value):
 		return KindLEI, strings.ToUpper(value), nil
+	case isENSName(value):
+		canonical, err := canonicalizeENS(value)
+		if err != nil {
+			return "", "", err
+		}
+		return KindENS, canonical, nil
 	case strings.HasPrefix(value, "did:"):
 		// A well-formed DID of a method we don't dispatch yet
 		// (did:plc, did:ion, did:ethr, …) — name the method so the
@@ -162,7 +181,7 @@ func InferIdentifierKind(raw string) (IdentifierKind, string, error) {
 			fmt.Sprintf("did method %q is not supported (supported: did:web, did:key)", method))
 	default:
 		return "", "", NewValidationError("IDENTIFIER_KIND_UNSUPPORTED",
-			fmt.Sprintf("identifier %q matches no supported kind (did:web, did:key, lei)", value))
+			fmt.Sprintf("identifier %q matches no supported kind (did:web, did:key, lei, ens)", value))
 	}
 }
 
@@ -181,6 +200,43 @@ func isLEI(value string) bool {
 		}
 	}
 	return true
+}
+
+// ensNormalizer returns the shared ENSIP-15 normalizer. It is built on
+// first use (not at package init, so binaries and deployments that
+// never see an ens value pay nothing) from embedded Unicode tables, and
+// is used read-only, so it carries no mutable state (the same
+// immutable-singleton pattern as the crypto package's policy
+// allowlists).
+//
+//nolint:gochecknoglobals // lazily built ENSIP-15 normalizer from embedded tables; used read-only
+var ensNormalizer = sync.OnceValue(ensip15.New)
+
+// isENSName reports whether the value is lexically an ENS .eth name:
+// the bare TLD "eth" or any name ending in ".eth" (case-insensitive).
+// Authoritative validation — ENSIP-15 normalization and the
+// "label under .eth" rule — happens in canonicalizeENS.
+func isENSName(value string) bool {
+	lower := strings.ToLower(value)
+	return lower == "eth" || strings.HasSuffix(lower, ".eth")
+}
+
+// canonicalizeENS validates and canonicalizes an ENS identifier: it
+// normalizes the name per ENSIP-15 (the canonical value is the
+// normalized name) and requires at least one label under .eth. Each
+// violation is ENS_BAD_FORMAT — not ENSIP-15-normalizable, or the bare
+// .eth TLD with no label under it.
+func canonicalizeENS(value string) (string, error) {
+	normalized, err := ensNormalizer().Normalize(value)
+	if err != nil {
+		return "", NewValidationError("ENS_BAD_FORMAT", err.Error())
+	}
+	labels := strings.Split(normalized, ".")
+	if len(labels) < 2 || labels[len(labels)-1] != "eth" {
+		return "", NewValidationError("ENS_BAD_FORMAT",
+			"an ens identifier must be a name under .eth with at least one label (e.g. acme.eth)")
+	}
+	return normalized, nil
 }
 
 // canonicalizeDIDWeb validates a did:web identifier and returns its

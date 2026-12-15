@@ -117,13 +117,14 @@ func NewIdentityService(
 	resolver port.DIDResolver,
 	sealer IdentityEventSealer,
 	leiCtl port.LEIControlVerifier,
+	ensCtl port.ENSControlVerifier,
 	uow port.UnitOfWork,
 ) *IdentityService {
 	return &IdentityService{
 		identities:   identities,
 		links:        links,
 		agents:       agents,
-		verifiers:    newControlVerifiers(resolver, leiCtl),
+		verifiers:    newControlVerifiers(resolver, leiCtl, ensCtl),
 		sealer:       sealer,
 		uow:          uow,
 		challengeTTL: time.Hour,

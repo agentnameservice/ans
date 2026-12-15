@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,12 +21,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	secpecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
 
 	"github.com/agentnameservice/ans/internal/adapter/auth"
 	"github.com/agentnameservice/ans/internal/adapter/cert"
 	"github.com/agentnameservice/ans/internal/adapter/didresolver"
+	"github.com/agentnameservice/ans/internal/adapter/ensverifier"
 	"github.com/agentnameservice/ans/internal/adapter/eventbus"
 	"github.com/agentnameservice/ans/internal/adapter/leiverifier"
 	"github.com/agentnameservice/ans/internal/adapter/store/sqlite"
@@ -95,6 +99,7 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 		didresolver.NewNoopResolver(),
 		okSealer{},
 		leiverifier.NewNoop(),
+		ensverifier.NewNoop(11155111),
 		db,
 	).WithChallengeTTL(30 * time.Minute)
 
@@ -405,6 +410,80 @@ func TestIdentityHandler_LEIRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if detail.Status != "VERIFIED" || detail.Kind != "lei" || detail.Value != lei || detail.ProofMethod != "lei-vlei-acdc" {
+		t.Fatalf("verified detail: %+v", detail)
+	}
+}
+
+// TestIdentityHandler_ENSRoundTrip drives the ens lane over HTTP against
+// the noop verifier (real secp256k1 recovery, waived on-chain owner
+// binding) and the real SQLite store: register a .eth name → 202 with
+// one unkeyed challenge, verify-control with an ethSignature → 200, and
+// detail reflects VERIFIED with the ens proof method. It also pins the
+// ethSignature envelope rules at the wire: a non-verbatim encoding or a
+// non-0x signature is 422 IDENTIFIER_PROOF_INVALID.
+func TestIdentityHandler_ENSRoundTrip(t *testing.T) {
+	t.Parallel()
+	f := newIdentityHTTPFixture(t)
+	owner := "owner-ens"
+
+	rec := f.do(t, owner, http.MethodPost, "/v2/ans/identities", map[string]any{"value": "Acme-Corp.eth"})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body)
+	}
+	var ch struct {
+		IdentityID string `json:"identityId"`
+		Kind       string `json:"kind"`
+		Value      string `json:"value"`
+		Status     string `json:"status"`
+		Challenges []struct {
+			Kid          string `json:"kid"`
+			SigningInput string `json:"signingInput"`
+		} `json:"challenges"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ch); err != nil {
+		t.Fatal(err)
+	}
+	if ch.Kind != "ens" || ch.Value != "acme-corp.eth" || ch.Status != "PENDING_CONTROL" ||
+		len(ch.Challenges) != 1 || ch.Challenges[0].Kid != "" || ch.Challenges[0].SigningInput == "" {
+		t.Fatalf("202 ens shape: %+v", ch)
+	}
+
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := secpecdsa.SignCompact(priv, anscrypto.EIP191Digest([]byte(ch.Challenges[0].SigningInput)), false)
+	sig := "0x" + hex.EncodeToString(append(append([]byte{}, compact[1:65]...), compact[0]))
+	verifyPath := "/v2/ans/identities/" + ch.IdentityID + "/verify-control"
+
+	for name, body := range map[string]map[string]any{
+		"encoding not verbatim": {"ethSignature": map[string]string{"encoding": "EIP191", "signature": sig}},
+		"signature without 0x":  {"ethSignature": map[string]string{"encoding": "eip191", "signature": sig[2:]}},
+		"encoding missing":      {"ethSignature": map[string]string{"signature": sig}},
+		"empty signedProofs":    {"ethSignature": map[string]string{"encoding": "eip191", "signature": sig}, "signedProofs": []string{}},
+	} {
+		rec = f.do(t, owner, http.MethodPost, verifyPath, body)
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "IDENTIFIER_PROOF_INVALID") {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+
+	rec = f.do(t, owner, http.MethodPost, verifyPath,
+		map[string]any{"ethSignature": map[string]string{"encoding": "eip191", "signature": sig}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verify-control: %d %s", rec.Code, rec.Body)
+	}
+
+	rec = f.do(t, owner, http.MethodGet, "/v2/ans/identities/"+ch.IdentityID, nil)
+	var detail struct {
+		Status      string `json:"status"`
+		Kind        string `json:"kind"`
+		ProofMethod string `json:"proofMethod"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Status != "VERIFIED" || detail.Kind != "ens" || detail.ProofMethod != "ens-account-sig" {
 		t.Fatalf("verified detail: %+v", detail)
 	}
 }

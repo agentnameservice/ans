@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
@@ -128,13 +129,15 @@ type Event struct {
 	// VerifiedIdentity aggregate. Required on every identity event.
 	IdentityID string `json:"identityId"`
 
-	// Kind is the identifier kind ("did:web" | "did:key" | "lei").
+	// Kind is the identifier kind ("did:web" | "did:key" | "lei" | "ens").
 	Kind string `json:"kind"`
 
 	// Keys is the proven key set — one entry per key the registrant
 	// proved possession of. Required (non-empty) on the proof events;
-	// self-verifying: each entry quotes the DID document's
-	// verification method VERBATIM alongside the registrant's proof.
+	// self-verifying: each entry carries the verification method —
+	// quoted VERBATIM from the DID document for the JWS kinds, built from
+	// the resolved owner account for ens — alongside the registrant's
+	// proof.
 	Keys []ProvenKey `json:"keys,omitempty"`
 
 	// PreviousValue records the pre-rotation identifier value on
@@ -142,7 +145,7 @@ type Event struct {
 	PreviousValue string `json:"previousValue,omitempty"`
 
 	// ProofMethod names the control-proof mechanism
-	// ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc").
+	// ("did-web-sig" | "did-key-sig" | "lei-vlei-acdc" | "ens-account-sig").
 	ProofMethod string `json:"proofMethod,omitempty"`
 
 	// ProviderID is the owning principal — the WHO's owner, parallel
@@ -188,10 +191,53 @@ type ProvenKey struct {
 	// object, verbatim.
 	VerificationMethod json.RawMessage `json:"verificationMethod"`
 
-	// SignedProof is the compact JWS the registrant submitted over
-	// the served IdentityProofInput.
+	// SignedProof is the registrant's proof over the served
+	// IdentityProofInput: a compact JWS for the JWS-scheme kinds, or —
+	// for account-based kinds (ens) — the raw Ethereum account
+	// signature (0x-prefixed hex: 65 bytes for an EOA owner,
+	// ERC-1271-defined — possibly empty, "0x" — for a contract-account
+	// owner).
 	SignedProof string `json:"signedProof"`
+
+	// ProofEncoding names the framing of a non-JWS SignedProof so a
+	// third party can re-verify it offline. Set for account-based kinds
+	// (ens: "eip191" | "eip712"); omitted for the JWS kinds, whose
+	// compact JWS is self-describing via its protected header.
+	ProofEncoding string `json:"proofEncoding,omitempty"`
+
+	// SigningInput is the served signingInput (base64url, unpadded),
+	// verbatim — the string an account-based proof signed. Sealed for
+	// ens so a third party can rebuild the signed message (the RA's
+	// nonce is not otherwise recoverable); omitted for the JWS kinds,
+	// whose compact JWS carries its payload.
+	SigningInput string `json:"signingInput,omitempty"`
 }
+
+// kindENS is the account-based identifier kind, whose proof events seal
+// exactly one key carrying proofEncoding and signingInput.
+const kindENS = "ens"
+
+// The ens seal vocabulary: the AccountProvenKey shape of
+// identity-event-schema-v2.json and the TL OpenAPI.
+const (
+	ensProofMethod   = "ens-account-sig"
+	ensMethodType    = "EcdsaSecp256k1RecoveryMethod2020"
+	encodingEIP191   = "eip191"
+	encodingEIP712   = "eip712"
+	accountMethodLen = 4 // id, type, controller, blockchainAccountId
+)
+
+// The AccountProvenKey string patterns, as the schemas state them. Go's
+// `$` matches only at the end of the text, so a trailing newline fails.
+var (
+	// ensAccountIDPattern is a CAIP-10 eip155 account.
+	ensAccountIDPattern = regexp.MustCompile(`^eip155:[1-9][0-9]*:0x[0-9a-fA-F]{40}$`)
+	// ensSignedProofPattern is lowercase 0x-hex of whole bytes; it may be
+	// empty ("0x") for a contract-account owner.
+	ensSignedProofPattern = regexp.MustCompile(`^0x([0-9a-f]{2})*$`)
+	// ensSigningInputPattern is the unpadded base64url alphabet.
+	ensSigningInputPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
 
 // ID extracts the verification-method id from the sealed verbatim
 // object — the read-side accessor index/joins use.
@@ -242,6 +288,7 @@ func (e *Envelope) Validate() error {
 //	REVOKED          — revokedAt
 //	LINKED/UNLINKED  — non-empty ansIds[]
 //	non-link types   — ansIds[] forbidden (identity facts never name agents)
+//	kind ens         — the account-based seal shape (see validateENS)
 func (ev *Event) Validate() error {
 	if ev == nil {
 		return errors.New("identityevent: producer.event required")
@@ -281,6 +328,11 @@ func (ev *Event) Validate() error {
 			return err
 		}
 	}
+	if ev.Kind == kindENS {
+		if err := ev.validateENS(); err != nil {
+			return err
+		}
+	}
 	if ev.EventType == TypeIdentityRevoked && ev.RevokedAt == "" {
 		return errors.New("identityevent: IDENTITY_REVOKED requires revokedAt")
 	}
@@ -288,9 +340,11 @@ func (ev *Event) Validate() error {
 }
 
 // validateProofFields enforces the proof-event requirements: a
-// non-empty sealed key set (each entry a verbatim verification
-// method carrying an id, plus the registrant's proof), verifiedAt,
-// and the owning providerId.
+// non-empty sealed key set (each entry a verification method carrying
+// an id, plus the registrant's proof), verifiedAt, and the owning
+// providerId. The key shape follows the kind: ens seals exactly one
+// account-based key (its shape is checked by validateENS); every other
+// kind carries neither proofEncoding nor signingInput.
 func (ev *Event) validateProofFields() error {
 	if len(ev.Keys) == 0 {
 		return fmt.Errorf("identityevent: %s requires non-empty keys", ev.EventType)
@@ -305,12 +359,99 @@ func (ev *Event) validateProofFields() error {
 		if k.SignedProof == "" {
 			return fmt.Errorf("identityevent: keys[%d].signedProof required", i)
 		}
+		if ev.Kind == kindENS {
+			continue
+		}
+		if k.ProofEncoding != "" {
+			return fmt.Errorf("identityevent: keys[%d].proofEncoding is only sealed for ens", i)
+		}
+		if k.SigningInput != "" {
+			return fmt.Errorf("identityevent: keys[%d].signingInput is only sealed for ens", i)
+		}
+	}
+	if ev.Kind == kindENS && len(ev.Keys) != 1 {
+		return fmt.Errorf("identityevent: an ens %s seals exactly one key, got %d", ev.EventType, len(ev.Keys))
 	}
 	if ev.VerifiedAt == "" {
 		return fmt.Errorf("identityevent: %s requires verifiedAt", ev.EventType)
 	}
 	if ev.ProviderID == "" {
 		return fmt.Errorf("identityevent: %s requires providerId", ev.EventType)
+	}
+	return nil
+}
+
+// validateENS enforces what the conformance schema
+// (identity-event-schema-v2.json) and the TL OpenAPI require of an
+// event of kind ens, on every event type: a proofMethod, when present,
+// is ens-account-sig, and keys, when present, are at most one
+// AccountProvenKey. Like every kind, the TL checks the seal's shape
+// only; verifying the proof is the verifier's job (ens profile §4).
+func (ev *Event) validateENS() error {
+	if ev.ProofMethod != "" && ev.ProofMethod != ensProofMethod {
+		return fmt.Errorf("identityevent: proofMethod must be %q for ens, got %q", ensProofMethod, ev.ProofMethod)
+	}
+	if len(ev.Keys) > 1 {
+		return fmt.Errorf("identityevent: an ens event carries at most one key, got %d", len(ev.Keys))
+	}
+	for i, k := range ev.Keys {
+		if err := validateAccountKey(i, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateAccountKey enforces the AccountProvenKey shape on one sealed
+// ens key: the account verification method (exactly id, type,
+// controller, and blockchainAccountId), a lowercase 0x-hex signedProof
+// (possibly empty, "0x"), a known proofEncoding, and an unpadded
+// base64url signingInput.
+func validateAccountKey(i int, k ProvenKey) error {
+	var vm map[string]json.RawMessage
+	if err := json.Unmarshal(k.VerificationMethod, &vm); err != nil || vm == nil {
+		return fmt.Errorf("identityevent: keys[%d].verificationMethod must be an object", i)
+	}
+	member := func(name string) (string, error) {
+		var v string
+		raw, ok := vm[name]
+		if !ok || json.Unmarshal(raw, &v) != nil || v == "" {
+			return "", fmt.Errorf("identityevent: keys[%d].verificationMethod.%s must be a non-empty string for ens", i, name)
+		}
+		return v, nil
+	}
+	if _, err := member("id"); err != nil {
+		return err
+	}
+	if _, err := member("controller"); err != nil {
+		return err
+	}
+	methodType, err := member("type")
+	if err != nil {
+		return err
+	}
+	if methodType != ensMethodType {
+		return fmt.Errorf("identityevent: keys[%d].verificationMethod.type must be %q for ens, got %q", i, ensMethodType, methodType)
+	}
+	account, err := member("blockchainAccountId")
+	if err != nil {
+		return err
+	}
+	if !ensAccountIDPattern.MatchString(account) {
+		return fmt.Errorf("identityevent: keys[%d].verificationMethod.blockchainAccountId must be a CAIP-10 eip155 account", i)
+	}
+	if len(vm) != accountMethodLen {
+		return fmt.Errorf("identityevent: keys[%d].verificationMethod carries members other than id, type, controller, blockchainAccountId", i)
+	}
+	if !ensSignedProofPattern.MatchString(k.SignedProof) {
+		return fmt.Errorf("identityevent: keys[%d].signedProof must be lowercase 0x-hex for ens", i)
+	}
+	if k.ProofEncoding != encodingEIP191 && k.ProofEncoding != encodingEIP712 {
+		return fmt.Errorf("identityevent: keys[%d].proofEncoding must be %q or %q for ens, got %q",
+			i, encodingEIP191, encodingEIP712, k.ProofEncoding)
+	}
+	if !ensSigningInputPattern.MatchString(k.SigningInput) {
+		return fmt.Errorf("identityevent: keys[%d].signingInput must be unpadded base64url for ens", i)
 	}
 	return nil
 }

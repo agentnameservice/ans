@@ -14,6 +14,11 @@
 #   scripts/demo/start.sh --with-dns     # bundled ans-dns + lookup verifier
 #   scripts/demo/start.sh --with-acme    # Let's Encrypt STAGING issues server certs
 #
+#   ANS_ENS_TYPE=rpc ANS_ENS_CHAIN_ID=11155111 \
+#   ANS_ENS_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com \
+#     scripts/demo/start.sh              # real on-chain ens owner lookup
+#                                        # (default: noop, no chain)
+#
 #   ANS_DNS_TYPE=lookup ANS_DNS_SERVER=1.1.1.1:53 \
 #     scripts/demo/start.sh              # lookup verifier against real public
 #                                        # DNS — register with a domain you
@@ -75,7 +80,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,42p' "$0"
+      sed -n '2,47p' "$0"
       exit 0
       ;;
     *) fail "unknown arg: $1" ;;
@@ -248,6 +253,21 @@ vlei:
   type: ${ANS_VLEI_TYPE:-noop}
   base-url: "${ANS_VLEI_BASE_URL:-}"
 
+ens:
+  # The ens control verifier behind the "ens" identifier kind (.eth
+  # names). "noop" verifies the Ethereum signature for real but waives
+  # the on-chain owner binding (the signer is taken as the owner), so the
+  # demo needs no chain and no wallet; "rpc" resolves the owner on-chain
+  # through the ENSv2 UniversalHelper and requires the name's real owner
+  # to sign (identity-lifecycle.sh reads ANS_ENS_NAME + ANS_ENS_PRIVATE_KEY).
+  #   ANS_ENS_TYPE=rpc ANS_ENS_CHAIN_ID=11155111 \
+  #   ANS_ENS_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com \
+  #     scripts/demo/start.sh
+  type: ${ANS_ENS_TYPE:-noop}
+  chain-id: ${ANS_ENS_CHAIN_ID:-11155111}
+  rpc-url: "${ANS_ENS_RPC_URL:-}"
+  universal-helper: "${ANS_ENS_UNIVERSAL_HELPER:-}"
+
 keys:
   type: file
   file:
@@ -285,6 +305,12 @@ if [ "${ANS_DNS_TYPE:-noop}" != "noop" ]; then
     echo "ANS_DNS_SERVER=$ANS_DNS_SERVER" >>"$DATA/env"
   fi
 fi
+
+# Persist the ens verifier mode: identity-lifecycle.sh's ens leg signs
+# with an ephemeral key under noop, but needs the name's real owner key
+# under rpc.
+echo "ANS_ENS_TYPE=${ANS_ENS_TYPE:-noop}" >>"$DATA/env"
+echo "ANS_ENS_CHAIN_ID=${ANS_ENS_CHAIN_ID:-11155111}" >>"$DATA/env"
 
 # ----- start ans-dns (optional, --with-dns) -----
 if [ "$WITH_DNS" -eq 1 ]; then

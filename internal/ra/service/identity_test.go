@@ -116,6 +116,22 @@ func newIdentityFixture(t *testing.T, resolver port.DIDResolver) *identityFixtur
 // reach every failure code deterministically.
 func newIdentityFixtureWithLEI(t *testing.T, resolver port.DIDResolver, lei port.LEIControlVerifier) *identityFixture {
 	t.Helper()
+	return newIdentityFixtureWithVerifiers(t, resolver, lei, nil)
+}
+
+// newIdentityFixtureWithENS is newIdentityFixture with the ens kind
+// enabled behind the given control verifier (nil leaves it disabled).
+func newIdentityFixtureWithENS(t *testing.T, ens port.ENSControlVerifier) *identityFixture {
+	t.Helper()
+	return newIdentityFixtureWithVerifiers(t, nil, leiverifier.NewNoop(), ens)
+}
+
+// newIdentityFixtureWithVerifiers wires the service with every per-kind
+// verifier injectable.
+func newIdentityFixtureWithVerifiers(
+	t *testing.T, resolver port.DIDResolver, lei port.LEIControlVerifier, ens port.ENSControlVerifier,
+) *identityFixture {
+	t.Helper()
 	db, err := sqlite.Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +162,7 @@ func newIdentityFixtureWithLEI(t *testing.T, resolver port.DIDResolver, lei port
 		resolver,
 		sealer,
 		lei,
+		ens,
 		db,
 	).WithSigner(service.EventSigner{
 		KeyManager: km,
@@ -1466,6 +1483,7 @@ func TestNilSealerFailsClosed(t *testing.T) {
 		didresolver.NewNoopResolver(),
 		nil, // no sealer
 		leiverifier.NewNoop(),
+		nil, // no ens verifier
 		db,
 	)
 	ctx := context.Background()
@@ -1564,6 +1582,7 @@ func TestReleaseClaim_LeakedClaimIsLoggedNotSwallowed(t *testing.T) {
 		didresolver.NewNoopResolver(),
 		sealer,
 		leiverifier.NewNoop(),
+		nil, // no ens verifier
 		db,
 	).WithSigner(service.EventSigner{KeyManager: km, KeyID: "ra-signer", RaID: "ra-test"}).
 		WithClock(clock.Now).WithLogger(zerolog.New(io.Discard))

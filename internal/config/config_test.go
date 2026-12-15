@@ -203,6 +203,120 @@ func TestRAConfig_ValidateVLEI(t *testing.T) {
 	}
 }
 
+// ----- ENS validation -----
+
+func TestRAConfig_ValidateENS(t *testing.T) {
+	const rpc = "https://ethereum-sepolia-rpc.publicnode.com"
+	cases := []struct {
+		name    string
+		mutate  func(*RAConfig)
+		wantErr string // substring; "" means must pass
+	}{
+		{"empty type disables the kind", func(*RAConfig) {}, ""},
+		{"off", func(c *RAConfig) { c.ENS = ENS{Type: "off"} }, ""},
+		{"noop with chain id", func(c *RAConfig) {
+			c.ENS = ENS{Type: "noop", ChainID: 11155111}
+		}, ""},
+		{"noop missing chain id", func(c *RAConfig) {
+			c.ENS = ENS{Type: "noop"}
+		}, "ens.chain-id is required"},
+		{"rpc on sepolia (default helper)", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 11155111}
+		}, ""},
+		{"rpc on mainnet (default helper)", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 1}
+		}, ""},
+		{"rpc with explicit helper on another chain", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 17000, UniversalHelper: "0x" + strings.Repeat("ab", 20)}
+		}, ""},
+		{"rpc on a chain without a default helper", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 17000}
+		}, "ens.universal-helper is required for ens.chain-id 17000"},
+		{"rpc missing chain id", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc}
+		}, "ens.chain-id is required"},
+		{"rpc missing url", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", ChainID: 1}
+		}, "ens.rpc-url"},
+		{"rpc non-http url", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "ftp://node", ChainID: 1}
+		}, "ens.rpc-url"},
+		{"rpc url with an api-key query string", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "https://rpc.example/v1?apikey=secret", ChainID: 1}
+		}, ""},
+		{"rpc url with userinfo", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "https://user:pw@rpc.example", ChainID: 1}
+		}, "ens.rpc-url: userinfo not allowed"},
+		{"rpc url with fragment", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "https://rpc.example/#x", ChainID: 1}
+		}, "ens.rpc-url: fragment not allowed"},
+		{"rpc url without host", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "https:///path", ChainID: 1}
+		}, "ens.rpc-url: missing host"},
+		{"rpc url unparseable", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: "http://\x00bad", ChainID: 1}
+		}, "ens.rpc-url is invalid"},
+		{"rpc bad helper", func(c *RAConfig) {
+			c.ENS = ENS{Type: "rpc", RPCURL: rpc, ChainID: 1, UniversalHelper: "0x1234"}
+		}, "ens.universal-helper must be a 0x-prefixed 20-byte address"},
+		{"unsupported type", func(c *RAConfig) {
+			c.ENS = ENS{Type: "bogus"}
+		}, "ens.type"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultRAConfig()
+			cfg.Auth.Static.APIKey = "test-key"
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected pass, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestIsHexAddress(t *testing.T) {
+	mainnetHelper, _ := DefaultENSUniversalHelper(1)
+	valid := []string{mainnetHelper, "0x" + strings.Repeat("0", 40), "0x" + strings.Repeat("F", 40)}
+	for _, s := range valid {
+		if !isHexAddress(s) {
+			t.Errorf("isHexAddress(%q) = false, want true", s)
+		}
+	}
+	invalid := []string{"", "0x1234", strings.Repeat("a", 42), "0x" + strings.Repeat("z", 40), "0X" + strings.Repeat("0", 40)}
+	for _, s := range invalid {
+		if isHexAddress(s) {
+			t.Errorf("isHexAddress(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestENSEffectiveUniversalHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ens  ENS
+		want string
+	}{
+		{"mainnet default", ENS{ChainID: 1}, "0x46ae127d14683ac74ef151e46ae2117a1a25c676"},
+		{"sepolia default", ENS{ChainID: 11155111}, "0xd453e5bdb62cc3bea84341b1e306319c8ffd7dfe"},
+		{"explicit overrides default", ENS{ChainID: 1, UniversalHelper: "0x" + strings.Repeat("1", 40)}, "0x" + strings.Repeat("1", 40)},
+		{"no default for chain", ENS{ChainID: 17000}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.ens.EffectiveUniversalHelper(); got != tc.want {
+				t.Fatalf("EffectiveUniversalHelper = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // ----- LoadTL -----
 
 func TestLoadTL_MissingFile(t *testing.T) {
