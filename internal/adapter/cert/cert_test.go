@@ -138,7 +138,7 @@ func TestSelfCA_IssueIdentityCertificate_AndGetCA(t *testing.T) {
 
 func TestSelfCA_IssueIdentityCertificate_RejectsBadCSR(t *testing.T) {
 	ca, _ := NewSelfCA(t.TempDir(), "org", 365)
-	// No URI SAN → ValidateIdentityCSR rejects.
+	// This CSR requests neither the DNS name nor the assigned ANS URI.
 	csrPEM := buildCSR(t, "cn", nil, nil)
 	_, err := ca.IssueIdentityCertificate(context.Background(), csrPEM, "ans://v1.0.0.x")
 	if err == nil {

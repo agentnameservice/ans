@@ -23,14 +23,14 @@ func TestCertificateValidator_TrustsOnlySystemOrConfiguredRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	issued := issueValidatorTestCert(t, issuer)
-	defaultValidator, err := buildCertificateValidator(t.Context(), config.CA{}, nil)
+	defaultValidator, err := buildCertificateValidator(t.Context(), config.CA{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := defaultValidator.ValidateServerCertificate(t.Context(), issued.CertPEM, issued.ChainPEM, "agent.example.com"); err == nil {
 		t.Fatal("default executable wiring trusted an arbitrary private CA")
 	}
-	local, err := buildCertificateValidator(t.Context(), config.CA{Server: &config.CAServer{Type: "self"}}, issuer)
+	local, err := buildCertificateValidator(t.Context(), config.CA{Server: &config.CAServer{Type: "self"}}, issuer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestCertificateValidator_TrustsOnlySystemOrConfiguredRoots(t *testing.T) {
 	}
 	configured, err := buildCertificateValidator(t.Context(), config.CA{
 		Validation: config.CertificateValidation{RootsFile: path},
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestCertificateValidator_InvalidConfigurationFailsStartup(t *testing.T) {
 		{Validation: config.CertificateValidation{RootsFile: path}},
 		{Validation: config.CertificateValidation{RootsFile: path + ".missing"}},
 	} {
-		if _, err := buildCertificateValidator(t.Context(), cfg, nil); err == nil {
+		if _, err := buildCertificateValidator(t.Context(), cfg, nil, nil); err == nil {
 			t.Fatalf("invalid CA configuration accepted: %+v", cfg)
 		}
 	}

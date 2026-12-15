@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
@@ -403,6 +404,9 @@ func (s *RegistrationService) finalizeCSRRenewal(
 	if err != nil {
 		return nil, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED",
 			"issued renewal cert failed self-validation", err)
+	}
+	if err := anscrypto.CheckIssuedKey(csr.CSRContent, v.PublicKeyHash); err != nil {
+		return nil, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED", "unexpected issued key", err)
 	}
 	newCert := &domain.ByocServerCertificate{
 		LeafCertificatePEM:      v.LeafPEM,

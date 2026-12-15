@@ -106,7 +106,7 @@ func (s *ByocCertificateStore) FindLatestValidByAgentID(
 	var r byocRow
 	const q = `
         SELECT * FROM byoc_certificates
-        WHERE agent_id = ? AND valid_from_ms <= ? AND valid_to_ms > ?
+        WHERE agent_id = ? AND valid_from_ms <= ? AND valid_to_ms >= ?
         ORDER BY id DESC LIMIT 1`
 	if err := s.db.extx(ctx).GetContext(ctx, &r, q, agentID, nowMs, nowMs); err != nil {
 		return nil, mapSQLErr(err)

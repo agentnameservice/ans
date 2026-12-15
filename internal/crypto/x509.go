@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -140,6 +139,32 @@ func CheckKeyStrength(pub any) error {
 	return nil
 }
 
+// PublicKeyFingerprint compares a key across different certificates.
+func PublicKeyFingerprint(key any) (string, error) {
+	raw, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// CheckIssuedKey binds the returned leaf to the signed request.
+func CheckIssuedKey(csrPEM, hash string) error {
+	csr, err := ParseCSRPEM(csrPEM)
+	if err != nil {
+		return err
+	}
+	want, err := PublicKeyFingerprint(csr.PublicKey)
+	if err != nil {
+		return err
+	}
+	if want != hash {
+		return errors.New("issued certificate key differs from the CSR")
+	}
+	return nil
+}
+
 // CertificateFingerprint returns the lowercase hex SHA-256 fingerprint
 // of the certificate's DER encoding.
 func CertificateFingerprint(cert *x509.Certificate) string {
@@ -168,23 +193,13 @@ func VerifyChain(leaf *x509.Certificate, chain []*x509.Certificate, roots *x509.
 	return nil
 }
 
-// MatchCertificateToFQDN returns nil if the certificate's CN or one of
-// its DNS SANs exactly matches (case-insensitive) the expected FQDN.
+// MatchCertificateToFQDN requires a DNS SAN, including a single-label
+// wildcard when permitted by RFC 9525. The subject CN is not DNS evidence.
 func MatchCertificateToFQDN(cert *x509.Certificate, expectedFQDN string) error {
-	expected := strings.ToLower(strings.TrimSpace(expectedFQDN))
-	if expected == "" {
-		return fmt.Errorf("%w: expected FQDN is empty", ErrFQDNMismatch)
+	if len(cert.DNSNames) == 0 || expectedFQDN == "" || cert.VerifyHostname(expectedFQDN) != nil {
+		return fmt.Errorf("%w: DNS SAN does not cover %q", ErrFQDNMismatch, expectedFQDN)
 	}
-
-	if strings.EqualFold(cert.Subject.CommonName, expected) {
-		return nil
-	}
-	for _, san := range cert.DNSNames {
-		if strings.EqualFold(san, expected) {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: %q not in CN or SANs", ErrFQDNMismatch, expected)
+	return nil
 }
 
 // CheckCertificateValidity returns nil if the certificate is currently

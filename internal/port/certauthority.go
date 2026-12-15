@@ -12,15 +12,17 @@ import (
 // a BYOC server certificate. It carries all the fields the domain needs
 // without exposing x509 internals.
 type ValidatedCert struct {
-	LeafPEM      string
-	ChainPEM     string
-	CN           string
-	SANs         []string
-	IssuerDN     string
-	ValidFrom    time.Time
-	ValidTo      time.Time
-	Fingerprint  string // SHA-256, lowercase hex
-	SerialNumber string
+	IssuerRevocationStatus string
+	PublicKeyHash          string
+	LeafPEM                string
+	ChainPEM               string
+	CN                     string
+	SANs                   []string
+	IssuerDN               string
+	ValidFrom              time.Time
+	ValidTo                time.Time
+	Fingerprint            string // SHA-256, lowercase hex
+	SerialNumber           string
 }
 
 // IssuedCert is returned by a certificate issuer after signing a CSR.
@@ -61,26 +63,24 @@ type RevokeCertificateRequest struct {
 // mismatched certificates from entering the domain model.
 type CertificateValidator interface {
 	// ValidateServerCertificate verifies a BYOC server certificate against
-	// the expected FQDN. It checks PEM parsing, chain validity, CN/SAN
+	// the expected FQDN. It checks PEM parsing, chain validity, DNS SAN
 	// matching, validity period, signature algorithm, and key strength.
 	ValidateServerCertificate(
 		ctx context.Context,
 		leafPEM, chainPEM, expectedFQDN string,
 	) (*ValidatedCert, error)
 
-	// ValidateIdentityCSR verifies an identity CSR before it is signed.
-	// It checks PEM parsing, signature, key strength, and that the URI SAN
-	// matches the expected ANS name.
+	// ValidateIdentityCertificate checks the leaf against the owner's
+	// registration, configured trust anchors and allowed caller methods.
+	ValidateIdentityCertificate(ctx context.Context, leafPEM, chainPEM, ansName string) (*ValidatedCert, error)
+
 	ValidateIdentityCSR(
 		ctx context.Context,
 		csrPEM string,
 		expectedAnsName string,
 	) error
 
-	// ValidateServerCSR verifies a server CSR before issuance. Server
-	// CSRs must carry the agent's FQDN as a DNS SAN (TLS server-auth
-	// convention). Falls back to matching against the CSR subject CN
-	// for SDK-compat when no SAN is present.
+	// ValidateServerCSR checks the signature and authorized DNS name before issuance.
 	ValidateServerCSR(
 		ctx context.Context,
 		csrPEM string,

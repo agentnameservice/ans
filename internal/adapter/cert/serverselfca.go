@@ -189,18 +189,15 @@ func (c *ServerSelfCA) FinalizeOrder(
 	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      csr.Subject,
+		Subject:      pkix.Name{CommonName: req.FQDN},
 		NotBefore:    now.Add(-time.Minute),
 		NotAfter:     now.Add(c.serverTTL),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		// Server-auth EKU — this is the shape mainstream TLS clients
 		// (browsers, curl) demand before trusting a cert for HTTPS.
 		// Differs from the identity CA's ClientAuth EKU.
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:    []string{req.FQDN},
-		// Subject is lifted from the CSR; some SDK-generated CSRs set
-		// CN to a placeholder rather than the FQDN. We keep CN for
-		// back-compat but the DNS SAN is the authoritative binding.
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{req.FQDN},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
 		SignatureAlgorithm:    x509.ECDSAWithSHA256,

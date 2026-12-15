@@ -155,7 +155,7 @@ func run(cfgPath string) error {
 	} else {
 		logger.Info().Msg("no server issuer configured — serverCsrPEM path disabled (BYOC-only)")
 	}
-	validator, err := buildCertificateValidator(ctx, cfg.CA, serverCA)
+	validator, err := buildCertificateValidator(ctx, cfg.CA, serverCA, identityCA)
 	if err != nil {
 		return fmt.Errorf("init certificate validator: %w", err)
 	}

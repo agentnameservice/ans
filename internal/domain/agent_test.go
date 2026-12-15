@@ -22,9 +22,10 @@ func newValidRegistration(t *testing.T) *AgentRegistration {
 	}
 
 	cert := &ByocServerCertificate{
-		SubjectCommonName:  "agent.example.com",
-		ValidFromTimestamp: time.Now().Add(-time.Hour),
-		ValidToTimestamp:   time.Now().Add(24 * time.Hour),
+		SubjectCommonName:       "agent.example.com",
+		SubjectAlternativeNames: []string{"agent.example.com"},
+		ValidFromTimestamp:      time.Now().Add(-time.Hour),
+		ValidToTimestamp:        time.Now().Add(24 * time.Hour),
 	}
 
 	reg, err := NewRegistration(
@@ -54,9 +55,10 @@ func TestNewRegistration_NilIdentityCSR_Allowed(t *testing.T) {
 		{Protocol: ProtocolMCP, AgentURL: "https://agent.example.com/mcp"},
 	}
 	cert := &ByocServerCertificate{
-		SubjectCommonName:  "agent.example.com",
-		ValidFromTimestamp: time.Now().Add(-time.Hour),
-		ValidToTimestamp:   time.Now().Add(24 * time.Hour),
+		SubjectCommonName:       "agent.example.com",
+		SubjectAlternativeNames: []string{"agent.example.com"},
+		ValidFromTimestamp:      time.Now().Add(-time.Hour),
+		ValidToTimestamp:        time.Now().Add(24 * time.Hour),
 	}
 
 	reg, err := NewRegistration(

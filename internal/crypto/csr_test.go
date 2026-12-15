@@ -18,12 +18,6 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
-// ----- ValidateIdentityCSR -----
-//
-// Identity CSRs must carry the versioned ANS name as a URI SAN. The
-// CN is ignored for identity binding — Go's x509 enforces nothing
-// here, so URI-SAN matching is the only proof of the ANS name.
-
 func TestValidateIdentityCSR_OK(t *testing.T) {
 	t.Parallel()
 	ans := "ans://v1.0.0.example.com"
@@ -75,20 +69,14 @@ func TestValidateIdentityCSR_RejectsMismatchedURISAN(t *testing.T) {
 	}
 }
 
-func TestValidateIdentityCSR_RejectsMissingURISAN(t *testing.T) {
-	t.Parallel()
-	// No URIs attached at all.
+func TestValidateIdentityCSR_DNSOnly(t *testing.T) {
 	csrPEM := issueCSR(t, "ecdsa-p256", "cn", []string{"example.com"}, nil)
-	_, err := anscrypto.ValidateIdentityCSR(csrPEM, "ans://v1.0.0.example.com")
-	if !errors.Is(err, anscrypto.ErrFQDNMismatch) {
-		t.Errorf("want ErrFQDNMismatch, got %v", err)
+	for _, ans := range []string{"ans://v1.0.0.example.com", "ans://example.com"} {
+		if _, err := anscrypto.ValidateIdentityCSR(csrPEM, ans); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
-
-// ----- ValidateServerCSR -----
-//
-// Server CSRs must carry the agent FQDN as a DNS SAN. CN fallback is
-// allowed for SDK compatibility but the SAN is the primary binding.
 
 func TestValidateServerCSR_OK_DNSSAN(t *testing.T) {
 	t.Parallel()
@@ -98,12 +86,10 @@ func TestValidateServerCSR_OK_DNSSAN(t *testing.T) {
 	}
 }
 
-func TestValidateServerCSR_OK_CNFallback(t *testing.T) {
-	t.Parallel()
-	// No DNS SAN — CN-only CSRs still pass the compatibility path.
+func TestValidateServerCSR_RejectsCNOnly(t *testing.T) {
 	csrPEM := issueCSR(t, "ecdsa-p256", "agent.example.com", nil, nil)
-	if _, err := anscrypto.ValidateServerCSR(csrPEM, "agent.example.com"); err != nil {
-		t.Errorf("want nil, got %v", err)
+	if _, err := anscrypto.ValidateServerCSR(csrPEM, "agent.example.com"); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Fatalf("CN-only CSR accepted: %v", err)
 	}
 }
 

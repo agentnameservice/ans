@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
@@ -723,6 +724,9 @@ func (s *RegistrationService) finalizeServerOrder(
 		return serverOrderOutcome{}, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED",
 			"issued server cert failed self-validation", err)
 	}
+	if err := anscrypto.CheckIssuedKey(serverCSR.CSRContent, v.PublicKeyHash); err != nil {
+		return serverOrderOutcome{}, domain.NewInternalError("SERVER_CERT_SELFVERIFY_FAILED", "unexpected issued key", err)
+	}
 	byocCert := &domain.ByocServerCertificate{
 		LeafCertificatePEM:      v.LeafPEM,
 		ChainCertificatesPEM:    v.ChainPEM,
@@ -754,6 +758,13 @@ func (s *RegistrationService) signIdentityCSR(
 	if err != nil {
 		return nil, nil, domain.NewInternalError("CERT_ISSUE_FAILED", "failed to issue identity cert", err)
 	}
+	leaf, err := s.validator.ValidateIdentityCertificate(ctx, issued.CertPEM, issued.ChainPEM, reg.AnsName.String())
+	if err != nil {
+		return nil, nil, domain.NewInternalError("IDENTITY_CERT_SELFVERIFY_FAILED", "issued identity certificate failed admission", err)
+	}
+	if err := anscrypto.CheckIssuedKey(identityCSR.CSRContent, leaf.PublicKeyHash); err != nil {
+		return nil, nil, domain.NewInternalError("IDENTITY_CERT_SELFVERIFY_FAILED", "unexpected issued key", err)
+	}
 	signed, err := identityCSR.MarkSigned(now)
 	if err != nil {
 		return nil, nil, err
@@ -766,8 +777,8 @@ func (s *RegistrationService) signIdentityCSR(
 		SerialNumber:        issued.SerialNumber,
 		CertificateRef:      issued.CertificateRef,
 		Status:              domain.CertStatusValid,
-		IssueTimestamp:      issued.IssuedAt,
-		ExpirationTimestamp: issued.ExpiresAt,
+		IssueTimestamp:      leaf.ValidFrom,
+		ExpirationTimestamp: leaf.ValidTo,
 	}
 	return &signed, stored, nil
 }

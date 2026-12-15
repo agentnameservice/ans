@@ -17,10 +17,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 )
 
@@ -74,7 +76,7 @@ func NewSelfCA(dataDir, org string, validityDays int, opts ...SelfCAOption) (*Se
 }
 
 // IssueIdentityCertificate signs the given CSR. The resulting certificate
-// has the provided ANS name as a URI SAN and is valid for identityTTL.
+// carries the verified hostname and assigned ANS name.
 func (c *SelfCA) IssueIdentityCertificate(
 	ctx context.Context,
 	csrPEM string,
@@ -95,19 +97,21 @@ func (c *SelfCA) IssueIdentityCertificate(
 	}
 
 	now := time.Now()
-	uri, err := url.Parse(ansName)
+	name, err := domain.ParseAnsName(ansName)
 	if err != nil {
-		return nil, fmt.Errorf("cert: parse ansName as URI: %w", err)
+		return nil, err
 	}
-
+	// The RA authorizes exactly one DNS name and its assigned ANS URI.
+	// Additional CSR SANs and subject claims are not copied into the leaf.
 	template := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               csr.Subject,
+		Subject:               pkix.Name{CommonName: name.FQDN()},
 		NotBefore:             now.Add(-time.Minute), // small clock-skew tolerance
 		NotAfter:              now.Add(c.identityTTL),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		URIs:                  []*url.URL{uri},
+		DNSNames:              []string{name.FQDN()},
+		URIs:                  []*url.URL{{Scheme: "ans", Host: strings.TrimPrefix(name.String(), "ans://")}},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
 		SignatureAlgorithm:    x509.ECDSAWithSHA256,
