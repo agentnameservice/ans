@@ -27,6 +27,7 @@ type byocRow struct {
 	ValidFromMs int64          `db:"valid_from_ms"`
 	ValidToMs   int64          `db:"valid_to_ms"`
 	Fingerprint string         `db:"fingerprint"`
+	RetiredAtMs sql.NullInt64  `db:"retired_at_ms"`
 	CreatedAtMs int64          `db:"created_at_ms"`
 }
 
@@ -75,13 +76,30 @@ func (s *ByocCertificateStore) Save(
 	return mapSQLErr(err)
 }
 
-// FindByAgentID returns all BYOC certificates for the agent, newest first.
+// BindingStatus distinguishes a repeat retirement from an unknown leaf.
+func (s *ByocCertificateStore) BindingStatus(ctx context.Context, agentID, fingerprint string) (domain.CertificateStatus, error) {
+	var status domain.CertificateStatus
+	const q = `SELECT CASE WHEN count(*) = 0 THEN ''
+	    WHEN count(retired_at_ms) = count(*) THEN 'REVOKED' ELSE 'VALID' END
+	    FROM byoc_certificates WHERE agent_id = ? AND fingerprint = ?`
+	err := s.db.extx(ctx).GetContext(ctx, &status, q, agentID, fingerprint)
+	return status, err
+}
+
+// Retire covers duplicate historical rows for the same binding.
+func (s *ByocCertificateStore) Retire(ctx context.Context, agentID, fingerprint string, at time.Time) error {
+	_, err := s.db.extx(ctx).ExecContext(ctx, `UPDATE byoc_certificates SET retired_at_ms = ?
+		WHERE agent_id = ? AND fingerprint = ? AND retired_at_ms IS NULL`, at.UnixMilli(), agentID, fingerprint)
+	return mapSQLErr(err)
+}
+
+// FindByAgentID returns the remaining server bindings, newest first.
 func (s *ByocCertificateStore) FindByAgentID(
 	ctx context.Context,
 	agentID string,
 ) ([]*domain.ByocServerCertificate, error) {
 	var rows []byocRow
-	const q = `SELECT * FROM byoc_certificates WHERE agent_id = ? ORDER BY id DESC`
+	const q = `SELECT * FROM byoc_certificates WHERE agent_id = ? AND retired_at_ms IS NULL ORDER BY id DESC`
 	if err := s.db.extx(ctx).SelectContext(ctx, &rows, q, agentID); err != nil {
 		return nil, mapSQLErr(err)
 	}
@@ -106,7 +124,7 @@ func (s *ByocCertificateStore) FindLatestValidByAgentID(
 	var r byocRow
 	const q = `
         SELECT * FROM byoc_certificates
-        WHERE agent_id = ? AND valid_from_ms <= ? AND valid_to_ms >= ?
+        WHERE agent_id = ? AND retired_at_ms IS NULL AND valid_from_ms <= ? AND valid_to_ms >= ?
         ORDER BY id DESC LIMIT 1`
 	if err := s.db.extx(ctx).GetContext(ctx, &r, q, agentID, nowMs, nowMs); err != nil {
 		return nil, mapSQLErr(err)

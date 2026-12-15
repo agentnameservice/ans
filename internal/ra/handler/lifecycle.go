@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -166,38 +165,41 @@ func (h *LifecycleHandler) GetServerCerts(w http.ResponseWriter, r *http.Request
 
 // ----- POST /v2/ans/agents/{agentId}/certificates/identity -----
 
-// SubmitIdentityCSR handles POST .../certificates/identity. Body is
-// a `CsrSubmissionRequest` (V2 §1362) with a single `csrPEM` field.
-// Returns 202 with `{csrId, message}` per `CsrSubmissionResponse`.
-//
-// The service signs the replacement immediately, then commits the certificate
-// and signed AGENT_RENEWED outbox event together.
-func (h *LifecycleHandler) SubmitIdentityCSR(w http.ResponseWriter, r *http.Request) {
-	h.submitCSR(w, r, h.svc.SubmitIdentityCSR, "Identity CSR accepted for processing")
-}
-
-// ----- POST /v2/ans/agents/{agentId}/certificates/server -----
-
-// SubmitServerCSR handles POST .../certificates/server. Body is a
-// `CsrSubmissionRequest`; returns 202 `CsrSubmissionResponse`.
-// Matches `CertificateOperationsHandler.submitAgentServerCsr`.
-func (h *LifecycleHandler) SubmitServerCSR(w http.ResponseWriter, r *http.Request) {
-	h.submitCSR(w, r, h.svc.SubmitServerCSR, "Server CSR accepted for processing")
-}
-
-// submitCSR is the shared body of the two CSR-submission handlers.
-// Both paths accept the same CsrSubmissionRequest shape and emit the
-// same CsrSubmissionResponse; the only difference is which service
-// method handles the work. Extracting a helper keeps the two public
-// handlers to 1 line each (matching the reference delegate's
-// `operations.submitAgentXCsrByAgentId` forwarding).
-func (h *LifecycleHandler) submitCSR(
-	w http.ResponseWriter, r *http.Request,
-	submit func(ctx context.Context, agentID, csrPEM string) (string, error),
-	okMessage string,
-) {
+// SubmitIdentityCertificate accepts one private issuance request or one imported leaf.
+func (h *LifecycleHandler) SubmitIdentityCertificate(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	// 32 KiB is well above the typical CSR size (~1-2 KiB for P-256).
+	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+	var req struct {
+		CSR   string `json:"csrPEM"`
+		Leaf  string `json:"identityCertificatePEM"`
+		Chain string `json:"identityCertificateChainPEM"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeError(w, domain.NewValidationError("BAD_JSON", "invalid JSON body: "+err.Error()))
+		return
+	}
+	if (req.CSR == "") == (req.Leaf == "") || req.Leaf == "" && req.Chain != "" {
+		h.writeError(w, domain.NewValidationError("INVALID_IDENTITY_CERT_INPUT", "supply exactly one of csrPEM or identityCertificatePEM and a chain only with a leaf"))
+		return
+	}
+	if req.Leaf != "" {
+		fp, err := h.svc.ImportIdentityCertificate(r.Context(), agentID, req.Leaf, req.Chain)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusAccepted, map[string]string{"fingerprint": fp})
+		return
+	}
+	id, err := h.svc.SubmitIdentityCSR(r.Context(), agentID, req.CSR)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{CsrID: id, Message: "Identity CSR accepted for processing"})
+}
+
+func (h *LifecycleHandler) SubmitServerCSR(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 	var req csrSubmissionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -208,15 +210,23 @@ func (h *LifecycleHandler) submitCSR(
 		h.writeError(w, domain.NewValidationError("MISSING_CSR_PEM", "csrPEM is required"))
 		return
 	}
-	csrID, err := submit(r.Context(), agentID, req.CsrPEM)
+	id, err := h.svc.SubmitServerCSR(r.Context(), chi.URLParam(r, "agentId"), req.CsrPEM)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{
-		CsrID:   csrID,
-		Message: okMessage,
-	})
+	WriteJSON(w, http.StatusAccepted, csrSubmissionResponse{CsrID: id, Message: "Server CSR accepted for processing"})
+}
+
+func (h *LifecycleHandler) RetireCertificate(role domain.CertificateType) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := h.svc.RetireCertificate(r.Context(), chi.URLParam(r, "agentId"), role, chi.URLParam(r, "fingerprint"))
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}
 }
 
 // ----- GET /v2/ans/agents/{agentId}/csrs/{csrId}/status -----

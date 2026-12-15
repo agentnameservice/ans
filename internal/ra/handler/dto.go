@@ -322,9 +322,6 @@ type certInfo struct {
 
 // ----- CSR submission / status (matches V2 spec §1362-1407) -----
 
-// csrSubmissionRequest is the POST body for both
-// /certificates/identity and /certificates/server. Mirrors V2
-// `CsrSubmissionRequest` (§1362).
 type csrSubmissionRequest struct {
 	CsrPEM string `json:"csrPEM"`
 }

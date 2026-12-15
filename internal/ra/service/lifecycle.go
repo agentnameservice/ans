@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -155,22 +156,16 @@ func (s *RegistrationService) HostRegistrations(ctx context.Context, ownerID, ag
 	return regs, nil
 }
 
-// IdentityCertificates returns every identity certificate the RA has
-// issued for this agent — typically just the one from registration,
-// but rotations (Stage 5) can add more. Newest-first.
+// IdentityCertificates returns the current bindings, including expired leaves.
 func (s *RegistrationService) IdentityCertificates(ctx context.Context, agentID string) ([]*domain.StoredCertificate, error) {
-	return s.certs.FindIdentityCertificatesByAgent(ctx, agentID)
+	certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(certs, func(c *domain.StoredCertificate) bool { return c.Status != domain.CertStatusValid }), nil
 }
 
-// ServerCertificates returns every server certificate stored for the
-// agent — both BYOC (operator-submitted) and CA-issued ones
-// (server CSR path, to land with the renewal flow).
-//
-// Matches the reference RA's
-// `CertificateManagementService.getServerCertificates`, which returns
-// a list of stored certificates. The reference uses `fromByoc` to
-// unify the wire shape; we do the same via
-// `domain.StoredCertificateFromByoc`.
+// ServerCertificates returns the issued and imported bindings for the server role.
 func (s *RegistrationService) ServerCertificates(ctx context.Context, agentID string) ([]*domain.StoredCertificate, error) {
 	byocs, err := s.byoc.FindByAgentID(ctx, agentID)
 	if err != nil {
@@ -193,29 +188,9 @@ func (s *RegistrationService) SubmitIdentityCSR(ctx context.Context, agentID, cs
 		return "", err
 	}
 
-	if reg.Status != domain.StatusActive {
-		return "", domain.NewInvalidStateError(
-			"AGENT_NOT_ACTIVE",
-			fmt.Sprintf("Agent must be ACTIVE to submit identity CSR. Current status: %s", reg.Status),
-		)
+	if !reg.Status.IsActivated() {
+		return "", domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent must be activated to submit an identity CSR")
 	}
-
-	// No-add-later guard: an agent that registered without an identity
-	// CSR can never obtain one via rotation — it must register a new
-	// version instead. Identity-bearing agents have a signed identity
-	// certificate by the time they reach ACTIVE (issued at verify-acme);
-	// non identity-bearing agents never do.
-	idCerts, cerr := s.certs.FindIdentityCertificatesByAgent(ctx, agentID)
-	if cerr != nil {
-		return "", cerr
-	}
-	if len(idCerts) == 0 {
-		return "", domain.NewConflictError(
-			"IDENTITY_CSR_NOT_PERMITTED",
-			"agent was registered without an identity CSR; register a new version to obtain an identity certificate",
-		)
-	}
-
 	if err := s.validator.ValidateIdentityCSR(ctx, csrPEM, reg.AnsName.String()); err != nil {
 		return "", domain.NewValidationError("INVALID_IDENTITY_CSR", err.Error())
 	}
@@ -231,31 +206,7 @@ func (s *RegistrationService) SubmitIdentityCSR(ctx context.Context, agentID, cs
 	if err != nil {
 		return "", err
 	}
-	reg.IdentityCSR = signedID
-
-	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
-		current, err := s.agents.FindByAgentID(txCtx, agentID)
-		if err != nil {
-			return err
-		}
-		if current.Status != domain.StatusActive {
-			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be ACTIVE during certificate issuance")
-		}
-		if err := s.requireProof(txCtx, current); err != nil {
-			return err
-		}
-		current.IdentityCSR = signedID
-		if err := s.agents.Save(txCtx, current); err != nil {
-			return err
-		}
-		if err := s.certs.SaveCSR(txCtx, agentID, signedID); err != nil {
-			return err
-		}
-		if err := s.certs.SaveIdentityCertificate(txCtx, agentID, storedID); err != nil {
-			return err
-		}
-		return s.enqueueCertificateRenewal(txCtx, current, false)
-	}); err != nil {
+	if err := s.commitIdentity(ctx, agentID, signedID, storedID); err != nil {
 		s.logCertificateFailure(err, agentID, 0, event.SchemaVersionV3, "identity rotation transaction failed")
 		return "", err
 	}
@@ -292,8 +243,13 @@ func (s *RegistrationService) SubmitServerCSR(ctx context.Context, agentID, csrP
 		if err != nil {
 			return err
 		}
-		if current.Status.IsTerminal() || current.Status == domain.StatusDeprecated {
-			return domain.NewConflictError("AGENT_STATE_CONFLICT", "terminal or deprecated registration cannot accept a server CSR")
+		if current.Status.IsTerminal() {
+			return domain.NewConflictError("AGENT_STATE_CONFLICT", "terminal registration cannot accept a server CSR")
+		}
+		if current.Status.IsActivated() {
+			if err := s.requireProof(txCtx, current); err != nil {
+				return err
+			}
 		}
 		current.ServerCSR = newCSR
 		if err := s.agents.Save(txCtx, current); err != nil {
@@ -454,36 +410,12 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 		reg.ServerCert = byocCert
 	}
 
-	// 3. Sign the identity CSR (when the agent registered with one).
-	//    The identity CA is a private trust root with no challenge
-	//    lifecycle of its own — it signs on the strength of the
-	//    ownership proof already established: the RA's gate for BYOC
-	//    (no public CA involved), plus the provider's own validation
-	//    on the CSR path (the order completed above). That ordering
-	//    is deliberate: a terminally failed public-CA order must never
-	//    leave a signed identity cert behind.
-	//
-	//    Issuance + signing run outside the tx so the SQLite write
-	//    lock isn't held during work that doesn't need it.
-	//
-	//    A nil pending identity CSR is NOT an error: an agent may
-	//    register without an identity CSR (identityCsrPEM optional), in
-	//    which case there is no identity certificate to issue and we
-	//    leave signedID/storedID nil so the tx below skips persisting
-	//    them. The agent still advances to PENDING_DNS / ACTIVE.
-	identityCSR, err := s.certs.FindLatestPendingCSRByType(ctx, agentID, domain.CSRTypeIdentity)
+	// Complete the server order before issuing an identity certificate.
+	signedID, storedID, err := s.initialIdentity(ctx, reg, now)
 	if err != nil {
 		return nil, err
 	}
-	var signedID *domain.AgentCSR
-	var storedID *domain.StoredCertificate
-	if identityCSR != nil {
-		signedID, storedID, err = s.signIdentityCSR(ctx, reg, identityCSR, now)
-		if err != nil {
-			return nil, err
-		}
-		reg.IdentityCSR = signedID
-	}
+	reg.IdentityCSR = signedID
 
 	// 4. Transition to PENDING_DNS in-memory; the tx below commits it.
 	//    The order completes in the same step: for the CSR path the
@@ -499,10 +431,6 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 		return nil, err
 	}
 
-	// 5. Persist atomically: signed CSR rows, the identity cert, the
-	//    issued server cert (if any), and the agent's new state.
-	//    Pre-tx, agent.Save committed first and a downstream failure
-	//    left a PENDING_DNS agent with no associated cert rows.
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
 		// Identity cert: persisted only when the agent registered with
 		// an identity CSR. SaveCSR upserts on csr_id so the same row
@@ -521,7 +449,9 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*
 			if err := s.certs.SaveCSR(txCtx, reg.AgentID, signedID); err != nil {
 				return err
 			}
-			if err := s.certs.SaveIdentityCertificate(txCtx, reg.AgentID, storedID); err != nil {
+		}
+		if storedID != nil {
+			if err := s.authorizeIdentity(txCtx, reg, storedID); err != nil {
 				return err
 			}
 		}
@@ -770,6 +700,7 @@ func (s *RegistrationService) signIdentityCSR(
 		return nil, nil, err
 	}
 	stored := &domain.StoredCertificate{
+		Fingerprint: leaf.Fingerprint, PublicKeyHash: leaf.PublicKeyHash,
 		CSRID:               identityCSR.CSRID,
 		CertificateType:     domain.CertTypeIdentity,
 		CertificatePEM:      issued.CertPEM,
@@ -1036,6 +967,7 @@ func (s *RegistrationService) buildAgentSnapshot(
 	reg *domain.AgentRegistration,
 	expected []domain.ExpectedDNSRecord,
 	perRecord []port.RecordVerification,
+	previous *event.Attestations,
 	now time.Time,
 ) (*event.Event, error) {
 	inner := s.baseInnerEvent(reg, event.TypeAgentRegistered, now)
@@ -1069,11 +1001,19 @@ func (s *RegistrationService) buildAgentSnapshot(
 		if ferr != nil {
 			return nil, ferr
 		}
-		idCertInfos = append(idCertInfos, event.CertificateInfo{
+		info := event.CertificateInfo{
 			Fingerprint: fp,
 			CertType:    "X509-OV-CLIENT",
 			NotAfter:    c.ExpirationTimestamp.UTC().Format(time.RFC3339),
-		})
+		}
+		if c.External {
+			info.CertType = "X509-EXTERNAL"
+			info.IssuerRevocationStatus = c.IssuerRevocationStatus
+			info.SharedKey = &c.SharedKey
+		} else if c.SharedKey {
+			info.SharedKey = &c.SharedKey
+		}
+		idCertInfos = append(idCertInfos, info)
 	}
 
 	// Server cert (BYOC or CSR-signed): folded into the terminal
@@ -1094,19 +1034,6 @@ func (s *RegistrationService) buildAgentSnapshot(
 		})
 	}
 
-	// `expiresAt` is required at the event level per the reference TL
-	// spec — the earlier of the latest expiry in each certificate family.
-	inner.ExpiresAt = agentCertExpiry(identityCerts, serverCerts, now)
-	if len(serverCertInfos) == 0 {
-		inner.ExpiresAt = inner.Timestamp
-	}
-
-	// `domainValidation` is the method that actually satisfied the
-	// domain-control gate, recorded on the order at gate-pass time
-	// (gateOrderChallenges). Empty — and therefore omitted, never
-	// guessed — for registrations that predate recording: the log is
-	// append-only, so a fabricated method token could never be
-	// corrected.
 	inner.Attestations = &event.Attestations{
 		DomainValidation:      reg.CertOrder.VerifiedChallenge.ACMEMethodToken(),
 		DNSRecordsProvisioned: provisioned,
@@ -1114,6 +1041,18 @@ func (s *RegistrationService) buildAgentSnapshot(
 		ServerCerts:           serverCertInfos,
 		MetadataHashes:        metadataHashesFromEndpoints(reg.Endpoints),
 	}
+	a := inner.Attestations
+	if previous != nil {
+		a.DNSRecordsProvisioned = previous.ManagedDNS()
+		a.MetadataHashes = previous.MetadataHashes
+		a.IdentityCerts = carryCertificateFacts(a.IdentityCerts, previous.IdentityCerts, now)
+		a.ServerCerts = carryCertificateFacts(a.ServerCerts, previous.ServerCerts, now)
+	}
+	expiry, err := a.SnapshotExpiry(now)
+	if err != nil {
+		return nil, err
+	}
+	inner.ExpiresAt = expiry.UTC().Format(time.RFC3339)
 	return inner, nil
 }
 
@@ -1426,8 +1365,17 @@ func (s *RegistrationService) revokeIdentityCertsAtCA(
 	ctx context.Context, certs []*domain.StoredCertificate, reason domain.RevocationReason,
 ) error {
 	for _, c := range certs {
-		if c.Status != domain.CertStatusValid {
+		if c.External || c.Status != domain.CertStatusValid {
 			continue
+		}
+		if c.Fingerprint != "" {
+			shared, err := s.certs.LeafInUseElsewhere(ctx, c.InternalID, c.Fingerprint)
+			if err != nil {
+				return err
+			}
+			if shared {
+				continue
+			}
 		}
 		serial := c.SerialNumber
 		if serial == "" {

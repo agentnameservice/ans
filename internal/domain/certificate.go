@@ -101,10 +101,15 @@ type StoredCertificate struct {
 	// certificate (cloud-CA resource name/ARN, ACME certificate URL).
 	// Empty for the in-process self-signed CAs, which revoke by
 	// serial alone.
-	CertificateRef      string            `json:"certificateRef,omitempty"`
-	Status              CertificateStatus `json:"status"`
-	ExpirationTimestamp time.Time         `json:"expirationTimestamp"`
-	IssueTimestamp      time.Time         `json:"issueTimestamp"`
+	CertificateRef         string            `json:"certificateRef,omitempty"`
+	Fingerprint            string            `json:"-"`
+	PublicKeyHash          string            `json:"-"`
+	External               bool              `json:"-"`
+	SharedKey              bool              `json:"-"`
+	IssuerRevocationStatus string            `json:"-"`
+	Status                 CertificateStatus `json:"status"`
+	ExpirationTimestamp    time.Time         `json:"expirationTimestamp"`
+	IssueTimestamp         time.Time         `json:"issueTimestamp"`
 }
 
 // StoredCertificateFromByoc converts a BYOC server certificate into

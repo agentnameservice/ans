@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
 )
@@ -122,43 +121,6 @@ func fingerprintOf(pemStr string) (string, error) {
 	}
 	sum := sha256.Sum256(block.Bytes)
 	return "SHA256:" + hex.EncodeToString(sum[:]), nil
-}
-
-// agentCertExpiry returns the effective `expiresAt` value for a
-// lifecycle event: the earlier of the latest attested identity and server
-// expirations. A lapsed family's retained certificate keeps that expiry in the
-// past; old overlap certificates do not expire their valid replacements.
-// Formatted as RFC3339 UTC. Returns
-// "" when no cert is attested — callers can decide whether to surface
-// that case (e.g., post-revocation events may have no live certs).
-//
-// Required at the event level by the reference TL spec
-// (`payload.producer.event.expiresAt`); the badge service derives
-// WARNING / EXPIRED transitions from this value.
-func agentCertExpiry(stored []*domain.StoredCertificate, servers []*domain.ByocServerCertificate, now time.Time) string {
-	var identityExpiry, serverExpiry time.Time
-	for _, c := range stored {
-		if c == nil || c.Status != domain.CertStatusValid || now.Before(c.IssueTimestamp) {
-			continue
-		}
-		t := c.ExpirationTimestamp
-		if t.After(identityExpiry) {
-			identityExpiry = t
-		}
-	}
-	for _, c := range servers {
-		if c != nil && !now.Before(c.ValidFromTimestamp) && c.ValidToTimestamp.After(serverExpiry) {
-			serverExpiry = c.ValidToTimestamp
-		}
-	}
-	earliest := identityExpiry
-	if earliest.IsZero() || (!serverExpiry.IsZero() && serverExpiry.Before(earliest)) {
-		earliest = serverExpiry
-	}
-	if earliest.IsZero() {
-		return ""
-	}
-	return earliest.UTC().Format(time.RFC3339)
 }
 
 // metadataHashesFromEndpoints builds the per-protocol metadata-hash

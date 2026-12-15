@@ -63,27 +63,11 @@ type RegisterRequest struct {
 	DisplayName string
 	Description string
 	Endpoints   []domain.AgentEndpoint
-	// IdentityCSRPEM is optional. When supplied, the RA issues an
-	// identity certificate from it at verify-acme (the identity cert
-	// is never BYOC). When empty, the agent registers without an
-	// identity certificate and can never add one later — it must
-	// register a new version instead.
-	IdentityCSRPEM string
-	// The server certificate can arrive in two shapes. Exactly one
-	// must be set (both set or neither set → 422):
-	//
-	//   - ServerCsrPEM: caller submits a CSR; the service validates
-	//     it against the agent FQDN, opens a certificate order via
-	//     the configured `ServerCertificateIssuer` port, and the
-	//     order is finalized at verify-acme. Leaf + chain are stored
-	//     as an issued server cert.
-	//
-	//   - ServerCertificatePEM + ServerCertificateChainPEM: BYOC.
-	//     Caller supplies a cert already signed by a public or
-	//     private CA; the validator checks chain + FQDN match.
-	//
-	// Matches the reference `AgentRegistrationRequest` shape
-	// (api-spec.yaml:1158-1179).
+	// Identity credentials are optional and can be added after activation.
+	IdentityCSRPEM              string
+	IdentityCertificatePEM      string
+	IdentityCertificateChainPEM string
+	// Supply exactly one server CSR or server certificate.
 	ServerCsrPEM              string
 	ServerCertificatePEM      string
 	ServerCertificateChainPEM string
@@ -99,23 +83,13 @@ type RegisterRequest struct {
 	DiscoveryProfiles []domain.DiscoveryProfile
 }
 
-// RegisterResponse is returned to the HTTP handler after a successful
-// registration. The handler serializes this plus the required DNS
-// records to produce the 202 RegistrationPending body.
-//
-// Note: `CAChainPEM` is intentionally absent — it's not part of the
-// V2 RegistrationPending schema (spec/api-spec-v2.yaml §1167).
-// Clients fetch the identity certificate chain separately via
-// GET /v2/ans/agents/{agentId}/certificates/identity once that endpoint
-// lands.
+// RegisterResponse contains the accepted registration and any required DNS records.
 type RegisterResponse struct {
 	Registration *domain.AgentRegistration
 	DNSRecords   []domain.ExpectedDNSRecord
 }
 
-// OutboxPayload is the JSON shape written into the outbox_events
-// row's payload_json column. It's what the future RA → TL HTTP client
-// worker will POST as the body plus the X-Signature header.
+// OutboxPayload contains the signed submission for the TL.
 //
 // Invariant — on retries the worker MUST replay these bytes
 // byte-for-byte: the dedup key in the TL is SHA-256 of the canonical
@@ -351,21 +325,7 @@ func (s *RegistrationService) WithClock(clock func() time.Time) *RegistrationSer
 	return s
 }
 
-// RegisterAgent implements the V2 registration flow:
-//  1. Validate the request shape via domain constructors.
-//  2. Check ANS name uniqueness.
-//  3. Validate the BYOC server certificate (if provided).
-//  4. Validate the identity CSR.
-//  5. Issue the identity certificate and store it.
-//  6. Persist the registration aggregate in a single transaction
-//     together with its endpoints, CSR, and BYOC cert.
-//  7. Publish domain events in-process for local handlers (after commit).
-//  8. Return the registration + required DNS records + CA chain.
-//
-// Registration emits NO Transparency-Log event: it creates a PENDING
-// aggregate that has not proven domain control yet. The single terminal
-// AGENT_REGISTERED leaf is sealed INLINE at activation (verify-dns,
-// seal-before-success) — never enqueued here.
+// RegisterAgent reserves the name and records the pending credentials and order.
 func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterRequest) (*RegisterResponse, error) {
 	now := s.clock()
 
@@ -378,15 +338,20 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterReq
 		return nil, err
 	}
 
-	// Validate identity CSR shape (optional) BEFORE the server-cert
-	// intake: resolveServerCertInput opens a certificate order with the
-	// configured issuer (a network round-trip for an ACME provider,
-	// counting against its order rate limits), so a request that will
-	// fail on a malformed identity CSR should be rejected with a cheap
-	// local 422 first, never after burning a provider order. When
-	// supplied, signing is deferred to verify-acme and the CSR row
-	// stays PENDING until then; when omitted, the agent registers
-	// without an identity certificate.
+	// Reject invalid credentials before opening an order at the server CA.
+	if req.IdentityCSRPEM != "" && req.IdentityCertificatePEM != "" ||
+		req.IdentityCertificateChainPEM != "" && req.IdentityCertificatePEM == "" {
+		return nil, domain.NewValidationError("INVALID_IDENTITY_CERT_INPUT", "supply an identity CSR or a leaf with its optional chain")
+	}
+	var imported *domain.StoredCertificate
+	if req.IdentityCertificatePEM != "" {
+		cert, err := s.validateIdentityImport(ctx, req.AnsName, req.IdentityCertificatePEM, req.IdentityCertificateChainPEM)
+		if err != nil {
+			return nil, err
+		}
+		cert.Status = domain.CertStatusPending
+		imported = cert
+	}
 	var identityCSR *domain.AgentCSR
 	if req.IdentityCSRPEM != "" {
 		if err := s.validator.ValidateIdentityCSR(ctx, req.IdentityCSRPEM, req.AnsName.String()); err != nil {
@@ -443,6 +408,11 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterReq
 			AgentID: reg.AgentID, Endpoints: reg.Endpoints,
 		}); err != nil {
 			return err
+		}
+		if imported != nil {
+			if err := s.certs.SaveIdentityCertificate(txCtx, reg.AgentID, imported); err != nil {
+				return err
+			}
 		}
 		if reg.IdentityCSR != nil {
 			if err := s.certs.SaveCSR(txCtx, reg.AgentID, reg.IdentityCSR); err != nil {
@@ -595,19 +565,8 @@ func (s *RegistrationService) preflightRegistrationConflicts(ctx context.Context
 	return nil
 }
 
-// holdsHostExclusivity reports whether a registration in status st holds
-// its FQDN exclusively for its owner. A registration that has gone ACTIVE
-// and not yet reached a terminal state still operates on the host —
-// outright ACTIVE, or DEPRECATED (superseded but still resolving during a
-// version migration, ANS-1 §7.1) — so a different owner may not register
-// or activate on that host while any such registration exists. Pending and
-// terminal states (REVOKED / EXPIRED / FAILED) do not hold the host.
-func holdsHostExclusivity(st domain.RegistrationStatus) bool {
-	return st == domain.StatusActive || st == domain.StatusDeprecated
-}
-
 // hostHeldByAnotherOwner reports whether agentHost carries an
-// exclusivity-holding registration (holdsHostExclusivity) owned by an
+// activated registration owned by an
 // operator other than ownerID, ignoring the registration identified by
 // exceptAgentID ("" ignores none). It enforces the rule that once a
 // registration goes live on an FQDN, that FQDN belongs to its owner alone
@@ -621,7 +580,7 @@ func (s *RegistrationService) hostHeldByAnotherOwner(ctx context.Context, agentH
 		if r.AgentID == exceptAgentID {
 			continue
 		}
-		if r.OwnerID != ownerID && holdsHostExclusivity(r.Status) {
+		if r.OwnerID != ownerID && r.Status.IsActivated() {
 			return true, nil
 		}
 	}
@@ -716,7 +675,7 @@ func (s *RegistrationService) commitActivation(txCtx context.Context, reg *domai
 		if r.AgentID == reg.AgentID || r.OwnerID == reg.OwnerID {
 			continue
 		}
-		if holdsHostExclusivity(r.Status) {
+		if r.Status.IsActivated() {
 			return errHostTaken(reg.FQDN())
 		}
 		if !r.Status.IsPending() {
@@ -762,7 +721,7 @@ func (s *RegistrationService) commitActivation(txCtx context.Context, reg *domai
 }
 
 // errHostTaken is the 409 returned when an FQDN is held by another owner.
-// "Live" mirrors holdsHostExclusivity: an ACTIVE registration or a
+// "Live" means an activated registration: an ACTIVE registration or a
 // DEPRECATED one (superseded but still resolving) both hold the host, so
 // the message must not suggest that deprecating an agent frees the FQDN.
 func errHostTaken(agentHost string) error {
@@ -880,7 +839,7 @@ func (s *RegistrationService) buildActivationLeaf(ctx context.Context, reg *doma
 	if err := s.requireProof(ctx, reg); err != nil {
 		return nil, err
 	}
-	inner, err := s.buildAgentSnapshot(ctx, reg, expected, perRecord, now)
+	inner, err := s.buildAgentSnapshot(ctx, reg, expected, perRecord, nil, now)
 	if err != nil {
 		return nil, err
 	}
@@ -924,10 +883,6 @@ func (s *RegistrationService) baseInnerEvent(reg *domain.AgentRegistration, et e
 // the producer's detached JWS over the canonical bytes, and returns
 // the {innerEventCanonical, producerSignature} pair as the outbox
 // row's payload_json.
-//
-// Same invariant as buildOutboxPayload: bytes are computed once here
-// and must be replayed verbatim by the (future) outbox worker on
-// retries — the TL deduplicates on SHA-256(innerEventCanonical).
 func (s *RegistrationService) signAndMarshalPayload(ctx context.Context, inner *event.Event, now time.Time) ([]byte, error) {
 	innerCanonical, err := event.CanonicalizeEvent(inner)
 	if err != nil {

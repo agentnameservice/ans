@@ -134,6 +134,12 @@ func (d *DB) migrate(ctx context.Context) error {
 			_ = tx.Rollback()
 			return fmt.Errorf("sqlite: apply %s: %w", f, err)
 		}
+		if f == "018_certificate_bindings.sql" {
+			if err := indexIdentityKeys(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: index identity keys: %w", err)
+			}
+		}
 		if rebuild {
 			var violations int
 			if err := tx.GetContext(ctx, &violations, "SELECT count(*) FROM pragma_foreign_key_check"); err != nil {

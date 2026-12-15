@@ -47,7 +47,7 @@ type SubmitRenewalResult struct {
 // `CertificateRenewalOperationsHandler.submitServerCertificateRenewal`
 // with the following rules:
 //
-//   - Agent must be ACTIVE.
+//   - Agent must be activated.
 //   - At most one pending renewal per agent.
 //   - Exactly one of serverCsrPEM / serverCertificatePEM must be set;
 //     both or neither → 422.
@@ -69,7 +69,7 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 	if err != nil {
 		return nil, err
 	}
-	if reg.Status != domain.StatusActive {
+	if !reg.Status.IsActivated() {
 		return nil, domain.NewInvalidStateError(
 			"AGENT_NOT_ACTIVE",
 			fmt.Sprintf("Agent must be ACTIVE to initiate renewal. Current status: %s", reg.Status),
@@ -166,8 +166,8 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 		if err != nil {
 			return err
 		}
-		if current.Status != domain.StatusActive {
-			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent must remain ACTIVE to initiate renewal")
+		if !current.Status.IsActivated() {
+			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent must remain activated to initiate renewal")
 		}
 		if pending, err := s.renewals.FindPendingByAgentID(txCtx, agentID); err == nil && pending != nil {
 			return domain.NewConflictError("PENDING_RENEWAL_EXISTS", "a renewal was submitted concurrently")
@@ -463,8 +463,8 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if err != nil {
 			return err
 		}
-		if current.Status != domain.StatusActive {
-			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be ACTIVE during renewal")
+		if !current.Status.IsActivated() {
+			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be active during renewal")
 		}
 		pending, err := s.renewals.FindPendingByAgentID(txCtx, reg.AgentID)
 		if err != nil {
@@ -476,8 +476,17 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if err := s.requireProof(txCtx, current); err != nil {
 			return err
 		}
-		if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
+		status, err := s.byoc.BindingStatus(txCtx, reg.AgentID, cert.Fingerprint)
+		if err != nil {
 			return err
+		}
+		if status == domain.CertStatusRevoked {
+			return domain.NewConflictError("CERTIFICATE_RETIRED", "this server binding has been retired")
+		}
+		if status != domain.CertStatusValid {
+			if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
+				return err
+			}
 		}
 		if signedCSR != nil {
 			current.ServerCSR = signedCSR
@@ -490,6 +499,9 @@ func (s *RegistrationService) commitCertificateRenewal(
 		}
 		if err := s.renewals.Save(txCtx, r); err != nil {
 			return err
+		}
+		if status == domain.CertStatusValid {
+			return nil
 		}
 		return s.enqueueCertificateRenewal(txCtx, current, false)
 	})

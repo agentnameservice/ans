@@ -7,6 +7,7 @@ import (
 	"time"
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
+	"github.com/agentnameservice/ans/internal/tl/event"
 )
 
 // BadgeStatus is the real-time lifecycle label surfaced on the badge
@@ -174,7 +175,7 @@ func (s *BadgeService) buildTransparencyLog(ctx context.Context, rec *sqlitetl.E
 // come from `now` vs `certExpiresAt` and carry no corresponding
 // event.
 func (s *BadgeService) snapshotStatus(rec *sqlitetl.EventRecord, wrapper *envelopeWrapper) BadgeStatus {
-	if wrapper.noServer && rec.EventType != "AGENT_REVOKED" {
+	if wrapper.noServer && rec.EventType != string(event.TypeAgentRevoked) {
 		return BadgeExpired
 	}
 	return s.statusFromRecord(rec, wrapper.certExpiresAt())
@@ -191,7 +192,7 @@ func (s *BadgeService) statusFromRecord(rec *sqlitetl.EventRecord, certExpiresAt
 // currentAgentStatus is shared by badges and status tokens. Revocation is
 // terminal; expiry also applies to deprecated agents still serving traffic.
 func currentAgentStatus(rec *sqlitetl.EventRecord, certExpiresAt, now time.Time, warningWindow time.Duration) BadgeStatus {
-	if rec.EventType == "AGENT_REVOKED" {
+	if rec.EventType == string(event.TypeAgentRevoked) {
 		return BadgeRevoked
 	}
 	if !certExpiresAt.IsZero() {
@@ -199,7 +200,7 @@ func currentAgentStatus(rec *sqlitetl.EventRecord, certExpiresAt, now time.Time,
 			return BadgeExpired
 		}
 	}
-	if rec.Deprecated || rec.EventType == "AGENT_DEPRECATED" {
+	if rec.Deprecated || rec.EventType == string(event.TypeAgentDeprecated) {
 		return BadgeDeprecated
 	}
 	if !certExpiresAt.IsZero() && certExpiresAt.Sub(now) < warningWindow {

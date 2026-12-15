@@ -409,15 +409,10 @@ func TestRegister_NoIdentityCSR_Accepted(t *testing.T) {
 	}
 }
 
-// TestSubmitIdentityCSR_NoIdentityCSR_Rejected covers the no-add-later
-// guard at the HTTP layer: an ACTIVE agent that registered without an
-// identity CSR cannot obtain one via POST .../certificates/identity. It
-// must register a new version instead — the route returns 409 with code
-// IDENTITY_CSR_NOT_PERMITTED.
-func TestSubmitIdentityCSR_NoIdentityCSR_Rejected(t *testing.T) {
+func TestSubmitIdentityCSR_FirstCredential(t *testing.T) {
 	t.Parallel()
 	fx := newHandlerFixture(t)
-	host := "no-add-later.example.com"
+	host := "first-identity.example.com"
 	agentID := fx.registerAgentNoIdentityCSR(t, "alice", host, "1.0.0")
 	fx.activateAgent(t, "alice", agentID)
 
@@ -426,17 +421,8 @@ func TestSubmitIdentityCSR_NoIdentityCSR_Rejected(t *testing.T) {
 	rec := fx.request(t, http.MethodPost,
 		"/v2/ans/agents/"+agentID+"/certificates/identity",
 		bytes.NewReader(body), fx.asOwner("alice"))
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("want 409, got %d body=%s", rec.Code, rec.Body)
-	}
-	var prob struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &prob); err != nil {
-		t.Fatalf("parse problem details: %v", err)
-	}
-	if prob.Code != "IDENTITY_CSR_NOT_PERMITTED" {
-		t.Fatalf("code: got %q want IDENTITY_CSR_NOT_PERMITTED", prob.Code)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), "csrId") {
+		t.Fatalf("first identity status=%d, body=%s", rec.Code, rec.Body)
 	}
 }
 
@@ -1156,7 +1142,9 @@ func newHandlerFixture(t *testing.T) *handlerFixture {
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/verify-acme", lifeH.VerifyACME)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/verify-dns", lifeH.VerifyDNS)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/revoke", lifeH.Revoke)
-	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCSR)
+	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCertificate)
+	r.With(writeOwn).Delete("/v2/ans/agents/{agentId}/certificates/identity/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeIdentity))
+	r.With(writeOwn).Delete("/v2/ans/agents/{agentId}/certificates/server/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeServer))
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/certificates/server", lifeH.SubmitServerCSR)
 	r.With(readOwn).Get("/v2/ans/agents/{agentId}/certificates/server/renewal", lifeH.GetServerCertRenewal)
 	r.With(writeOwn).Post("/v2/ans/agents/{agentId}/certificates/server/renewal", lifeH.SubmitServerCertRenewal)

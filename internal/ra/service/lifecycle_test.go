@@ -71,43 +71,16 @@ func TestVerifyDNS_ServerOnlyExplicitEmptyIdentityArray(t *testing.T) {
 	}
 }
 
-// TestSubmitIdentityCSR_NoIdentityCSR_Rejected covers the no-add-later
-// guard: an ACTIVE agent that registered without an identity CSR cannot
-// obtain one via SubmitIdentityCSR. It must register a new version
-// instead. The guard returns a 409 IDENTITY_CSR_NOT_PERMITTED conflict.
-func TestSubmitIdentityCSR_NoIdentityCSR_Rejected(t *testing.T) {
+func TestSubmitIdentityCSR_FirstCredential(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
-	ctx := context.Background()
-
-	// Register without an identity CSR and drive to ACTIVE — only then
-	// does the no-add-later guard apply (a pending agent gets the
-	// AGENT_NOT_ACTIVE signal from the aggregate's own status check).
-	req := fx.req
-	req.IdentityCSRPEM = ""
-	resp, err := fx.svc.RegisterAgent(ctx, req)
-	if err != nil {
-		t.Fatalf("precondition: register without identity CSR should succeed; got: %v", err)
+	fx.req.IdentityCSRPEM = ""
+	id := registerAndActivate(t, fx, fx.svc)
+	csrID, err := fx.svc.SubmitIdentityCSR(t.Context(), id, testCSR(t, fx.req.AnsName.String()))
+	if err != nil || csrID == "" {
+		t.Fatalf("first identity credential: id=%q err=%v", csrID, err)
 	}
-	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(ctx, agentID); err != nil {
-		t.Fatalf("verify-acme: %v", err)
-	}
-	if _, err := fx.svc.VerifyDNS(ctx, agentID); err != nil {
-		t.Fatalf("verify-dns: %v", err)
-	}
-
-	_, err = fx.svc.SubmitIdentityCSR(ctx, agentID, testCSR(t, fx.req.AnsName.String()))
-	if err == nil {
-		t.Fatal("agent registered without an identity CSR must not be allowed to add one later")
-	}
-	var de *domain.Error
-	if !errors.As(err, &de) {
-		t.Fatalf("expected a domain.Error; got %T: %v", err, err)
-	}
-	if de.Code != "IDENTITY_CSR_NOT_PERMITTED" {
-		t.Fatalf("expected code IDENTITY_CSR_NOT_PERMITTED; got %q", de.Code)
-	}
+	assertRenewalSnapshot(t, fx, event.SchemaVersionV3, 1, 1)
 }
 
 // TestVerifyDNS_SealFailure_FailsClosed pins the seal-before-success

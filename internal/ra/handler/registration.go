@@ -33,15 +33,17 @@ func NewRegistrationHandler(svc *service.RegistrationService, logger zerolog.Log
 // `ServerCertificateIssuer` port; the BYOC path routes through
 // the certificate validator.
 type registrationRequest struct {
-	AgentDisplayName          string          `json:"agentDisplayName"`
-	AgentDescription          string          `json:"agentDescription,omitempty"`
-	Version                   json.RawMessage `json:"version"`
-	AgentHost                 string          `json:"agentHost"`
-	Endpoints                 []endpointDTO   `json:"endpoints"`
-	IdentityCSRPEM            string          `json:"identityCsrPEM"`
-	ServerCsrPEM              string          `json:"serverCsrPEM,omitempty"`
-	ServerCertificatePEM      string          `json:"serverCertificatePEM,omitempty"`
-	ServerCertificateChainPEM string          `json:"serverCertificateChainPEM,omitempty"`
+	AgentDisplayName            string          `json:"agentDisplayName"`
+	AgentDescription            string          `json:"agentDescription,omitempty"`
+	Version                     json.RawMessage `json:"version"`
+	AgentHost                   string          `json:"agentHost"`
+	Endpoints                   []endpointDTO   `json:"endpoints"`
+	IdentityCertificatePEM      string          `json:"identityCertificatePEM"`
+	IdentityCertificateChainPEM string          `json:"identityCertificateChainPEM"`
+	IdentityCSRPEM              string          `json:"identityCsrPEM"`
+	ServerCsrPEM                string          `json:"serverCsrPEM,omitempty"`
+	ServerCertificatePEM        string          `json:"serverCertificatePEM,omitempty"`
+	ServerCertificateChainPEM   string          `json:"serverCertificateChainPEM,omitempty"`
 
 	// DiscoveryProfiles is the set of DNS record families the RA emits
 	// for this registration. Each element is one of "ANS_DNSAID" or
@@ -170,16 +172,18 @@ func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := h.svc.RegisterAgent(r.Context(), service.RegisterRequest{
-		OwnerID:                   id.Subject,
-		AnsName:                   ansName,
-		DisplayName:               req.AgentDisplayName,
-		Description:               req.AgentDescription,
-		Endpoints:                 eps,
-		IdentityCSRPEM:            req.IdentityCSRPEM,
-		ServerCsrPEM:              req.ServerCsrPEM,
-		ServerCertificatePEM:      req.ServerCertificatePEM,
-		ServerCertificateChainPEM: req.ServerCertificateChainPEM,
-		DiscoveryProfiles:         toDomainDiscoveryProfiles(req.DiscoveryProfiles),
+		OwnerID:                     id.Subject,
+		AnsName:                     ansName,
+		DisplayName:                 req.AgentDisplayName,
+		Description:                 req.AgentDescription,
+		Endpoints:                   eps,
+		IdentityCertificatePEM:      req.IdentityCertificatePEM,
+		IdentityCertificateChainPEM: req.IdentityCertificateChainPEM,
+		IdentityCSRPEM:              req.IdentityCSRPEM,
+		ServerCsrPEM:                req.ServerCsrPEM,
+		ServerCertificatePEM:        req.ServerCertificatePEM,
+		ServerCertificateChainPEM:   req.ServerCertificateChainPEM,
+		DiscoveryProfiles:           toDomainDiscoveryProfiles(req.DiscoveryProfiles),
 	})
 	if err != nil {
 		h.writeError(w, err)

@@ -173,19 +173,12 @@ func NewRegistration(
 	return reg, nil
 }
 
-// SubmitIdentityCSR replaces the registration's pending identity CSR
-// with a new one. Requires status == ACTIVE — per the reference RA's
-// `CertificateOperationsHandler.submitAgentIdentityCsr`:
-// "Agent must be ACTIVE to submit identity CSR". The caller is
-// expected to have validated the CSR PEM before calling this.
-//
-// Returns the new CSR so the caller can persist it both on the
-// aggregate (via Save) and in the csrs table (for historical lookup).
+// SubmitIdentityCSR requests the first or a replacement caller credential.
 func (r *AgentRegistration) SubmitIdentityCSR(csrID, csrPEM string, now time.Time) (*AgentCSR, error) {
-	if r.Status != StatusActive {
+	if !r.Status.IsActivated() {
 		return nil, NewInvalidStateError(
 			"AGENT_NOT_ACTIVE",
-			fmt.Sprintf("Agent must be ACTIVE to submit identity CSR. Current status: %s", r.Status),
+			fmt.Sprintf("Agent must be activated to submit an identity CSR. Current status: %s", r.Status),
 		)
 	}
 	csr := NewIdentityCSR(csrID, csrPEM, now)

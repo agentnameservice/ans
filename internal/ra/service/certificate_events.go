@@ -30,37 +30,41 @@ func (s *RegistrationService) enqueueCertificateRenewal(ctx context.Context, reg
 		return domain.NewConflictError("SNAPSHOT_REQUIRED", "previous attestations cannot be established")
 	}
 	now := s.clock()
-	inner, err := s.buildAgentSnapshot(ctx, reg, nil, nil, now)
+	inner, err := s.buildAgentSnapshot(ctx, reg, nil, nil, prior.Attestations, now)
 	if err != nil {
 		return err
 	}
 	inner.EventType = event.TypeAgentRenewed
 	inner.RenewalStatus = "SUCCESS"
-	a, previous := inner.Attestations, prior.Attestations
-	a.DNSRecordsProvisioned = previous.ManagedDNS()
-	a.MetadataHashes = previous.MetadataHashes
+	previous := prior.Attestations
 	if retirement {
-		a.DomainValidation = previous.DomainValidation
+		inner.Attestations.DomainValidation = previous.DomainValidation
 	}
-	preserveCertificateTypes(a.IdentityCerts, previous.IdentityCerts)
-	preserveCertificateTypes(a.ServerCerts, previous.ServerCerts)
 	if err := inner.ValidateV3(previous); err != nil {
 		return domain.NewConflictError("INVALID_CERTIFICATE_SNAPSHOT", err.Error())
 	}
 	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
 }
 
-// Older issuers may have used a different certificate type for a carried leaf.
-func preserveCertificateTypes(current, previous []event.CertificateInfo) {
-	types := make(map[string]string, len(previous))
+// Preserve the published classification. An expired overlap leaf superseded in
+// an earlier snapshot must not reappear when its replacement is retired.
+func carryCertificateFacts(current, previous []event.CertificateInfo, now time.Time) []event.CertificateInfo {
+	prior := make(map[string]event.CertificateInfo, len(previous))
 	for _, c := range previous {
-		types[c.Fingerprint] = c.CertType
+		prior[c.Fingerprint] = c
 	}
-	for i, c := range current {
-		if typ, ok := types[c.Fingerprint]; ok {
-			current[i].CertType = typ
+	out := current[:0]
+	for _, c := range current {
+		if old, ok := prior[c.Fingerprint]; ok {
+			c.CertType = old.CertType
+			c.SharedKey = old.SharedKey
+			c.IssuerRevocationStatus = old.IssuerRevocationStatus
+		} else if end, err := time.Parse(time.RFC3339, c.NotAfter); err == nil && now.After(end) {
+			continue
 		}
+		out = append(out, c)
 	}
+	return out
 }
 
 // attestedIdentityCerts keeps every usable overlap certificate. If the family

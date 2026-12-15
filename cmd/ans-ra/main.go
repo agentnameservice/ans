@@ -351,7 +351,9 @@ func run(cfgPath string) error {
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/verify-acme", lifeH.VerifyACME)
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/verify-dns", lifeH.VerifyDNS)
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/revoke", lifeH.Revoke)
-	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCSR)
+	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/identity", lifeH.SubmitIdentityCertificate)
+	r.With(writeOwnership).Delete("/v2/ans/agents/{agentId}/certificates/identity/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeIdentity))
+	r.With(writeOwnership).Delete("/v2/ans/agents/{agentId}/certificates/server/{fingerprint}", lifeH.RetireCertificate(domain.CertTypeServer))
 	r.With(writeOwnership).Post("/v2/ans/agents/{agentId}/certificates/server", lifeH.SubmitServerCSR)
 
 	// Server certificate renewal routes.

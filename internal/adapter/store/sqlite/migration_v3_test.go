@@ -1,6 +1,8 @@
 package sqlite
 
 import (
+	"encoding/pem"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,6 +10,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/require"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
@@ -38,24 +41,30 @@ func TestRegistrationUpgradeFromV021(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "ra.db")
 	old := openV021(t, path)
+	server := httptest.NewTLSServer(nil)
+	leaf := server.Certificate()
+	server.Close()
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
+	keyHash, err := anscrypto.PublicKeyFingerprint(leaf.PublicKey)
+	require.NoError(t, err)
 	const payload = `{"innerEventCanonical":{"signed":"unchanged"},"producerSignature":"signature"}`
-	_, err := old.Exec(`
+	_, err = old.Exec(`
 		INSERT INTO agent_registrations (id,agent_id,owner_id,ans_name,agent_host,version,status,registration_timestamp_ms,
 			created_at_ms,updated_at_ms,discovery_profiles)
 			VALUES(42,'legacy','alice','ans://v0.0.0.agent.example.com','agent.example.com','0.0.0','ACTIVE',100,100,100,'["ANS_TXT"]');
 		UPDATE sqlite_sequence SET seq=75 WHERE name='agent_registrations';
 		INSERT INTO agent_csrs(csr_id,agent_id,csr_pem,status,submission_timestamp_ms) VALUES ('csr','legacy','pem','SIGNED',100);
 		INSERT INTO issued_certificates(agent_id,csr_id,certificate_type,certificate_pem,status,issue_timestamp_ms,expiration_timestamp_ms)
-			VALUES('legacy','csr','IDENTITY','certificate','VALID',100,200);
+			VALUES('legacy','csr','IDENTITY',?1,'VALID',100,200);
 		INSERT INTO server_cert_renewals(agent_id,registration_id,renewal_type,dns01_token,http01_token,validation_status,validation_expires_ms,created_at_ms,updated_at_ms)
 			VALUES('legacy',42,'CSR','dns','http','PENDING',500,100,100);
 		INSERT INTO identities(identity_id, provider_id, kind, value, status,created_at_ms,updated_at_ms)
 			VALUES('verified-id','alice','did:web','example.com','VERIFIED',100,100);
 		INSERT INTO identity_links(identity_id,agent_id,status,created_at_ms,updated_at_ms)
 			VALUES('verified-id','legacy','LINKED',100,100);
-		INSERT INTO activation_seals VALUES ('legacy','V1',?,100);
+		INSERT INTO activation_seals VALUES ('legacy','V1',?2,100);
 		INSERT INTO outbox_events(id,event_type,agent_id,payload_json,attempts,next_attempt_at_ms,created_at_ms,schema_version,claim_token,claimed_until_ms)
-			VALUES(91,'AGENT_RENEWED','legacy',?,7,200,100,'V2','claim',300);`, payload, payload)
+			VALUES(91,'AGENT_RENEWED','legacy',?2,7,200,100,'V2','claim',300);`, certPEM, payload)
 	require.NoError(t, err)
 	require.NoError(t, old.Close())
 	for range 2 {
@@ -70,12 +79,23 @@ func TestRegistrationUpgradeFromV021(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "V1", lane)
 		require.Equal(t, payload, string(body))
+		store := NewCertificateStore(db)
+		certs, err := store.FindIdentityCertificatesByAgent(ctx, "legacy")
+		require.NoError(t, err)
+		require.Len(t, certs, 1)
+		require.Equal(t, certPEM, certs[0].CertificatePEM)
+		require.Equal(t, keyHash, certs[0].PublicKeyHash)
+		require.Equal(t, anscrypto.CertificateFingerprint(leaf), certs[0].Fingerprint)
+		shared, err := store.IdentityKeyShared(ctx, "other", "alice", keyHash)
+		require.NoError(t, err)
+		require.True(t, shared)
+		_, err = store.IdentityKeyShared(ctx, "other", "bob", keyHash)
+		require.ErrorIs(t, err, domain.ErrConflict)
 		var count int
 		for _, query := range []string{
 			"PRAGMA foreign_keys",
 			"SELECT count(*) FROM sqlite_sequence WHERE name='agent_registrations' AND seq=75",
 			"SELECT count(*) FROM agent_csrs WHERE agent_id='legacy'",
-			"SELECT count(*) FROM issued_certificates WHERE certificate_pem='certificate'",
 			"SELECT count(*) FROM server_cert_renewals WHERE registration_id=42",
 			"SELECT count(*) FROM identity_links WHERE agent_id='legacy' AND status='LINKED'",
 			"SELECT count(*) FROM outbox_events WHERE id=91 AND schema_version='V2' AND attempts=7 AND claim_token='claim' AND claimed_until_ms=300",
