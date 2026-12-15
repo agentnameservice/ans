@@ -41,7 +41,7 @@ type RecordVerification struct {
 	Error string
 	// DNSSECVerified is true when the response carried an
 	// authenticated-data (AD) bit from a validating resolver. Set
-	// on TLSA, SVCB, and HTTPS responses; surfaced to the TL
+	// on SVCB and HTTPS responses; surfaced to the TL
 	// attestation so a downstream verifier can trust the cert /
 	// capability / service binding without re-querying DNS. The
 	// service layer enforces a hard-fail rule when AD=true and the

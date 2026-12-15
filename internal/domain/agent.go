@@ -222,8 +222,7 @@ func (r *AgentRegistration) Activate(now time.Time) error {
 // AdvanceToPendingDNS transitions from PENDING_VALIDATION to PENDING_DNS,
 // which is the state the registration enters once domain-control
 // validation (ACME) succeeds AND the certificate order completed —
-// the DNS records the operator must configure (notably TLSA) can only
-// be computed once the server certificate exists.
+// the owner can now publish the production DNS records.
 //
 // The agent lifecycle enum stays exactly as the V2 spec's
 // `AgentLifecycleStatus` defines it. Certificate issuance in flight is

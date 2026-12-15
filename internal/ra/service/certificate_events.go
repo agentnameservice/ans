@@ -11,9 +11,7 @@ import (
 	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
-// renewalEvidence is captured before the certificate transaction. A renewal
-// must not attest that a replacement TLSA record is already published merely
-// because a certificate was issued; only observed DNS enters its event.
+// Only observed DNS records enter an attestation.
 type renewalEvidence struct {
 	records []domain.ExpectedDNSRecord
 	results []port.RecordVerification
@@ -26,10 +24,6 @@ func (s *RegistrationService) observeRenewalDNS(ctx context.Context, reg *domain
 	}
 	if eps != nil {
 		reg.Endpoints = eps.Endpoints
-	}
-	reg.ServerCert, err = s.loadServerCert(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
 	}
 	evidence := &renewalEvidence{}
 	if s.dnsVerifier == nil {

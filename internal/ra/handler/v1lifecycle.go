@@ -222,7 +222,7 @@ func v1DNSIncorrectFrom(mismatches []service.DNSMismatch) []v1DNSMismatchDTO {
 	out := make([]v1DNSMismatchDTO, 0)
 	for _, m := range mismatches {
 		// Present-but-wrong records — plain MISMATCH or DNSSEC tampering
-		// on TLSA/SVCB/HTTPS (<RECORD_TYPE>_DNSSEC_MISMATCH) — surface
+		// on SVCB/HTTPS (<RECORD_TYPE>_DNSSEC_MISMATCH) — surface
 		// here as incorrect-record entries. See
 		// service.DNSMismatch.IsIncorrect for the classification.
 		if !m.IsIncorrect() {

@@ -8,7 +8,7 @@ AI agents by name. Every registered agent gets:
 - A publicly-auditable event history (append-only Merkle log)
 - SCITT COSE_Sign1 receipts proving the agent's state at a point in time
 - Identity certificates signed by a private CA for mTLS between agents
-- Optional BYOC server certificates + pinned TLSA records
+- BYOC server certificates and operator-managed DANE (TLSA)
 
 The wire shape — event envelope, SCITT COSE receipts, sumdb-note
 checkpoints, `/root-keys` format — is the public contract. Offline

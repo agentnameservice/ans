@@ -1,7 +1,6 @@
 package ans
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -227,10 +226,6 @@ func TestDNSAIDProfile_Records(t *testing.T) {
 	}
 }
 
-// TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords pins that
-// DNSAIDProfile is self-contained — it emits the family's badge and TLSA
-// records too, so registering ANS_DNSAID alone produces a complete set
-// without any service-layer trust-record plumbing.
 func TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 	reg := mustReg(t, "agent.example.com",
 		[]domain.AgentEndpoint{{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com"}},
@@ -238,19 +233,14 @@ func TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 
 	records := DNSAIDProfile{}.Records(reg)
 
-	var sawBadge, sawTLSA bool
+	var sawBadge bool
 	for _, r := range records {
 		if r.Purpose == domain.PurposeBadge {
 			sawBadge = true
-			assert.True(t, strings.HasPrefix(r.Name, "_ans-badge."))
 		}
-		if r.Purpose == domain.PurposeCertificateBinding {
-			sawTLSA = true
-			assert.True(t, strings.HasPrefix(r.Name, "_443._tcp."))
-		}
+		assert.NotEqual(t, domain.DNSRecordTLSA, r.Type)
 	}
-	assert.True(t, sawBadge, "DNSAID profile must include the family `_ans-badge` record")
-	assert.True(t, sawTLSA, "DNSAID profile must include the TLSA record when ServerCert is set")
+	assert.True(t, sawBadge)
 }
 
 func TestMetadataHashToCapSHA256(t *testing.T) {

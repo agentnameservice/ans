@@ -7,12 +7,6 @@ import (
 	"testing"
 )
 
-// TestDetail_PendingDNSBlockShape exercises the PENDING_DNS arm of
-// buildRegistrationPendingBlock — production DNS records (DISCOVERY,
-// BADGE, CERTIFICATE_BINDING) must materialize on the detail
-// response once verify-acme has signed the certs and moved the agent
-// out of PENDING_VALIDATION. Pre-coverage we only exercised the
-// PENDING_VALIDATION arm (no records, only ACME challenge).
 func TestDetail_PendingDNSBlockShape(t *testing.T) {
 	t.Parallel()
 	fx := newHandlerFixture(t)
@@ -53,13 +47,14 @@ func TestDetail_PendingDNSBlockShape(t *testing.T) {
 	if resp.RegistrationPending.Status != "PENDING_DNS" {
 		t.Errorf("pending.status: got %q", resp.RegistrationPending.Status)
 	}
-	// Expected production records: at least DISCOVERY (_ans), BADGE
-	// (_ans-badge), and CERTIFICATE_BINDING (_443._tcp TLSA).
 	purposes := map[string]bool{}
 	for _, r := range resp.RegistrationPending.DNSRecords {
+		if r.Type == "TLSA" || r.Purpose == "CERTIFICATE_BINDING" {
+			t.Fatalf("unexpected operator-managed binding %+v", r)
+		}
 		purposes[r.Purpose] = true
 	}
-	for _, want := range []string{"DISCOVERY", "BADGE", "CERTIFICATE_BINDING"} {
+	for _, want := range []string{"DISCOVERY", "BADGE"} {
 		if !purposes[want] {
 			t.Errorf("dnsRecords missing %s; got %+v", want, purposes)
 		}

@@ -13,7 +13,7 @@ import (
 // Records is a pure function: no I/O, no context, no error. The service
 // layer composes per-profile outputs by walking a ProfileRegistry and
 // concatenating each profile's records, deduping by (Name, Type, Value) so
-// per-family trust records (e.g. _ans-badge, TLSA) emitted by multiple
+// per-family trust records (e.g. _ans-badge) emitted by multiple
 // profiles in the same family land once.
 type ProfileEmitter interface {
 	// ID returns the wire-format identifier (e.g. "ANS_DNSAID", "ANS_TXT").
@@ -24,7 +24,7 @@ type ProfileEmitter interface {
 	// Records returns the DNS records this profile needs an operator to
 	// publish for reg. Includes both per-profile discovery records and any
 	// family-level trust attestation records the profile requires (e.g.
-	// _ans-badge for the ANS family, TLSA for any HTTPS-endpoint binding).
+	// _ans-badge for the ANS family).
 	// The service walker dedupes across profiles, so a family's shared
 	// records emit once even when multiple sibling profiles request them.
 	//

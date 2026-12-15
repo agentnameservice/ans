@@ -17,7 +17,7 @@
 #      finalizes the order,
 #   3. re-POSTs while the provider reports the order still issuing
 #      (status ISSUING_CERTIFICATE), and
-#   4. prints the new leaf's TLSA record and certificate details once
+#   4. prints the new certificate details once
 #      the renewal reaches COMPLETED.
 #
 # Usage:
@@ -145,14 +145,6 @@ if [ "$STATUS" != "COMPLETED" ]; then
 fi
 ok "renewal COMPLETED — provider issued the renewed certificate"
 
-# ----- 4. Surface the new leaf's TLSA record + certificate -----
-TLSA_NAME=$(printf '%s' "$RESP" | jq -r '.tlsaDnsRecord.name // empty')
-TLSA_VALUE=$(printf '%s' "$RESP" | jq -r '.tlsaDnsRecord.value // empty')
-if [ -n "$TLSA_NAME" ]; then
-  header "Updated TLSA record to publish"
-  printf "  TLSA %s = %s\n" "$TLSA_NAME" "$TLSA_VALUE" >&2
-fi
-
 header "GET $AGENT_BASE/$AGENT/certificates/server"
 CERTS=$(curl_json GET "$AGENT_BASE/$AGENT/certificates/server")
 LEAF=$(printf '%s' "$CERTS" | jq -r '.[0].certificatePEM // empty')
@@ -160,4 +152,4 @@ if [ -n "$LEAF" ]; then
   header "Renewed certificate"
   printf '%s' "$LEAF" | openssl x509 -noout -subject -issuer -dates 2>/dev/null | sed 's/^/  /' >&2
 fi
-ok "renewal complete — publish the updated TLSA record to finish the rollover"
+ok "renewal complete"

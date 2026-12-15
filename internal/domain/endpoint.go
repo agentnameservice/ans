@@ -232,8 +232,7 @@ func validateURL(rawURL, fieldName string) error {
 	}
 	// url.Parse accepts any positive integer port string. An
 	// out-of-range port (0, 99999, or a 64-bit overflow value) would
-	// flow into the SVCB `port=` SvcParam and the TLSA owner name
-	// (`_<port>._tcp.`), producing a record set no DNS provider will
+	// flow into the SVCB `port=` SvcParam, producing a record set no DNS provider will
 	// accept — the operator would strand their own agent in
 	// PENDING_DNS with an unexplainable verify-dns mismatch. Reject it
 	// loudly here at the registration boundary instead.

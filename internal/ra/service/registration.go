@@ -469,9 +469,6 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req RegisterReq
 	// Register-time 202 carries NO `dnsRecords[]`. The only DNS
 	// action the operator can take before verify-acme is installing
 	// the ACME challenge TXT record, which lives in `challenges[]`.
-	// Production DNS records (TRUST / BADGE / DISCOVERY / TLSA)
-	// don't appear until after verify-acme issues certs — the TLSA
-	// fingerprint can't exist before the server cert does.
 	return &RegisterResponse{
 		Registration: reg,
 		DNSRecords:   nil,
@@ -918,6 +915,16 @@ func (s *RegistrationService) buildActivationLeaf(
 	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
 	schemaVersion string, now time.Time,
 ) (string, []byte, error) {
+	// Replaying an already signed activation must not depend on a fresh
+	// certificate lookup. Check validity when preparing the original event.
+	cert, err := s.loadServerCert(ctx, reg.AgentID)
+	if err != nil {
+		return "", nil, err
+	}
+	if cert == nil || now.Before(cert.ValidFromTimestamp) || now.After(cert.ValidToTimestamp) {
+		return "", nil, domain.NewValidationError("SERVER_CERT_REQUIRED", "activation requires a valid server certificate")
+	}
+	reg.ServerCert = cert
 	if isV1Lane(schemaVersion) {
 		inner, err := s.buildAgentRegisteredV1Event(ctx, reg, expected, now)
 		if err != nil {

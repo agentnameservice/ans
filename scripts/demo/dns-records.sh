@@ -15,7 +15,7 @@
 #                       resource), then run scripts/demo/acme-verify.sh
 #   PENDING_CERTS       nothing to publish — certificate issuance is in
 #                       flight (or failed); shows the next step
-#   PENDING_DNS         the production record set (SVCB / TXT / TLSA /
+#   PENDING_DNS         the production record set (SVCB / TXT /
 #                       HTTPS per the registration's discoveryProfiles),
 #                       plus copy-pasteable dig commands to spot-check
 #   ACTIVE              nothing pending — records were already verified

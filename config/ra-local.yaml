@@ -55,7 +55,7 @@ dns:
   # "lookup" to query a real nameserver via miekg/dns, and set
   # `dns.server` to point at the bundled `ans-dns` dev server (or
   # any authoritative nameserver). When the resolver sets the AD
-  # bit on TLSA responses, the RA surfaces DNSSECVerified=true on
+  # bit on SVCB and HTTPS responses, the RA surfaces DNSSECVerified=true on
   # the resulting TL attestation.
   type: noop
   # server: "127.0.0.1:15353"

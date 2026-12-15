@@ -77,11 +77,6 @@ type DetailResult struct {
 // middleware-attached one because the handler can be tested
 // independently of the middleware, and the extra read is cheap
 // (single indexed lookup).
-//
-// The handler's pending-block builder uses the BYOC cert to
-// materialize the TLSA record in the `registrationPending.dnsRecords`
-// list — without it, the record set omits `_443._tcp.<fqdn>`
-// entirely and operators can't publish the cert-binding record.
 func (s *RegistrationService) GetByAgentID(ctx context.Context, agentID string) (*DetailResult, error) {
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
 	if err != nil {
@@ -95,12 +90,6 @@ func (s *RegistrationService) GetByAgentID(ctx context.Context, agentID string) 
 	if eps != nil {
 		epSlice = eps.Endpoints
 	}
-	// BYOC server cert is optional — absent on CSR-path registrations
-	// where the RA signs the server cert itself. A genuinely-absent
-	// cert is fine; ComputeRequiredDNSRecords skips the TLSA record
-	// when reg.ServerCert is nil. A transient store failure, however,
-	// must not masquerade as "no cert" — that would silently drop the
-	// TLSA record from the detail response.
 	byoc, berr := s.loadServerCert(ctx, agentID)
 	if berr != nil {
 		return nil, berr
@@ -839,14 +828,6 @@ type VerifyDNSResult struct {
 	DNSMismatches []DNSMismatch // non-empty → handler emits 422
 }
 
-// DNS mismatch codes carried by DNSMismatch.Code. MISSING and MISMATCH
-// are exact codes; DNSSEC-authenticated tampering is reported per record
-// type as "<RECORD_TYPE>_DNSSEC_MISMATCH" (TLSA_DNSSEC_MISMATCH,
-// SVCB_DNSSEC_MISMATCH, HTTPS_DNSSEC_MISMATCH). Consumers classify with
-// the IsMissing / IsIncorrect predicates rather than matching raw strings,
-// so a new DNSSEC-bearing record type surfaces without editing every
-// consumer — the drift that previously dropped SVCB/HTTPS tampering from
-// the 422 body.
 const (
 	dnsCodeMissing       = "MISSING"
 	dnsCodeMismatch      = "MISMATCH"
@@ -868,12 +849,6 @@ type DNSMismatch struct {
 // These records belong in the 422 body's missingRecords array.
 func (m DNSMismatch) IsMissing() bool { return m.Code == dnsCodeMissing }
 
-// IsIncorrect reports whether the record was present but wrong: a plain
-// value mismatch (MISMATCH) or DNSSEC-authenticated tampering on a TLSA,
-// SVCB, or HTTPS record ("<RECORD_TYPE>_DNSSEC_MISMATCH"). Matching the
-// suffix rather than each type means a future DNSSEC-bearing record type
-// lands in incorrectRecords automatically. These records belong in the
-// 422 body's incorrectRecords array.
 func (m DNSMismatch) IsIncorrect() bool {
 	return m.Code == dnsCodeMismatch || strings.HasSuffix(m.Code, dnssecMismatchSuffix)
 }
@@ -920,25 +895,6 @@ func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string, in 
 	}
 	if eps != nil {
 		reg.Endpoints = eps.Endpoints
-	}
-
-	// Load the server cert (BYOC store holds both BYOC and CSR-signed
-	// server certs — the CSR path re-validates the issued cert through
-	// the same store). Needed so ComputeRequiredDNSRecords produces the
-	// TLSA `_443._tcp.<fqdn>` record — without the cert in hand, the
-	// record set would omit TLSA and an operator running the CSR path
-	// would never be asked to publish the cert-binding record.
-	//
-	// A transient store failure must abort: this transition activates
-	// the agent and signs the terminal AGENT_REGISTERED leaf, so a
-	// swallowed error here would emit an immutable attestation missing
-	// the TLSA record / serverCerts[] from a recoverable fault.
-	byoc, berr := s.loadServerCert(ctx, agentID)
-	if berr != nil {
-		return nil, berr
-	}
-	if byoc != nil {
-		reg.ServerCert = byoc
 	}
 
 	expected := s.ComputeRequiredDNSRecords(reg)
@@ -990,29 +946,8 @@ func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string, in 
 		return nil, err
 	}
 
-	// The leaf attests what DNS answered with, not what we asked for.
-	// Optional records don't block activation, so an operator can reach
-	// this line having published the required records and skipped the
-	// TLSA or apex HTTPS rows; attesting those would sign a claim about
-	// records that don't exist. attestedDNSRecords drops them.
-	//
-	// Narrowing the leaf does not hide the record set from the operator.
-	// They read the full computed set from GET
-	// /v2/ans/agents/{agentId} as `registrationPending.dnsRecords[]`
-	// while the agent is PENDING_DNS, which is before they call
-	// verify-dns. It is not in this response: VerifyDNSResult carries no
-	// records, and the 202 body is agentStatus. It is also gone once the
-	// agent is ACTIVE, since buildRegistrationPendingBlock emits nothing
-	// outside the pending statuses.
 	attested, dropped := attestedDNSRecords(expected, perRecord)
 	if len(dropped) > 0 {
-		// Names, types and causes only, never values — same discipline as
-		// the 422 log above. The cause is the point: an operator skipping
-		// DANE, a stale value in their zone, and the resolver failing all
-		// land here looking identical, and only the first is a normal
-		// choice. A failed lookup is an upstream fault that just narrowed
-		// an append-only signed attestation, so it goes out at WARN and
-		// carries the resolver's own message.
 		ev := s.logger.Info()
 		if droppedForLookupError(dropped) {
 			ev = s.logger.Warn()
@@ -1082,29 +1017,6 @@ func dnssecKey(name, typ string) string {
 	return strings.TrimSuffix(strings.ToLower(name), ".") + ":" + strings.ToUpper(typ)
 }
 
-// verifyDNSRecords queries the configured DNSVerifier for each
-// expected record and returns the list of records that didn't match
-// alongside the per-record verification results (for the attestation
-// to surface DNSSEC-verified TLSA records to the TL).
-//
-// Two blocking conditions:
-//
-//  1. Required record missing or mismatched — the standard rule.
-//     Covers the TXT records that drive agent discovery.
-//
-//  2. DNSSEC-validated TLSA record whose value doesn't match the
-//     expected cert fingerprint — even though TLSA is Required=false
-//     in the base record set, a DNSSEC-authenticated response
-//     proves the operator's zone IS signed, at which point a wrong
-//     TLSA value is an active attack vector (someone rewrote the
-//     cert-binding record in the signed zone). Returning the
-//     mismatch blocks verify-dns the same way a required miss does.
-//     A missing TLSA with no DNSSEC evidence stays optional; the
-//     operator just hasn't opted into DANE binding yet.
-//
-// If the verifier is nil, we skip verification and treat DNS as
-// correct — local-dev behavior. Production configs must wire a real
-// verifier.
 func (s *RegistrationService) verifyDNSRecords(ctx context.Context, fqdn string, expected []domain.ExpectedDNSRecord) ([]DNSMismatch, []port.RecordVerification, error) {
 	if s.dnsVerifier == nil {
 		return nil, nil, nil
@@ -1118,58 +1030,22 @@ func (s *RegistrationService) verifyDNSRecords(ctx context.Context, fqdn string,
 	}
 	var out []DNSMismatch
 	for _, r := range res.Results {
-		// DNSSEC-authenticated record whose live value disagrees with
-		// the expected one is a hard fail regardless of the Required
-		// flag. `r.Found` is true only when the actual matched after
-		// type-specific normalization, and `r.Actual != ""` means the
-		// signed zone returned a live record rather than NODATA. The
-		// three conditions together capture "the zone is signed AND a
-		// record is present AND its content disagreed with what we
-		// issued" — the exact attack we block (an attacker rewrote a
-		// record in a signed zone). Applies to TLSA (cert binding), SVCB
-		// (per-protocol service binding), and HTTPS (service binding).
-		//
-		// The `r.Actual != ""` gate matters: a record the operator
-		// never published returns authenticated NODATA on a signed zone
-		// (AD=true, Found=false, Actual=""). That is authentic ABSENCE,
-		// not tampering — there is no live value to have been rewritten
-		// — so it falls through to the Required check below and is
-		// treated as MISSING (required) or skipped (optional), matching
-		// the TXT branch and the unsigned-zone absence path. Without
-		// the gate, a DNSSEC operator who omits an optional record
-		// (e.g. the CNAME-at-apex HTTPS RR) would be stranded on a
-		// record the spec says they need not publish.
-		if r.DNSSECVerified && !r.Found && r.Actual != "" {
-			switch r.Record.Type {
-			case domain.DNSRecordTLSA, domain.DNSRecordSVCB, domain.DNSRecordHTTPS:
-				out = append(out, DNSMismatch{
-					Expected: r.Record, Found: r.Actual,
-					Code: string(r.Record.Type) + dnssecMismatchSuffix,
-				})
-				continue
-			case domain.DNSRecordTXT:
-				// TXT records (discovery, badge) carry no
-				// cryptographic commitment, so a DNSSEC-validated
-				// mismatch isn't a hard fail — fall through to the
-				// Required check below.
-			}
+		// Authenticated NODATA is still absence. Only a conflicting live
+		// service binding blocks activation of an optional record.
+		if r.DNSSECVerified && !r.Found && r.Actual != "" &&
+			(r.Record.Type == domain.DNSRecordSVCB || r.Record.Type == domain.DNSRecordHTTPS) {
+			out = append(out, DNSMismatch{
+				Expected: r.Record, Found: r.Actual,
+				Code: string(r.Record.Type) + dnssecMismatchSuffix,
+			})
+			continue
 		}
-		// Optional records that aren't a DNSSEC-validated tamper (handled
-		// above) are skipped: TLSA without DNSSEC, the HTTPS RR that
-		// CNAME-at-apex operators cannot publish (RFC 1034 §3.6.2), and
-		// union-mode SVCB rows the walker flipped Required=false during the
-		// §4.4.2 transition are all optional by design — blocking on them
-		// would 422 operators forever on records the design says they need
-		// not publish. The DNSSEC hard-fail above is the only path that
-		// bypasses Required; this keeps the documented two-condition
-		// blocking contract (Required miss/mismatch, or DNSSEC tamper).
 		if !r.Record.Required {
 			continue
 		}
 		// For Required records, partition by what DNS actually answered,
 		// using r.Found as the verdict (the verifier already applied
-		// type-specific matching: SVCB subset-match, TLSA case-insensitive
-		// hex, etc.). The two not-found cases split on r.Actual per the
+		// type-specific matching). The two not-found cases split on r.Actual per the
 		// port.RecordVerification contract — empty Actual means nothing
 		// answered (truly absent), a non-empty Actual means the zone has a
 		// live record that didn't match:
@@ -1209,21 +1085,6 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 ) (*event.Event, error) {
 	inner := s.baseInnerEvent(reg, event.TypeAgentRegistered, now)
 
-	// Provisioned records: what the caller observed in DNS, already
-	// narrowed by attestedDNSRecords. Every required record is here
-	// (a required miss 422s before the seal), but optional records the
-	// operator chose not to publish — a TLSA row without DANE, the apex
-	// HTTPS RR a CNAME-at-apex zone cannot carry — are absent rather
-	// than attested. ACME challenge records are never on this list by
-	// construction; ComputeRequiredDNSRecords doesn't emit them.
-	//
-	// Callers must pass the filtered set. Handing this builder the raw
-	// expected set would sign claims about records nobody published.
-	//
-	// DNSSECVerified carries forward from the per-record verification
-	// result (set true by the lookup verifier when a validating
-	// resolver marked the response with the AD bit). True on TLSA,
-	// SVCB, and HTTPS records; TXT records don't carry the flag.
 	dnssecByKey := make(map[string]bool, len(perRecord))
 	for _, r := range perRecord {
 		if r.DNSSECVerified {
@@ -1368,9 +1229,6 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 			reg.Endpoints = eps.Endpoints
 		}
 	}
-	// Hydrate the server cert so DNSRecordsToRemove includes the TLSA
-	// binding on every return path (idempotent early-return, cancel,
-	// and active revoke all compute it).
 	s.hydrateServerCert(ctx, reg)
 
 	// Idempotent: already revoked → return current state without
@@ -1621,14 +1479,7 @@ func (s *RegistrationService) cancelPending(
 	}, nil
 }
 
-// hydrateServerCert loads the agent's most-recent server certificate
-// onto the aggregate when it isn't already populated, so the revoke
-// flow can fingerprint it for the AGENT_REVOKED event and include its
-// TLSA binding in DNSRecordsToRemove. Best-effort: a missing cert
-// (BYOC never submitted, CSR order never finalized) leaves ServerCert
-// nil and the TLSA record is simply omitted. FindByAgentID (not
-// FindLatestValid) is used because a cert already flipped to REVOKED
-// must still be fingerprinted here.
+// Revocation can still identify a certificate after expiry.
 func (s *RegistrationService) hydrateServerCert(ctx context.Context, reg *domain.AgentRegistration) {
 	if reg.ServerCert != nil {
 		return

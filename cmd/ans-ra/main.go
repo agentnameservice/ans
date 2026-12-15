@@ -210,7 +210,7 @@ func run(cfgPath string) error {
 	// adapters (ANS_TXT, ANS_DNSAID) the V2 register / verify-dns paths walk
 	// to compute `dnsRecordsProvisioned[]`. Insertion order here pins the
 	// canonical-bytes emission order for the §4.4.2 union case
-	// (`[TXT×N, HTTPS, SVCB×N, badge, TLSA]`).
+	// (`[TXT×N, HTTPS, SVCB×N, badge]`).
 	discoveryReg, err := service.NewDefaultProfileRegistry(cfg.TLClient.PublicBaseURL)
 	if err != nil {
 		return fmt.Errorf("init discovery registry: %w", err)

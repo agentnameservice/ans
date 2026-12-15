@@ -6,7 +6,7 @@
 #   1. POST   /v1/agents/register                                (register)
 #   2. GET    /v1/agents/{id}                                    (detail, PENDING_VALIDATION — challenges[] only, no dnsRecords yet)
 #   3. POST   /v1/agents/{id}/verify-acme                        (→ PENDING_DNS; no V1 TL emit; issues identity + server certs)
-#   4. GET    /v1/agents/{id}                                    (detail, PENDING_DNS — production dnsRecords with real TLSA fingerprint)
+#   4. GET    /v1/agents/{id}                                    (detail, PENDING_DNS — production dnsRecords)
 #   5. POST   /v1/agents/{id}/verify-dns                         (→ ACTIVE; seals V1 AGENT_REGISTERED inline)
 #   6. GET    /v1/agents/{id}                                    (detail, now ACTIVE)
 #   7. GET    /v1/agents/{id}/certificates/identity              (issued cert)
@@ -167,7 +167,7 @@ curl_json GET "/v1/agents/$AGENT_ID" >/dev/null
 # Cert issuance happens here, NOT at register: the RA only signs the
 # identity + server CSRs once the operator has proven domain control
 # via the ACME DNS-01 challenge. This is also when production DNS
-# records (TRUST/BADGE/DISCOVERY/TLSA) become computable.
+# records (BADGE/DISCOVERY) become computable.
 #
 # When ans-dns is bundled (start.sh --with-dns), publish the ACME
 # DNS-01 challenge TXT into the local authoritative zone first — the
@@ -195,9 +195,7 @@ assert_2xx "verify-acme"
 #
 # Now that verify-acme has issued the server cert, the GET detail
 # response surfaces the full production record set the operator must
-# publish before verify-dns will succeed: DISCOVERY (TXT routing
-# pointer), BADGE (TXT public discovery hint), and TLSA (cert
-# binding, fingerprint pinned to the just-issued server leaf).
+# publish before verify-dns will succeed.
 header "4. GET /v1/agents/$AGENT_ID  (PENDING_DNS — production dnsRecords now materialized)"
 curl_json GET "/v1/agents/$AGENT_ID" >/dev/null
 

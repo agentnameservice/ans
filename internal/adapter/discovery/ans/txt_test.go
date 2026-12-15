@@ -119,9 +119,6 @@ func TestTXTProfile_Records(t *testing.T) {
 	}
 }
 
-// TestTXTProfile_RecordsIncludesFamilyTrustRecords pins that TXTProfile is
-// self-contained in the same way as DNSAIDProfile: it emits the family
-// badge and TLSA records.
 func TestTXTProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 	reg := mustReg(t, "agent.example.com",
 		[]domain.AgentEndpoint{{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com"}},
@@ -129,17 +126,14 @@ func TestTXTProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 
 	records := TXTProfile{}.Records(reg)
 
-	var sawBadge, sawTLSA bool
+	var sawBadge bool
 	for _, r := range records {
 		if r.Purpose == domain.PurposeBadge {
 			sawBadge = true
 		}
-		if r.Purpose == domain.PurposeCertificateBinding {
-			sawTLSA = true
-		}
+		assert.NotEqual(t, domain.DNSRecordTLSA, r.Type)
 	}
 	assert.True(t, sawBadge)
-	assert.True(t, sawTLSA)
 }
 
 // TestTXTProfile_NoEndpointsSkipsAllFamilyAndDiscoveryRecords pins the
@@ -152,13 +146,7 @@ func TestTXTProfile_NoEndpointsSkipsAllFamilyAndDiscoveryRecords(t *testing.T) {
 	require.Empty(t, records)
 }
 
-// TestTXTProfile_ZeroEndpointsWithCertOnlyEmitsTLSA pins that even with
-// zero endpoints, a registration that has a server cert still gets the
-// TLSA record. (The badge requires endpoints; TLSA does not.)
-func TestTXTProfile_ZeroEndpointsWithCertOnlyEmitsTLSA(t *testing.T) {
-	reg := mustReg(t, "agent.example.com", nil,
-		&domain.ByocServerCertificate{Fingerprint: "abcd"})
-	records := TXTProfile{}.Records(reg)
-	require.Len(t, records, 1)
-	assert.Equal(t, domain.DNSRecordTLSA, records[0].Type)
+func TestTXTProfile_NoRecordsForCertificateAlone(t *testing.T) {
+	reg := mustReg(t, "agent.example.com", nil, &domain.ByocServerCertificate{Fingerprint: "abcd"})
+	require.Empty(t, TXTProfile{}.Records(reg))
 }

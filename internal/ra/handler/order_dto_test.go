@@ -187,16 +187,3 @@ func TestBuildRenewalChallenges_Shapes(t *testing.T) {
 		t.Errorf("empty set should yield nil, got %+v", got)
 	}
 }
-
-// TestTlsaDTOFrom covers both arms of the nil-propagating mapper.
-func TestTlsaDTOFrom(t *testing.T) {
-	if got := tlsaDTOFrom(nil); got != nil {
-		t.Errorf("nil in, nil out: got %+v", got)
-	}
-	rec := domain.TLSARecordForCert("agent.example.com", "ff00")
-	dto := tlsaDTOFrom(&rec)
-	if dto == nil || dto.Name != "_443._tcp.agent.example.com" ||
-		dto.Type != "TLSA" || dto.Value != "3 0 1 ff00" {
-		t.Errorf("tlsa dto: %+v", dto)
-	}
-}

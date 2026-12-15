@@ -267,11 +267,10 @@ func (s *RegistrationService) buildAgentRegisteredV1Event(
 //   - `revocationReasonCode` from the caller's stated reason.
 //   - `dnsRecordsProvisioned` — the records the operator now needs to
 //     tear down. This is the currently computed set, NOT the set the
-//     AGENT_REGISTERED leaf attested. The two can differ two ways: an
+//     AGENT_REGISTERED leaf attested. For example, an
 //     optional record the operator never published was dropped from the
 //     activation attestation (see attestedDNSRecords) but is still
-//     computed here, and a server-cert renewal moves the TLSA value to
-//     the current fingerprint. Revoke does no DNS lookup, so there is no
+//     computed here. Revoke does no DNS lookup, so there is no
 //     observation to narrow against — tear-down guidance is the honest
 //     reading of this field on the revoke event, and a verifier should
 //     not diff it against the registration leaf as if it were a second

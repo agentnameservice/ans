@@ -48,7 +48,7 @@ func (s toggleByocStore) FindLatestValidByAgentID(
 // for the swallow bug: a transient (non-ErrNotFound) failure loading
 // the server cert during verify-dns must abort the transition, NOT
 // silently activate the agent and sign a terminal AGENT_REGISTERED
-// leaf with empty serverCerts[] / no TLSA. An append-only log can never
+// leaf with empty serverCerts[]. An append-only log can never
 // take back a wrong leaf, so a recoverable fault must never produce one.
 func TestVerifyDNS_TransientServerCertError_Aborts(t *testing.T) {
 	t.Parallel()
@@ -79,7 +79,7 @@ func TestVerifyDNS_TransientServerCertError_Aborts(t *testing.T) {
 	}
 	// The read path (GetByAgentID) must likewise surface the transient
 	// failure rather than returning a detail block with a silently
-	// dropped TLSA record.
+	// missing server certificate.
 	if _, err := svc.GetByAgentID(context.Background(), agentID); !errors.Is(err, errTransientByoc) {
 		t.Fatalf("GetByAgentID must propagate the transient store error, got %v", err)
 	}
@@ -432,18 +432,12 @@ func TestRenewal_AsyncIssuer_PendingThenCompletes(t *testing.T) {
 	if v2.Renewal.CompletedAt.IsZero() {
 		t.Fatal("renewal must be COMPLETED")
 	}
-	if v2.TLSARecord == nil || v2.TLSARecord.Type != domain.DNSRecordTLSA {
-		t.Fatalf("completed renewal must carry the new TLSA record, got %+v", v2.TLSARecord)
-	}
-
-	// The status GET surfaces the TLSA record too — it's what the
-	// WAIT next-step tells the operator to poll for.
 	got, err := svc.GetServerCertRenewal(context.Background(), agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.TLSARecord == nil {
-		t.Fatal("GetServerCertRenewal must carry the TLSA record once completed")
+	if got.Renewal.CompletedAt.IsZero() {
+		t.Fatal("renewal status must report completion")
 	}
 }
 
@@ -883,7 +877,7 @@ func TestRenewal_BornReadyOrder_RequiresOwnerProof(t *testing.T) {
 	mustErrCode(t, err, "ACME_CHALLENGE_MISSING")
 	svc = rebuildWithIssuer(fx, bornReadyIssuer{real: fx.serverCA}, dns.NewNoopVerifier(), nil)
 	res, err := svc.VerifyRenewalACME(context.Background(), agentID)
-	if err != nil || !res.Sync || res.TLSARecord == nil {
+	if err != nil || !res.Sync {
 		t.Fatalf("verified renewal must complete: result=%+v err=%v", res, err)
 	}
 }
@@ -953,12 +947,7 @@ func TestGetByAgentID_NoServerCertYet(t *testing.T) {
 	}
 }
 
-// TestGetServerCertRenewal_TransientServerCertError_Propagates pins the
-// renewal read path: once a renewal has completed, the detail lookup
-// surfaces the new leaf's TLSA record — a transient failure loading
-// that cert must propagate rather than silently omit the record the
-// WAIT next-step tells the operator to publish.
-func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) {
+func TestGetServerCertRenewal_CompletionIndependentOfCertificateLookup(t *testing.T) {
 	t.Parallel()
 	fx := newRegFixture(t)
 	fail := false
@@ -971,8 +960,6 @@ func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) 
 		WithAgentSealer(fx.sealer).WithSigner(fx.signer)
 
 	agentID := registerAndActivate(t, fx, svc)
-	// BYOC renewal completes synchronously, leaving a completed renewal
-	// whose detail surfaces the TLSA record.
 	leaf, chain := buildSelfSignedServerCert(t, fx.req.AnsName.FQDN())
 	if _, err := svc.SubmitServerCertRenewal(context.Background(), agentID, service.SubmitRenewalInput{
 		ServerCertificatePEM:      leaf,
@@ -985,8 +972,8 @@ func TestGetServerCertRenewal_TransientServerCertError_Propagates(t *testing.T) 
 	}
 
 	fail = true
-	if _, err := svc.GetServerCertRenewal(context.Background(), agentID); !errors.Is(err, errTransientByoc) {
-		t.Fatalf("GetServerCertRenewal must propagate the transient store error, got %v", err)
+	if status, err := svc.GetServerCertRenewal(context.Background(), agentID); err != nil || status.Renewal.CompletedAt.IsZero() {
+		t.Fatalf("renewal status unavailable: %v", err)
 	}
 }
 

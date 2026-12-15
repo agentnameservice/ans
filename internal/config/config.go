@@ -135,8 +135,8 @@ type CAServerACME struct {
 type DNS struct {
 	// Type selects the verifier adapter. "noop" accepts any DNS
 	// state; "lookup" queries a real nameserver via miekg/dns and
-	// validates TXT, TLSA, and HTTPS records, surfacing the DNSSEC
-	// AuthenticatedData bit on TLSA responses.
+	// validates TXT, SVCB, and HTTPS records, surfacing the DNSSEC
+	// AuthenticatedData bit on service bindings.
 	Type string `koanf:"type"` // "noop" | "lookup"
 
 	// Server is an optional "host:port" override for the nameserver

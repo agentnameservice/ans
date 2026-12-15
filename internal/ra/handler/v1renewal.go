@@ -132,7 +132,7 @@ func v1NextStepFor(agentID, status string) nextStep {
 		return nextStep{
 			Action:      "CONFIGURE_DNS",
 			Endpoint:    base,
-			Description: "Update TLSA record, then GET /certificates/server for new certificate",
+			Description: "GET /certificates/server to retrieve the new certificate",
 		}
 	case renewalStatusFailed, renewalStatusExpired:
 		return nextStep{
@@ -170,12 +170,11 @@ func mapV1RenewalStatus(agentID string, res *service.GetRenewalResult) renewalSt
 	r := res.Renewal
 	status := deriveRenewalStatus(r, time.Now())
 	resp := renewalStatusResponse{
-		RenewalType:   string(r.RenewalType),
-		Status:        status,
-		CsrID:         r.ServerCsrID,
-		TlsaDNSRecord: tlsaDTOFrom(res.TLSARecord),
-		ExpiresAt:     r.Validation.ExpiresAt.Format(time.RFC3339),
-		NextStep:      v1NextStepFor(agentID, status),
+		RenewalType: string(r.RenewalType),
+		Status:      status,
+		CsrID:       r.ServerCsrID,
+		ExpiresAt:   r.Validation.ExpiresAt.Format(time.RFC3339),
+		NextStep:    v1NextStepFor(agentID, status),
 	}
 	if status == renewalStatusPendingValidation {
 		resp.Challenges = buildRenewalChallenges(res.FQDN, r.Validation)
@@ -195,9 +194,8 @@ func mapV1RenewalVerification(agentID string, res *service.VerifyRenewalACMEResu
 		status = renewalStatusCompleted
 	}
 	return renewalVerificationResponse{
-		Status:        status,
-		CsrID:         r.ServerCsrID,
-		TlsaDNSRecord: tlsaDTOFrom(res.TLSARecord),
-		NextStep:      v1NextStepFor(agentID, status),
+		Status:   status,
+		CsrID:    r.ServerCsrID,
+		NextStep: v1NextStepFor(agentID, status),
 	}
 }

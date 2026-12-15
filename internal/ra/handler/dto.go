@@ -186,7 +186,7 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 		if reg.CertOrder.State == domain.OrderStateIssuing {
 			// Domain control proven; the issuer is still finalizing.
 			// No challenges (already answered), no production DNS
-			// records (the TLSA value needs the cert).
+			// records until issuance completes.
 			return &registrationPendingResponse{
 				AgentID: reg.AgentID,
 				Status:  registrationStatusPendingCerts,
@@ -203,8 +203,7 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 			}
 		}
 		// PENDING_VALIDATION carries no production DNS records — those
-		// only materialize after verify-acme issues the certs that the
-		// TLSA record fingerprints. The ACME challenge itself rides in
+		// are published after verification. The ACME challenge rides in
 		// challenges[] in its RFC8555 representation; surfacing it
 		// again here as a generic dnsRecord would imply the operator
 		// should publish production records too, which they can't
@@ -582,7 +581,7 @@ func dnsIncorrectFrom(mismatches []service.DNSMismatch) []incorrectRecordDTO {
 	var out []incorrectRecordDTO
 	for _, m := range mismatches {
 		// Incorrect = present but wrong: a plain value MISMATCH, or
-		// DNSSEC-authenticated tampering on a TLSA/SVCB/HTTPS record
+		// DNSSEC-authenticated tampering on a SVCB/HTTPS record
 		// (<RECORD_TYPE>_DNSSEC_MISMATCH, signed-zone tampering). All
 		// surface here as incorrect records — same DTO shape; missing
 		// records go to dnsMissingFrom.

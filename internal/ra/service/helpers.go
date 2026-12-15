@@ -80,25 +80,14 @@ func applyDiscoveryProfiles(reg *domain.AgentRegistration, req RegisterRequest) 
 	return nil
 }
 
-// loadServerCert returns the agent's latest valid server certificate,
-// or (nil, nil) when none is on file. A genuinely-absent cert
-// (ErrNotFound) is normal — CSR-path registrations may not have one
-// yet, and ComputeRequiredDNSRecords simply omits the TLSA record.
-//
-// Any OTHER store error is propagated. Callers fold this cert into
-// terminal, immutable artifacts — the TLSA record an operator
-// publishes, and the serverCerts[] of the signed AGENT_REGISTERED leaf
-// in the append-only log. Swallowing a transient store failure (busy
-// timeout, I/O) would silently drop the cert and emit a permanently
-// wrong attestation from a recoverable fault, so absence and failure
-// must never be conflated here.
+// loadServerCert returns nil when the order has no current server certificate.
 func (s *RegistrationService) loadServerCert(
 	ctx context.Context, agentID string,
 ) (*domain.ByocServerCertificate, error) {
 	cert, err := s.byoc.FindLatestValidByAgentID(ctx, agentID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil //nolint:nilnil // (nil, nil) signals "no server cert on file"; callers distinguish via the nil pointer and skip the TLSA record
+			return nil, nil //nolint:nilnil // (nil, nil) signals "no server cert on file"; callers distinguish via the nil pointer
 		}
 		return nil, err
 	}

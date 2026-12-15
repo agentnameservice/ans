@@ -308,7 +308,7 @@ func mapV1RegistrationResponse(resp *service.RegisterResponse, r *http.Request) 
 	// only issue after verify-acme proves domain control, so the only
 	// action the operator can take right now is publish the ACME
 	// challenge TXT and call verify-acme. Production DNS records
-	// (TRUST/BADGE/DISCOVERY/TLSA) only materialize on the verify-acme
+	// (BADGE/DISCOVERY) only materialize on the verify-acme
 	// 202 response, where they're paired with VERIFY_DNS as the next
 	// step. Mirrors the reference's PENDING_VALIDATION handling
 	// (RegistrationApiDelegateImpl emits CONFIGURE_DNS + CONFIGURE_HTTP
@@ -409,7 +409,7 @@ func mapV1AgentDetail(reg *domain.AgentRegistration, endpoints []domain.AgentEnd
 	}
 	// Stamp endpoints onto the aggregate so the buildV1RegistrationPending
 	// helper's call to svc.ComputeRequiredDNSRecords produces the
-	// full TRUST / BADGE / DISCOVERY / TLSA record set. The service
+	// full BADGE / DISCOVERY record set. The service
 	// layer returns endpoints as a sibling slice (they live in their
 	// own table); the pending block builder needs them on the
 	// aggregate to compute the record set correctly.
@@ -489,8 +489,7 @@ func buildV1RegistrationPending(reg *domain.AgentRegistration, r *http.Request, 
 			}
 		}
 		// PENDING_VALIDATION carries no production DNS records — those
-		// don't materialize until verify-acme issues the certs that the
-		// TLSA record fingerprints. The only record the operator needs
+		// are published after verification. The only record the operator needs
 		// at this stage is the ACME challenge TXT, which the
 		// `challenges[]` array already exposes in its proper RFC8555
 		// representation.

@@ -191,15 +191,9 @@ func (s *RegistrationService) SubmitServerCertRenewal(
 	return &SubmitRenewalResult{Renewal: renewal, CsrID: csrID, FQDN: reg.AnsName.FQDN()}, nil
 }
 
-// GetRenewalResult is returned from GetServerCertRenewal. FQDN lets
-// the handler render challenge record names; TLSARecord is the
-// DANE-EE record for the renewal's new certificate, set once the
-// renewal completed — it is the artifact the WAIT next-step tells the
-// operator to poll for.
 type GetRenewalResult struct {
-	Renewal    *domain.ServerCertificateRenewal
-	FQDN       string
-	TLSARecord *domain.ExpectedDNSRecord
+	Renewal *domain.ServerCertificateRenewal
+	FQDN    string
 }
 
 // GetServerCertRenewal returns the most-recent renewal for the agent
@@ -216,22 +210,7 @@ func (s *RegistrationService) GetServerCertRenewal(ctx context.Context, agentID 
 	if err != nil {
 		return nil, err
 	}
-	res := &GetRenewalResult{Renewal: r, FQDN: reg.AnsName.FQDN()}
-	// Completed renewals surface the TLSA record for the new leaf —
-	// the operator updates DNS with it to finish the rollover. A
-	// transient store error must propagate rather than silently drop
-	// the record the WAIT next-step tells the operator to poll for.
-	if !r.CompletedAt.IsZero() && r.FailureReason == "" {
-		cert, cerr := s.loadServerCert(ctx, agentID)
-		if cerr != nil {
-			return nil, cerr
-		}
-		if cert != nil {
-			rec := domain.TLSARecordForCert(res.FQDN, cert.Fingerprint)
-			res.TLSARecord = &rec
-		}
-	}
-	return res, nil
+	return &GetRenewalResult{Renewal: r, FQDN: reg.AnsName.FQDN()}, nil
 }
 
 // CancelServerCertRenewal cancels the most recent renewal for the
@@ -290,7 +269,7 @@ func (s *RegistrationService) rejectRenewalCSR(ctx context.Context, agentID stri
 }
 
 // VerifyRenewalACMEResult is returned to the handler so it can shape
-// the response (HTTP 200 vs 202, status string, tlsaDnsRecord).
+// the response (HTTP 200 vs 202, status string).
 type VerifyRenewalACMEResult struct {
 	Renewal *domain.ServerCertificateRenewal
 	// Sync is true when the renewal reached COMPLETED in this call —
@@ -299,10 +278,6 @@ type VerifyRenewalACMEResult struct {
 	// (ISSUING_CERTIFICATE); the operator re-POSTs verify-acme to
 	// drive the order to completion.
 	Sync bool
-	// TLSARecord is the DANE-EE record for the renewal's new leaf
-	// certificate; set when the renewal completed in this call so the
-	// operator can update DNS immediately.
-	TLSARecord *domain.ExpectedDNSRecord
 }
 
 // VerifyRenewalACME verifies that the operator published one of the
@@ -472,8 +447,7 @@ func (s *RegistrationService) finalizeCSRRenewal(
 	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, &signedCSR, evidence, schemaVersion, now); err != nil {
 		return nil, err
 	}
-	tlsa := domain.TLSARecordForCert(reg.AnsName.FQDN(), v.Fingerprint)
-	return &VerifyRenewalACMEResult{Renewal: r, Sync: true, TLSARecord: &tlsa}, nil
+	return &VerifyRenewalACMEResult{Renewal: r, Sync: true}, nil
 }
 
 func (s *RegistrationService) finalizeBYOCRenewal(
@@ -497,8 +471,7 @@ func (s *RegistrationService) finalizeBYOCRenewal(
 	if err := s.commitCertificateRenewal(ctx, reg, r, newCert, nil, evidence, schemaVersion, now); err != nil {
 		return nil, err
 	}
-	tlsa := domain.TLSARecordForCert(reg.FQDN(), v.Fingerprint)
-	return &VerifyRenewalACMEResult{Renewal: r, Sync: true, TLSARecord: &tlsa}, nil
+	return &VerifyRenewalACMEResult{Renewal: r, Sync: true}, nil
 }
 
 // commitCertificateRenewal stores the complete valid-certificate event in the

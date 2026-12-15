@@ -15,8 +15,7 @@ import (
 
 // DNSAIDProfile implements port.ProfileEmitter for the DNS-AID-aligned
 // SVCB shape (ANS_DNSAID). It emits one SVCB row per protocol endpoint at
-// the agent's bare FQDN, plus the ANS-family trust records (`_ans-badge`
-// TXT and TLSA) so the profile is self-contained when registered alone.
+// the agent's bare FQDN, plus the shared `_ans-badge` TXT record so the profile is self-contained when registered alone.
 //
 // Records always returns SVCB rows with Required=true. The service walker
 // post-processes the slice to flip Required=false on these rows when
@@ -119,9 +118,7 @@ func (DNSAIDProfile) ID() domain.DiscoveryProfile { return domain.DiscoveryProfi
 // needs an operator to publish.
 func (s DNSAIDProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
 	fqdn := reg.FQDN()
-	// Capacity: N SVCB rows + badge + up to N TLSA (one per distinct TLS
-	// port, see TLSARecord/Fix B).
-	records := make([]domain.ExpectedDNSRecord, 0, 2*len(reg.Endpoints)+1)
+	records := make([]domain.ExpectedDNSRecord, 0, len(reg.Endpoints)+1)
 	for _, ep := range reg.Endpoints {
 		alpn := protocolToDNSAIDValue(ep.Protocol)
 		port := svcbPortFor(ep.AgentURL)
@@ -156,7 +153,6 @@ func (s DNSAIDProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedD
 		})
 	}
 	records = append(records, BadgeRecord(reg, s.tlPublicBaseURL)...)
-	records = append(records, TLSARecord(reg)...)
 	return records
 }
 

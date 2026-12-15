@@ -2,18 +2,14 @@
 // adapters: DNSAIDProfile (the DNS-AID-aligned SVCB shape per RFC 9460
 // plus the `_ans-badge` TXT extension) and TXTProfile (the original `_ans`
 // TXT shape, supported indefinitely for operators with existing zone-edit
-// tooling). Both profiles share two family-level trust records — the
-// `_ans-badge` TXT and the server-cert TLSA — emitted by every ANS-family
-// profile and deduped at the service walker.
+// tooling). Both profiles share the _ans-badge TXT record.
 //
 // Helpers private to this package, by file: protocol.go holds the
 // protocol-token mappings (protocolToANSValue for the legacy `_ans` TXT
 // `p=`, protocolToDNSAIDValue for the DNSAID `alpn=`/`bap=`) and the
 // metadataUrl→well-known-suffix derivation; dnsaid.go holds svcbPortFor
 // (consumed by both the SVCB rows and tlsa.go's port collection) and the
-// capability-digest (key65401) conversion; tlsa.go and ansbadge.go hold
-// the family-level trust records (per-port TLSA, `_ans-badge` TXT) every
-// ANS-family profile emits.
+// capability-digest (key65401) conversion.
 package ans
 
 import (

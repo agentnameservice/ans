@@ -12,14 +12,6 @@ import (
 // `_ans.<fqdn>` plus an HTTPS RR at the bare FQDN (when at least one
 // endpoint is present), plus the ANS-family trust records.
 //
-// Behavior change vs. the pre-refactor domain function: the HTTPS RR
-// is now gated on `len(reg.Endpoints) > 0`. The pre-refactor code
-// emitted an HTTPS RR unconditionally inside the `if emitTXT` branch,
-// producing a degenerate `[HTTPS-RR-only]` record set when an
-// operator selected ANS_TXT with zero endpoints — a service binding
-// for a non-existent agent. The refactor folds this fix in; the PR
-// description calls it out.
-//
 // The HTTPS RR carries `1 . alpn=h2` — service binding for HTTP/2.
 // Required=false because operators on CNAME-fronted apex zones cannot
 // publish this record at the same name (CNAME at @ blocks HTTPS RR
@@ -72,7 +64,6 @@ func (s TXTProfile) Records(reg *domain.AgentRegistration) []domain.ExpectedDNSR
 		})
 	}
 	records = append(records, BadgeRecord(reg, s.tlPublicBaseURL)...)
-	records = append(records, TLSARecord(reg)...)
 	return records
 }
 
