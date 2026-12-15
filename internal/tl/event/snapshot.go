@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -15,8 +14,6 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 	v1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
-
-var fingerprintPattern = regexp.MustCompile(`^SHA256:[0-9a-f]{64}$`)
 
 // DecodeAgentEvent projects a signed event for comparison. Never serialize this
 // projection as a replacement for the original signed bytes.
@@ -174,7 +171,7 @@ func (ev *Event) validateV3Attestations(previous *Attestations) error {
 		}
 	}
 	for _, hash := range a.MetadataHashes {
-		if !fingerprintPattern.MatchString(hash) {
+		if !domain.ValidSHA256Digest(hash) {
 			return errors.New("invalid metadata digest")
 		}
 	}
@@ -211,7 +208,7 @@ func (a *Attestations) ManagedDNS() []DNSRecord {
 func checkRole(role []CertificateInfo, identity, v3 bool) error {
 	seen := make(map[string]bool, len(role))
 	for _, c := range role {
-		if !fingerprintPattern.MatchString(c.Fingerprint) || seen[c.Fingerprint] {
+		if !domain.ValidSHA256Digest(c.Fingerprint) || seen[c.Fingerprint] {
 			return errors.New("invalid or repeated certificate fingerprint")
 		}
 		seen[c.Fingerprint] = true

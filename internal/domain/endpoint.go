@@ -20,7 +20,10 @@ const (
 	maxMetadataURLLength = 2048
 )
 
-var metadataHashPattern = regexp.MustCompile(`^SHA256:[a-f0-9]{64}$`)
+var sha256DigestPattern = regexp.MustCompile(`^SHA256:[a-f0-9]{64}$`)
+
+// ValidSHA256Digest checks the ANS wire form for fingerprints and metadata hashes.
+func ValidSHA256Digest(value string) bool { return sha256DigestPattern.MatchString(value) }
 
 // AgentFunction represents a function provided by an agent endpoint.
 type AgentFunction struct {
@@ -108,7 +111,7 @@ func (e AgentEndpoint) Validate() error {
 				"metadataHash requires metadataUrl to be set",
 			)
 		}
-		if !metadataHashPattern.MatchString(e.MetadataHash) {
+		if !ValidSHA256Digest(e.MetadataHash) {
 			return NewValidationError(
 				"INVALID_ENDPOINT",
 				fmt.Sprintf("metadataHash must match SHA256:<64 hex chars>: %q", e.MetadataHash),
