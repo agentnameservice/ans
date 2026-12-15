@@ -34,6 +34,9 @@ import (
 // picks it up automatically. No explicit `*sql.Tx` parameter — that
 // would leak SQL details into the port.
 type OutboxEnqueuer interface {
+	RejectActivationAttempt(ctx context.Context, agentID string) error
+	NextCancelledActivation(ctx context.Context, now time.Time) (agentID, signature string, err error)
+	ResolveCancelledActivation(ctx context.Context, agentID string) (bool, error)
 	LatestAgentSnapshot(ctx context.Context, agentID string) (string, []byte, error)
 	// CancelPending fences undelivered modifications in the revocation transaction.
 	CancelPending(ctx context.Context, agentID string) error
@@ -593,6 +596,9 @@ func (s *RegistrationService) hostHeldByAnotherOwner(ctx context.Context, agentH
 // registration that has lost the host is rejected at every level, not only
 // at the final activation.
 func (s *RegistrationService) ensureHostNotTakenByOther(ctx context.Context, reg *domain.AgentRegistration) error {
+	if reg.CancelledForHost {
+		return errHostTaken(reg.FQDN())
+	}
 	held, err := s.hostHeldByAnotherOwner(ctx, reg.FQDN(), reg.OwnerID, reg.AgentID)
 	if err != nil {
 		return err
@@ -603,121 +609,68 @@ func (s *RegistrationService) ensureHostNotTakenByOther(ctx context.Context, reg
 	return nil
 }
 
-// revokeConflictLoserCertsAtCA performs the CA-side identity-certificate
-// revocation for the registrations activation is about to conflict-cancel
-// (still-pending, other-owner rows on the winner's host). It runs BEFORE
-// the activation transaction, exactly like cancelPending's ordering: CA
-// revocation is an external side effect that cannot roll back, and the
-// port contract makes it idempotent, so a crash between here and the
-// commit heals on retry. The authoritative loser set is re-read inside
-// the transaction; a loser that appears only in the tiny window between
-// this read and the commit keeps its certs until Revoke's self-healing
-// sweep, which repairs exactly that state.
-func (s *RegistrationService) revokeConflictLoserCertsAtCA(ctx context.Context, agentHost, winnerOwnerID string) error {
-	regs, err := s.agents.FindAllByAgentHost(ctx, agentHost)
+// The log call runs without a database lock. A cancellation that wins the
+// race must stay terminal and publish a revocation for this confirmed seal.
+func (s *RegistrationService) commitActivation(tx context.Context, reg *domain.AgentRegistration, sealed *sealedActivation) error {
+	current, err := s.agents.FindByAgentID(tx, reg.AgentID)
 	if err != nil {
 		return err
 	}
-	for _, r := range regs {
-		if r.OwnerID == winnerOwnerID || !r.Status.IsPending() {
-			continue
-		}
-		certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, r.AgentID)
-		if err != nil {
-			return err
-		}
-		if err := s.revokeIdentityCertsAtCA(ctx, certs, domain.RevocationCessationOfOperation); err != nil {
-			return err
-		}
+	switch current.Status {
+	case domain.StatusActive:
+		return nil
+	case domain.StatusRevoked:
+		*reg = *current
+		return s.revokeCancelledActivation(tx, current)
+	case domain.StatusPendingDNS:
+	default:
+		return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration is no longer pending activation")
 	}
-	return nil
-}
-
-// commitActivation is the transactional commit phase of verify-dns,
-// entered only after the AGENT_REGISTERED leaf is sealed. Under the
-// store's single writer it is the authoritative exclusivity decision —
-// the pre-seal ensureHostNotTakenByOther check is a cheap fast-fail, but
-// a rival can commit during the seal round trip, so everything is
-// re-decided here on in-tx reads:
-//
-//   - Own-row guard: the registration must still be PENDING_DNS. If a
-//     rival's activation conflict-cancelled it mid-seal, saving the stale
-//     in-memory ACTIVE aggregate would silently resurrect a REVOKED row —
-//     abort with AGENT_HOST_TAKEN instead.
-//   - Rival guard: any other owner's row now holding the host
-//     (ACTIVE/DEPRECATED) means this activation lost the race — abort
-//     with AGENT_HOST_TAKEN. Without this, both racers would commit
-//     ACTIVE and every later call would 409 each owner against the
-//     other: the host wedged for both with no API path out.
-//   - Losers: every still-pending other-owner registration is
-//     conflict-cancelled (no TL event, ANS-1 §4.4 — never sealed) and its
-//     VALID identity certificates are flipped REVOKED alongside (the CA
-//     side already ran pre-tx; see revokeConflictLoserCertsAtCA).
-//
-// An aborted loser has already sealed its own AGENT_REGISTERED leaf;
-// that orphan is the same benign residue the seal/commit crash window
-// accepts — the agent it names never reports ACTIVE, and read-side
-// status keys on the store row.
-func (s *RegistrationService) commitActivation(txCtx context.Context, reg *domain.AgentRegistration, sealed *sealedActivation) error {
-	current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
+	rows, err := s.agents.FindAllByAgentHost(tx, reg.FQDN())
 	if err != nil {
 		return err
 	}
-	if current.Status != domain.StatusPendingDNS {
-		return errHostTaken(reg.FQDN())
+	for _, rival := range rows {
+		if rival.OwnerID != reg.OwnerID && rival.Status.IsActivated() {
+			if err := s.cancelHostConflict(tx, current); err != nil {
+				return err
+			}
+			*reg = *current
+			return s.revokeCancelledActivation(tx, current)
+		}
 	}
-
-	rows, err := s.agents.FindAllByAgentHost(txCtx, reg.FQDN())
-	if err != nil {
-		return err
-	}
-	for _, r := range rows {
-		if r.AgentID == reg.AgentID || r.OwnerID == reg.OwnerID {
-			continue
-		}
-		if r.Status.IsActivated() {
-			return errHostTaken(reg.FQDN())
-		}
-		if !r.Status.IsPending() {
-			continue
-		}
-		if err := r.CancelForHostConflict(); err != nil {
-			return err
-		}
-		if err := s.agents.Save(txCtx, r); err != nil {
-			return err
-		}
-		certs, err := s.certs.FindIdentityCertificatesByAgent(txCtx, r.AgentID)
-		if err != nil {
-			return err
-		}
-		for _, c := range certs {
-			if c.Status == domain.CertStatusValid {
-				revoked := c.Revoke()
-				if err := s.certs.UpdateCertificateStatus(txCtx, &revoked); err != nil {
-					return err
-				}
+	for _, rival := range rows {
+		if rival.OwnerID != reg.OwnerID && rival.Status.IsPending() {
+			if err := s.cancelHostConflict(tx, rival); err != nil {
+				return err
 			}
 		}
-		// A state transition on ANOTHER owner's resource — the first
-		// thing support needs when that owner asks why their pending
-		// registration turned REVOKED.
-		s.logger.Info().
-			Str("loserAgentId", r.AgentID).
-			Str("winnerAgentId", reg.AgentID).
-			Str("fqdn", reg.FQDN()).
-			Msg("pending registration conflict-cancelled by rival activation")
 	}
+	if err := s.agents.Save(tx, reg); err != nil {
+		return err
+	}
+	_, err = s.outbox.RecordSealed(tx, string(event.TypeAgentRegistered), reg.AgentID,
+		sealed.SchemaVersion, sealed.Payload, sealed.LogID)
+	return err
+}
 
-	if err := s.agents.Save(txCtx, reg); err != nil {
+func (s *RegistrationService) cancelHostConflict(tx context.Context, reg *domain.AgentRegistration) error {
+	if err := reg.CancelForHostConflict(); err != nil {
 		return err
 	}
-	if _, err := s.outbox.RecordSealed(txCtx,
-		string(event.TypeAgentRegistered), reg.AgentID,
-		sealed.SchemaVersion, sealed.Payload, sealed.LogID); err != nil {
+	if err := s.agents.Save(tx, reg); err != nil {
 		return err
 	}
-	return nil
+	certs, err := s.certs.FindIdentityCertificatesByAgent(tx, reg.AgentID)
+	if err != nil {
+		return err
+	}
+	// Only the winner may retire rival credentials. The local issuer records
+	// revocations in memory, so this does not perform network I/O under lock.
+	if err := s.revokeIdentityCertsAtCA(tx, certs, domain.RevocationCessationOfOperation); err != nil {
+		return err
+	}
+	return s.retireIdentities(tx, certs)
 }
 
 // errHostTaken is the 409 returned when an FQDN is held by another owner.
@@ -783,10 +736,11 @@ func (s *RegistrationService) sealActivationEvent(
 		if err != nil {
 			return nil, err
 		}
-		schemaVer, payload, err = s.outbox.PrepareActivationSeal(ctx, reg.AgentID, event.SchemaVersionV3, candidate)
-		if err != nil {
-			return nil, fmt.Errorf("persist activation evidence: %w", err)
-		}
+		schemaVer, payload = event.SchemaVersionV3, candidate
+	}
+	schemaVer, payload, err = s.outbox.PrepareActivationSeal(ctx, reg.AgentID, schemaVer, payload)
+	if err != nil {
+		return nil, fmt.Errorf("persist activation evidence: %w", err)
 	}
 	var persisted OutboxPayload
 	if err := json.Unmarshal(payload, &persisted); err != nil {
@@ -802,6 +756,11 @@ func (s *RegistrationService) sealActivationEvent(
 	sealStart := s.clock()
 	logID, err := s.agentSealer.SealAgentEvent(sealCtx, schemaVer, innerCanonical, producerSig)
 	if err != nil {
+		if errors.Is(err, domain.ErrActivationRejected) {
+			if rejectErr := s.outbox.RejectActivationAttempt(ctx, reg.AgentID); rejectErr != nil {
+				return nil, errors.Join(err, rejectErr)
+			}
+		}
 		// Transient (TL didn't confirm; activation retryable, nothing
 		// consumed) is an expected detour under a TL incident → WARN.
 		// Anything else means the RA produced an event the TL refuses —
@@ -820,7 +779,7 @@ func (s *RegistrationService) sealActivationEvent(
 		return nil, err
 	}
 	// Logged BEFORE the commit: if the commit then fails, this line is
-	// what ties the orphaned AGENT_REGISTERED leaf back to this RA.
+	// what ties the confirmed AGENT_REGISTERED leaf back to this RA.
 	s.logger.Info().
 		Str("agentId", reg.AgentID).
 		Str("fqdn", reg.FQDN()).

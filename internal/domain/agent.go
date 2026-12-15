@@ -49,7 +49,9 @@ type AgentRegistration struct {
 	AnsName AnsName `json:"ansName"`
 
 	// Status is the current lifecycle state.
-	Status RegistrationStatus `json:"status"`
+	Status             RegistrationStatus `json:"status"`
+	CancelledForHost   bool               `json:"-"`
+	CancellationReason RevocationReason   `json:"-"`
 
 	// Details holds display name, description, and timestamps.
 	Details RegistrationDetails `json:"details"`
@@ -301,14 +303,8 @@ func (r *AgentRegistration) Cancel(now time.Time) error {
 	return nil
 }
 
-// CancelForHostConflict cancels a still-pending registration because a
-// different owner won exclusive control of the FQDN (one-host-one-owner).
-// Unlike Cancel, it raises no event: a pre-activation registration was
-// never sealed in the Transparency Log, so its cancellation carries no TL
-// event (ANS-1 §4.4). Only PENDING registrations are cancellable; any
-// non-pending status (including an already-cancelled one) returns
-// CANNOT_CANCEL. The sole caller (cancelConflictingPendings) pre-filters
-// on IsPending(), so it never invokes this twice on the same row.
+// CancelForHostConflict remembers why future verification attempts must fail,
+// even after the winning registration has itself been revoked.
 func (r *AgentRegistration) CancelForHostConflict() error {
 	if !r.Status.IsPending() {
 		return NewInvalidStateError(
@@ -317,6 +313,8 @@ func (r *AgentRegistration) CancelForHostConflict() error {
 		)
 	}
 	r.Status = StatusRevoked
+	r.CancelledForHost = true
+	r.CancellationReason = RevocationCessationOfOperation
 	return nil
 }
 

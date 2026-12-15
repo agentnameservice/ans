@@ -33,6 +33,8 @@ func NewAgentStore(db *DB) *AgentStore { return &AgentStore{db: db} }
 // generations — its semantic (challenge-window expiry) is unchanged,
 // so it stores the order expiry.
 type agentRow struct {
+	CancelledForHost         bool           `db:"cancelled_for_host"`
+	CancellationReason       string         `db:"cancellation_reason"`
 	NameReleased             bool           `db:"name_released"`
 	ID                       int64          `db:"id"`
 	AgentID                  string         `db:"agent_id"`
@@ -64,11 +66,13 @@ func (r agentRow) toDomain() (*domain.AgentRegistration, error) {
 	}
 
 	reg := &domain.AgentRegistration{
-		ID:      r.ID,
-		AgentID: r.AgentID,
-		OwnerID: r.OwnerID,
-		AnsName: ansName,
-		Status:  domain.RegistrationStatus(r.Status),
+		ID:                 r.ID,
+		AgentID:            r.AgentID,
+		OwnerID:            r.OwnerID,
+		AnsName:            ansName,
+		Status:             domain.RegistrationStatus(r.Status),
+		CancelledForHost:   r.CancelledForHost,
+		CancellationReason: domain.RevocationReason(r.CancellationReason),
 		Details: domain.RegistrationDetails{
 			RegistrationTimestamp: msToTime(r.RegistrationTimestampMs),
 			DisplayName:           r.DisplayName,
@@ -267,6 +271,8 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
 	const q = `
         UPDATE agent_registrations SET
             status = ?,
+            cancelled_for_host = ?,
+            cancellation_reason = ?,
             display_name = ?,
             description = ?,
             last_renewal_timestamp_ms = ?,
@@ -282,6 +288,7 @@ func (s *AgentStore) Save(ctx context.Context, agent *domain.AgentRegistration) 
           AND (status != 'DEPRECATED' OR ? IN ('DEPRECATED', 'REVOKED'))`
 	res, err := s.db.extx(ctx).ExecContext(ctx, q,
 		string(agent.Status),
+		agent.CancelledForHost, string(agent.CancellationReason),
 		agent.Details.DisplayName,
 		agent.Details.Description,
 		nullableMs(agent.Details.LastRenewalTimestamp),

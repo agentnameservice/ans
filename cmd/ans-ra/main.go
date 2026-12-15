@@ -229,7 +229,7 @@ func run(cfgPath string) error {
 	// outbox. A disabled TL client leaves the sealer nil and both lanes
 	// fail closed with TL_UNAVAILABLE — there is no "seal later" mode for
 	// an ACTIVE transition. (Revocation still rides the async outbox; the
-	// worker below holds its own client.)
+	// worker shares the thread-safe client.)
 	//
 	// The sealer is kept as a concrete *tlclient.Client and only assigned
 	// into the interfaces when non-nil, so the services' `sealer == nil`
@@ -429,8 +429,10 @@ func run(cfgPath string) error {
 	// the worker as a separate process).
 	var workerCancel context.CancelFunc
 	if !cfg.TLClient.Disabled {
-		tlc := tlclient.New(cfg.TLClient.BaseURL, cfg.TLClient.APIKey, cfg.TLClient.Timeout)
-		worker := raoutbox.NewWorker(outbox, tlc, logger, raoutbox.Options{
+		worker := raoutbox.NewWorker(outbox, tlSealer, logger, raoutbox.Options{
+			ReconcileActivation: func(ctx context.Context) error {
+				return regSvc.ReconcileCancelledActivation(ctx, tlSealer.ConfirmActivation)
+			},
 			BatchSize:    cfg.TLClient.BatchSize,
 			PollInterval: cfg.TLClient.PollInterval,
 			MaxBackoff:   cfg.TLClient.MaxBackoff,

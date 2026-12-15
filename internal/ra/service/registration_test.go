@@ -455,3 +455,11 @@ func (failingOutbox) CancelPending(context.Context, string) error { return nil }
 func (failingOutbox) LatestAgentSnapshot(context.Context, string) (string, []byte, error) {
 	return "", nil, errors.New("outbox unavailable")
 }
+
+func (failingOutbox) RejectActivationAttempt(context.Context, string) error { return nil }
+func (failingOutbox) NextCancelledActivation(context.Context, time.Time) (string, string, error) {
+	return "", "", nil
+}
+func (failingOutbox) ResolveCancelledActivation(context.Context, string) (bool, error) {
+	return false, nil
+}

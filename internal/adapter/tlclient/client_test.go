@@ -234,7 +234,7 @@ func TestAppend_URLRoutingBySchemaVersion(t *testing.T) {
 		gotPath = r.URL.Path
 		mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"leafIndex":0,"leafHashHex":"a","duplicate":false,"treeSize":1}`))
+		_, _ = w.Write([]byte(`{"logId":"test-log","leafIndex":0,"leafHashHex":"a","duplicate":false,"treeSize":1}`))
 	}))
 	defer srv.Close()
 	c := tlclient.New(srv.URL, "k", time.Second)

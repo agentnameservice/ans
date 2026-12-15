@@ -38,6 +38,8 @@ import (
 
 // Options configures the Worker.
 type Options struct {
+	// ReconcileActivation checks one pending cancellation after normal delivery.
+	ReconcileActivation func(context.Context) error
 	// BatchSize is how many rows each tick claims. Default 10.
 	BatchSize int
 	// PollInterval is how often the worker polls. Default 2s.
@@ -65,7 +67,7 @@ type Worker struct {
 // httptest integration tests in the tlclient package).
 //
 // The schemaVersion argument is the value stored on the outbox row
-// ("V1" or "V2"); the client uses it to pick the matching TL ingest
+// ("V1", "V2" or "V3"); the client uses it to pick the matching TL ingest
 // URL.
 type Sender interface {
 	Append(ctx context.Context, schemaVersion string, body []byte, producerSig string) (*tlclient.AppendResult, error)
@@ -141,6 +143,11 @@ func (w *Worker) tick(ctx context.Context) {
 			continue
 		}
 		w.process(ctx, ev)
+	}
+	if w.opts.ReconcileActivation != nil && ctx.Err() == nil {
+		if err := w.opts.ReconcileActivation(ctx); err != nil {
+			w.logger.Error().Err(err).Msg("reconcile cancelled activation")
+		}
 	}
 	backlog, err := w.store.Backlog(ctx)
 	if err != nil {

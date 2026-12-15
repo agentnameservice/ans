@@ -872,35 +872,17 @@ func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string) (*V
 		return nil, err
 	}
 
-	// Sealed: CA-side revocation for the losers this activation is about
-	// to conflict-cancel runs FIRST and outside the transaction (an
-	// external, idempotent side effect that cannot roll back — the same
-	// ordering cancelPending uses). The store flips happen in-tx below.
-	if err := s.revokeConflictLoserCertsAtCA(ctx, reg.FQDN(), reg.OwnerID); err != nil {
-		return nil, err
-	}
-
-	// Commit phase (commitActivation): under the store's single writer
-	// this is the authoritative exclusivity decision — it re-reads this
-	// row and the host's rows in-tx, aborts with AGENT_HOST_TAKEN if a
-	// rival activated (or conflict-cancelled us) during the seal round
-	// trip, conflict-cancels losing pendings (flipping their VALID
-	// identity certs), and commits ACTIVE together with the sealed
-	// event's pre-delivered outbox row. That row is what surfaces the
-	// activation on the agent-events feed — the ARD Finder's ingest
-	// source, a read model over DELIVERED outbox rows — so "agent is
-	// ACTIVE" and "activation is feed-visible" are the same fact; the
-	// worker never touches it (Claim skips sent rows).
-	//
-	// The durable activation payload is prepared before submission. A retry
-	// after an uncertain seal or failed local commit replays its exact bytes
-	// and signature, even if current DNS observations have since changed.
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
 		return s.commitActivation(txCtx, reg, sealed)
 	}); err != nil {
 		return nil, err
 	}
-
+	if reg.CancelledForHost {
+		return nil, errHostTaken(reg.FQDN())
+	}
+	if reg.Status == domain.StatusRevoked {
+		return nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "registration was cancelled during activation")
+	}
 	return &VerifyDNSResult{Registration: reg, Now: now}, nil
 }
 
@@ -1070,174 +1052,105 @@ type RevokeResult struct {
 	DNSRecordsToRemove []domain.ExpectedDNSRecord
 }
 
-// Revoke terminates a registration through the single revoke route,
-// per the spec's contract:
-//
-//   - ACTIVE / DEPRECATED agents are revoked: lifecycle → REVOKED,
-//     every valid identity certificate revoked at the issuing CA and
-//     flipped in the store, and an AGENT_REVOKED event emitted.
-//   - PENDING registrations in the PENDING_CERTS phase (order
-//     issuing/failed) or PENDING_DNS are cancelled: same certificate
-//     cleanup, but NO TL emit — under the terminal-only event model
-//     no leaf was ever written for an agent that never reached
-//     ACTIVE, so there is nothing in the log to terminate.
-//   - PENDING_VALIDATION registrations still awaiting their challenge
-//     are neither: they auto-expire when the challenge window lapses
-//     (the agent-expiry sweeper) — matching the spec's "not
-//     cancellable and will auto-expire".
-//
-// The domain aggregate's Revoke/Cancel split enforces the state
-// rules; this method routes to whichever applies.
+// Revoke and cancellation share the same transaction. If activation finishes
+// during the CA call, the committed registration needs a public revocation.
 func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in RevokeInput) (*RevokeResult, error) {
 	now := s.clock()
-
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
-
-	// Load endpoints before we compute DNS records. The agent
-	// aggregate stores endpoints in a separate repository, and
-	// without them `ComputeRequiredDNSRecords` returns nothing.
-	// Both lanes need this populated for revoke attestations and
-	// for the response's `dnsRecordsToRemove` array — including
-	// the idempotent already-revoked early return below, which
-	// otherwise reported an empty list to the second caller.
-	if len(reg.Endpoints) == 0 {
-		if eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID); err == nil && eps != nil {
-			reg.Endpoints = eps.Endpoints
-		}
-	}
-	s.hydrateServerCert(ctx, reg)
-
-	// Idempotent: already revoked → return current state without
-	// re-emitting the event.
-	//
-	// Note on `RevokedAt` semantics: the registration aggregate has
-	// no persisted revocation timestamp (the canonical record of
-	// "when did this happen" lives in the audit-event log, not the
-	// agent row). The RevokedAt returned here therefore reflects
-	// the **most recent observation** — i.e. the wall-clock time
-	// of the latest revoke API call — not the original transition.
-	// Callers that need the original event timestamp should query
-	// the TL for the agent's AGENT_REVOKED leaf, where the JCS-
-	// canonical `eventTime` is replayed byte-for-byte from the
-	// outbox per the project's outbox-replay invariant.
 	if reg.Status == domain.StatusRevoked {
-		// Self-healing sweep: a REVOKED registration must hold no VALID
-		// identity certificate. Conflict-cancellation flips certs in the
-		// same transaction, but a loser that slipped into the window
-		// between the winner's pre-tx CA revocation and its commit — or
-		// any row from before that flip existed — would otherwise keep a
-		// live credential forever, with this early return blocking every
-		// API path to fix it. Sweeping here makes the idempotent call
-		// the repair path. CESSATION_OF_OPERATION is the canonical
-		// reason for a registration that ceased pre-activation; the
-		// caller's reason is not used, so the sweep stays deterministic.
-		if err := s.sweepRevokedAgentCerts(ctx, reg.AgentID); err != nil {
-			return nil, err
-		}
-		return &RevokeResult{
-			Registration:       reg,
-			RevokedAt:          now,
-			DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg),
-		}, nil
+		err = s.sweepRevokedAgentCerts(ctx, agentID)
+	} else {
+		reg, err = s.revokeRegistration(ctx, reg, in.Reason, now)
 	}
-
-	// Pending registrations route to the cancel path: same
-	// certificate cleanup as a revoke, no TL emit. The domain
-	// aggregate enforces which pending states are cancellable.
-	if reg.Status.IsPending() {
-		return s.cancelPending(ctx, reg, in, now)
-	}
-
-	// Domain aggregate validates the reason + state transition.
-	// Done in-memory before opening the tx so a precondition failure
-	// (ErrInvalidState) doesn't open and immediately roll back a tx.
-	if err := reg.Revoke(in.Reason, now); err != nil {
-		// Active-or-deprecated precondition not met: surface as
-		// 409 via the mapper (ErrInvalidState).
-		if errors.Is(err, domain.ErrInvalidState) {
-			return nil, err
-		}
-		return nil, err
-	}
-
-	// (Server cert already hydrated above — the AGENT_REVOKED event's
-	// `expiresAt` needs its notAfter alongside the identity certs'.)
-
-	// Read every identity cert before the tx. Pre-revoke status is
-	// what the AGENT_REVOKED event captures; the in-tx update flips
-	// each currently-valid one to REVOKED.
-	certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, reg.AgentID)
 	if err != nil {
 		return nil, err
 	}
+	if eps, err := s.endpoints.FindByAgentID(ctx, agentID); err == nil && eps != nil {
+		reg.Endpoints = eps.Endpoints
+	}
+	s.hydrateServerCert(ctx, reg)
+	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg)}, nil
+}
 
-	// Revoke at the issuing CA before our own transaction so private
-	// CRL/OCSP distribution reflects the revocation — flipping only
-	// our database row would leave the certificate valid on the
-	// trust plane. External side effects can't roll back with the
-	// tx; the port's idempotency contract means a crash between CA
-	// revocation and the commit is healed by retrying the call.
-	if err := s.revokeIdentityCertsAtCA(ctx, certs, in.Reason); err != nil {
+func (s *RegistrationService) revokeRegistration(ctx context.Context, reg *domain.AgentRegistration, reason domain.RevocationReason, now time.Time) (*domain.AgentRegistration, error) {
+	agentID := reg.AgentID
+	if err := terminateRegistration(reg, reason, now); err != nil {
 		return nil, err
 	}
-
-	// Persist atomically: agent state, every cert revocation, and
-	// the AGENT_REVOKED outbox row commit together. Pre-tx, agent
-	// could be REVOKED while certs were still VALID and the outbox
-	// row never landed — leaving the TL with no record of the
-	// revocation.
-	//
-	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
-		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
+	certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	// CA requests are idempotent and must not hold the database write lock.
+	if err := s.revokeIdentityCertsAtCA(ctx, certs, reason); err != nil {
+		return nil, err
+	}
+	if err := s.uow.Run(ctx, func(tx context.Context) error {
+		current, err := s.agents.FindByAgentID(tx, agentID)
 		if err != nil {
 			return err
-		}
-		if current.Status == domain.StatusRevoked {
-			reg = current
-			return nil
-		}
-		current.Endpoints = reg.Endpoints
-		current.ServerCert = reg.ServerCert
-		if err := current.Revoke(in.Reason, now); err != nil {
-			return err
-		}
-		latestCerts, err := s.certs.FindIdentityCertificatesByAgent(txCtx, reg.AgentID)
-		if err != nil {
-			return err
-		}
-		// Every valid certificate must have reached the CA revocation step.
-		// A concurrent rotation commits before this transaction or is rejected
-		// after it. Retry the revoke if it committed while the CA was called.
-		if !revocationCertsCovered(certs, latestCerts) {
-			return domain.NewConflictError("CERTIFICATES_CHANGED", "identity certificates changed during revocation; retry the revocation")
 		}
 		reg = current
-		certs = latestCerts
-		if err := s.cancelAgentModifications(txCtx, reg.AgentID, now); err != nil {
+		if current.Status == domain.StatusRevoked {
+			return nil
+		}
+		activated := current.Status.IsActivated()
+		if err := terminateRegistration(current, reason, now); err != nil {
 			return err
 		}
-		if err := s.agents.Save(txCtx, reg); err != nil {
+		latest, err := s.certs.FindIdentityCertificatesByAgent(tx, agentID)
+		if err != nil {
 			return err
 		}
-		for _, c := range certs {
-			if c.Status == domain.CertStatusValid {
-				revoked := c.Revoke()
-				if err := s.certs.UpdateCertificateStatus(txCtx, &revoked); err != nil {
-					return err
-				}
-			}
+		if !revocationCertsCovered(certs, latest) {
+			return domain.NewConflictError("CERTIFICATES_CHANGED", "identity certificates changed during revocation; retry the revocation")
 		}
-		return s.enqueueRevocation(txCtx, reg, in.Reason, now)
+		if err := s.cancelAgentModifications(tx, agentID, now); err != nil {
+			return err
+		}
+		if err := s.agents.Save(tx, current); err != nil {
+			return err
+		}
+		if err := s.retireIdentities(tx, latest); err != nil {
+			return err
+		}
+		if activated {
+			return s.enqueueRevocation(tx, current, reason, now)
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
+	return reg, nil
+}
 
-	s.logger.Info().Str("agentId", reg.AgentID).Str("schemaVersion", event.SchemaVersionV3).
-		Msg("revocation and pending-work cancellation committed; TL publication queued")
-	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg)}, nil
+func terminateRegistration(reg *domain.AgentRegistration, reason domain.RevocationReason, now time.Time) error {
+	if !reg.Status.IsPending() {
+		return reg.Revoke(reason, now)
+	}
+	if !reason.IsValid() {
+		return domain.NewValidationError("INVALID_REVOCATION_REASON", fmt.Sprintf("invalid reason: %q", reason))
+	}
+	if err := reg.Cancel(now); err != nil {
+		return err
+	}
+	reg.CancellationReason = reason
+	return nil
+}
+
+func (s *RegistrationService) retireIdentities(ctx context.Context, certs []*domain.StoredCertificate) error {
+	for _, c := range certs {
+		if c.Status == domain.CertStatusValid || c.Status == domain.CertStatusPending {
+			revoked := c.Revoke()
+			if err := s.certs.UpdateCertificateStatus(ctx, &revoked); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Revocation must remain possible without proof or a usable certificate snapshot.
@@ -1246,59 +1159,6 @@ func (s *RegistrationService) enqueueRevocation(ctx context.Context, reg *domain
 	inner.RevokedAt = inner.Timestamp
 	inner.RevocationReasonCode = string(reason)
 	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
-}
-
-// cancelPending terminates a pending registration through the revoke
-// route: the aggregate's Cancel transition (which enforces the
-// spec's eligibility rule), CA-side revocation of any
-// already-issued identity certificates, and the store flips —
-// committed atomically. Deliberately NO TL emit: under the
-// terminal-only event model no leaf was ever written for an agent
-// that never reached ACTIVE, so there is nothing in the log to
-// terminate; emitting AGENT_REVOKED for an agent the log has never
-// seen would strand verifiers on an unresolvable reference.
-func (s *RegistrationService) cancelPending(
-	ctx context.Context, reg *domain.AgentRegistration,
-	in RevokeInput, now time.Time,
-) (*RevokeResult, error) {
-	if !in.Reason.IsValid() {
-		return nil, domain.NewValidationError(
-			"INVALID_REVOCATION_REASON", fmt.Sprintf("invalid reason: %q", in.Reason))
-	}
-	if err := reg.Cancel(now); err != nil {
-		return nil, err
-	}
-
-	certs, err := s.certs.FindIdentityCertificatesByAgent(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.revokeIdentityCertsAtCA(ctx, certs, in.Reason); err != nil {
-		return nil, err
-	}
-
-	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
-		if err := s.agents.Save(txCtx, reg); err != nil {
-			return err
-		}
-		for _, c := range certs {
-			if c.Status == domain.CertStatusValid {
-				revoked := c.Revoke()
-				if err := s.certs.UpdateCertificateStatus(txCtx, &revoked); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
-	return &RevokeResult{
-		Registration:       reg,
-		RevokedAt:          now,
-		DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg),
-	}, nil
 }
 
 // Revocation can still identify a certificate after expiry.
@@ -1336,15 +1196,7 @@ func (s *RegistrationService) sweepRevokedAgentCerts(ctx context.Context, agentI
 		return err
 	}
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
-		for _, c := range certs {
-			if c.Status == domain.CertStatusValid {
-				revoked := c.Revoke()
-				if err := s.certs.UpdateCertificateStatus(txCtx, &revoked); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return s.retireIdentities(txCtx, certs)
 	}); err != nil {
 		return err
 	}

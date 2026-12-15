@@ -2,11 +2,8 @@
 // events to the Transparency Log. It's the client half of the
 // outbox-delivery path; the TL's ingest handlers are the server half.
 //
-// The TL exposes two ingest lanes with identical wire contracts but
-// different envelope schemas:
-//
-//   - `POST /v1/internal/agents/event` — V1 schema (reference parity)
-//   - `POST /v2/internal/agents/event` — V2 schema (ans extension)
+// The RA signs new agent events in V3 and replays V1 and V2 events on
+// their original routes. Identity events use a separate endpoint.
 //
 // The worker (internal/ra/outbox) calls Append once per claimed
 // outbox row, passing the row's recorded `schemaVersion`; this
@@ -34,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -62,7 +60,7 @@ type AppendResult struct {
 // lane means the TL will reject the body with a 422 that looks like
 // a signature failure — very hard to debug.
 //
-// "IDENTITY" is the third lane: the IDENTITY_* event family, keyed
+// "IDENTITY" selects the IDENTITY_* event family, keyed
 // by identityId, riding the same producer-signature discipline into
 // the same Merkle tree via its own ingest route.
 func ingestPathForVersion(schemaVersion string) (string, error) {
@@ -109,7 +107,7 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 // ingest lane for the named schema version, with the producer's
 // detached-JWS signature in the X-Signature header.
 //
-// schemaVersion must be "V1" or "V2" — it selects the URL path
+// schemaVersion selects the URL path
 // (`/v1/internal/agents/event` vs `/v2/internal/agents/event`).
 //
 // The caller is responsible for the outbox-replay invariant: `body`
@@ -156,8 +154,8 @@ func (c *Client) Append(ctx context.Context, schemaVersion string, body []byte, 
 		// the TL already saw. In either case the event is durable
 		// in the log and we can mark the outbox row sent.
 		var out AppendResult
-		if err := json.Unmarshal(rawBody, &out); err != nil {
-			return nil, fmt.Errorf("tlclient: parse %d response: %w", resp.StatusCode, err)
+		if err := json.Unmarshal(rawBody, &out); err != nil || out.LogID == "" {
+			return nil, &TransientError{Status: resp.StatusCode, Message: "invalid TL acknowledgement", Cause: err}
 		}
 		return &out, nil
 
@@ -324,7 +322,53 @@ func (c *Client) SealAgentEvent(ctx context.Context, schemaVersion string, inner
 		return "", domain.NewUnavailableError("TL_UNAVAILABLE",
 			"the transparency log did not confirm the seal; activation is retryable and nothing was consumed")
 	default:
+		var rejection *PermanentError
+		if errors.As(err, &rejection) && (rejection.Status == http.StatusBadRequest || rejection.Status == http.StatusUnprocessableEntity) {
+			err = errors.Join(domain.ErrActivationRejected, err)
+		}
 		return "", domain.NewInternalError("TL_REJECTED_EVENT",
 			"the transparency log rejected the agent event", err)
 	}
+}
+
+// ConfirmActivation checks the producer signature on the public badge.
+// A negative read cannot rule out an in-flight append or replication delay.
+func (c *Client) ConfirmActivation(ctx context.Context, agentID, signature string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/agents/"+url.PathEscape(agentID), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("tlclient: read activation: HTTP %d", resp.StatusCode)
+	}
+	var badge struct {
+		Payload struct {
+			LogID    string `json:"logId"`
+			Producer struct {
+				Signature string `json:"signature"`
+				Event     struct {
+					ID   string `json:"ansId"`
+					Type string `json:"eventType"`
+				} `json:"event"`
+			} `json:"producer"`
+		} `json:"payload"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&badge); err != nil {
+		return false, fmt.Errorf("tlclient: read activation badge: %w", err)
+	}
+	p := badge.Payload.Producer
+	if signature == "" || badge.Payload.LogID == "" || p.Signature != signature ||
+		p.Event.ID != agentID || p.Event.Type != "AGENT_REGISTERED" {
+		return false, errors.New("tlclient: badge does not match the prepared activation")
+	}
+	return true, nil
 }
