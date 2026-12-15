@@ -198,3 +198,56 @@ func TestPendingServerOrderCannotRestoreRetiredCertificate(t *testing.T) {
 	_, err = fx.byoc.FindLatestValidByAgentID(ctx, id)
 	require.ErrorIs(t, err, domain.ErrNotFound)
 }
+
+func TestFirstV3RetirementWithLegacyEvidence(t *testing.T) {
+	fx := newRegFixture(t)
+	ctx := t.Context()
+	id := registerAndActivate(t, fx, fx.svc)
+	legacy := latestBindingEvent(t, fx, id)
+	a := legacy.Attestations
+	a.DomainValidation = ""
+	a.IdentityCerts[0].CertType = "X509-DV-CLIENT"
+	a.MetadataHashes = map[string]string{"MCP": "SHA256:" + strings.Repeat("ab", 32)}
+	a.DNSRecordsProvisioned = append(a.DNSRecordsProvisioned, event.DNSRecord{
+		Name: "_443._tcp.agent.example.com", Type: "TLSA", Data: "3 0 1 " + strings.Repeat("12", 32),
+	})
+	raw, err := event.CanonicalizeEvent(legacy)
+	require.NoError(t, err)
+	sig, err := anscrypto.SignDetachedJWS(ctx, fx.signer.KeyManager, fx.signer.KeyID,
+		anscrypto.JWSProtectedHeader{RAID: fx.signer.RaID, Typ: "JWT", Timestamp: time.Now().Unix()}, raw)
+	require.NoError(t, err)
+	log, _, _ := newRenewalTestLog(t, fx)
+	logID := appendRenewalTestEvent(t, log, "V2", raw, sig)
+	payload, err := json.Marshal(service.OutboxPayload{InnerEventCanonical: raw, ProducerSignature: sig})
+	require.NoError(t, err)
+	_, err = fx.db.DBX().Exec(`UPDATE outbox_events SET schema_version='V2',payload_json=?,log_id=? WHERE agent_id=?`, payload, logID, id)
+	require.NoError(t, err)
+	invalidateProofs(t, fx)
+	server := strings.TrimPrefix(a.ServerCerts[0].Fingerprint, "SHA256:")
+	require.NoError(t, fx.svc.RetireCertificate(ctx, id, domain.CertTypeServer, server))
+	renewal := latestBindingEvent(t, fx, id)
+	require.Empty(t, renewal.Attestations.DomainValidation)
+	require.Equal(t, a.IdentityCerts, renewal.Attestations.IdentityCerts)
+	require.Equal(t, a.MetadataHashes, renewal.Attestations.MetadataHashes)
+	require.Equal(t, a.ManagedDNS(), renewal.Attestations.DNSRecordsProvisioned)
+	require.NotNil(t, renewal.Attestations.ServerCerts)
+	require.Empty(t, renewal.Attestations.ServerCerts)
+	require.Equal(t, renewal.Timestamp, renewal.ExpiresAt)
+	publishRenewalTestOutbox(t, fx, log)
+	require.Equal(t, logID, appendRenewalTestEvent(t, log, "V2", raw, sig))
+}
+
+func TestRetireWithoutSignedEvidencePreservesBinding(t *testing.T) {
+	fx := newRegFixture(t)
+	ctx := t.Context()
+	id := registerAndActivate(t, fx, fx.svc)
+	a := latestBindingEvent(t, fx, id).Attestations
+	server := strings.TrimPrefix(a.ServerCerts[0].Fingerprint, "SHA256:")
+	_, err := fx.db.DBX().Exec("DELETE FROM outbox_events; DELETE FROM activation_seals")
+	require.NoError(t, err)
+	err = fx.svc.RetireCertificate(ctx, id, domain.CertTypeServer, server)
+	require.ErrorIs(t, err, domain.ErrConflict)
+	status, err := fx.byoc.BindingStatus(ctx, id, server)
+	require.NoError(t, err)
+	require.Equal(t, domain.CertStatusValid, status)
+}
