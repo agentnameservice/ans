@@ -12,7 +12,6 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // ----- Read: List, Detail, IdentityCerts -----
@@ -185,38 +184,8 @@ func (s *RegistrationService) ServerCertificates(ctx context.Context, agentID st
 
 // ----- CSR submission + status -----
 
-// SubmitIdentityCSR accepts a new identity CSR for an already-ACTIVE
-// agent (identity-cert rotation), signs it via the private identity
-// CA, and persists the SIGNED CSR row plus the new certificate
-// atomically. The previous identity cert stays VALID until it expires
-// or the agent is revoked — rotation is additive, matching the
-// rotation-array model the TL envelopes carry.
-//
-// Trust basis: the identity CA is a private root with no validation
-// of its own, and rotation deliberately performs no fresh
-// domain-control challenge. Ownership of the (unchanged) ANS name was
-// proven when the agent reached ACTIVE — the RA's challenge gate plus
-// the public provider's own validation on the ACME path — and the
-// ACTIVE + identity-bearing guards below scope rotation to exactly
-// that population. A recency-bounded revalidation would require
-// relaying a fresh challenge through CsrSubmissionResponse, which has
-// no challenge surface in the spec.
-//
-// Per the reference RA's `CertificateManagementService.submitIdentityCsr`,
-// identity CSRs are gated on status == ACTIVE. The aggregate method
-// `SubmitIdentityCSR` enforces that domain rule.
-//
-// Returns the new csrId the caller reports as `CsrSubmissionResponse.csrId`.
+// SubmitIdentityCSR adds an issued identity certificate to an activated registration.
 func (s *RegistrationService) SubmitIdentityCSR(ctx context.Context, agentID, csrPEM string) (string, error) {
-	return s.submitIdentityCSR(ctx, agentID, csrPEM, event.SchemaVersion)
-}
-
-// SubmitIdentityCSRV1 publishes identity rotation on the V1 event lane.
-func (s *RegistrationService) SubmitIdentityCSRV1(ctx context.Context, agentID, csrPEM string) (string, error) {
-	return s.submitIdentityCSR(ctx, agentID, csrPEM, eventv1.SchemaVersion)
-}
-
-func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, csrPEM, schemaVersion string) (string, error) {
 	now := s.clock()
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
 	if err != nil {
@@ -254,15 +223,9 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 	if err != nil {
 		return "", err
 	}
-	evidence, err := s.observeRenewalDNS(ctx, reg)
-	if err != nil {
+	if err := s.requireProof(ctx, reg); err != nil {
 		return "", err
 	}
-
-	// Issue before the tx (CA work doesn't need the SQLite write
-	// lock), persist atomically after: the SIGNED CSR row, the new
-	// certificate, and the aggregate's embedded slot commit together
-	// so a crash can never leave a SIGNED CSR without its cert.
 	signedID, storedID, err := s.signIdentityCSR(ctx, reg, newCSR, now)
 	if err != nil {
 		return "", err
@@ -277,6 +240,9 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 		if current.Status != domain.StatusActive {
 			return domain.NewInvalidStateError("AGENT_NOT_ACTIVE", "agent ceased to be ACTIVE during certificate issuance")
 		}
+		if err := s.requireProof(txCtx, current); err != nil {
+			return err
+		}
 		current.IdentityCSR = signedID
 		if err := s.agents.Save(txCtx, current); err != nil {
 			return err
@@ -287,13 +253,13 @@ func (s *RegistrationService) submitIdentityCSR(ctx context.Context, agentID, cs
 		if err := s.certs.SaveIdentityCertificate(txCtx, agentID, storedID); err != nil {
 			return err
 		}
-		return s.enqueueCertificateRenewal(txCtx, reg, evidence, schemaVersion)
+		return s.enqueueCertificateRenewal(txCtx, current, false)
 	}); err != nil {
-		s.logCertificateFailure(err, agentID, 0, schemaVersion, "identity rotation transaction failed")
+		s.logCertificateFailure(err, agentID, 0, event.SchemaVersionV3, "identity rotation transaction failed")
 		return "", err
 	}
 	s.logger.Info().Str("agentId", agentID).Str("fqdn", reg.FQDN()).
-		Str("csrId", csrID).Str("schemaVersion", schemaVersion).
+		Str("csrId", csrID).Str("schemaVersion", event.SchemaVersionV3).
 		Msg("identity rotation and publication event committed")
 	return csrID, nil
 }
@@ -408,7 +374,7 @@ type VerifyACMEResult struct {
 // "if already progressed, succeed silently" semantics. Re-driven
 // calls on an ISSUING order skip the gate only when an earlier RA
 // verification was persisted, and only re-attempt the finalize.
-func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string, in VerifyInput) (*VerifyACMEResult, error) {
+func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string) (*VerifyACMEResult, error) {
 	now := s.clock()
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
 	if err != nil {
@@ -629,40 +595,7 @@ func (s *RegistrationService) gateOrderChallenges(
 		return nil, domain.NewValidationError("ACME_CHALLENGE_EXPIRED",
 			"the domain-control challenge window has expired; this registration will auto-expire — register a new version to retry")
 	}
-	if len(order.Challenges) == 0 {
-		return nil, s.requireProof(ctx, reg)
-	}
-	if order.OrderRef == "" {
-		err := s.requireProof(ctx, reg)
-		if err == nil || !errors.Is(err, domain.ErrConflict) {
-			return nil, err
-		}
-	}
-	verified, verr := s.verifyChallengeArtifacts(ctx, reg.FQDN(), order.Challenges)
-	if len(verified) > 0 {
-		// Record which challenge type satisfied the gate on the order
-		// itself. The terminal AGENT_REGISTERED attestation reports the
-		// validation method, but it is built in a later call
-		// (verify-dns) where this gate result is out of scope — without
-		// persisting it here the event builder could only guess.
-		if err := s.recordProof(ctx, &domain.DomainValidation{ID: "registration:" + reg.AgentID, OwnerID: reg.OwnerID, AgentID: reg.AgentID, Domain: reg.FQDN(), Challenge: domain.Challenge{Type: verified[0]}, ExpiresAt: order.ExpiresAt}); err != nil {
-			return nil, err
-		}
-		reg.CertOrder.RecordVerifiedChallenge(verified[0])
-		s.logger.Info().
-			Str("agentId", reg.AgentID).
-			Str("fqdn", reg.FQDN()).
-			Str("challengeType", string(verified[0])).
-			Msg("domain-control challenge gate passed")
-		return verified, nil
-	}
-	if verr != nil {
-		return nil, fmt.Errorf("acme verify: %w", verr)
-	}
-	return nil, domain.NewValidationError(
-		"ACME_CHALLENGE_MISSING",
-		fmt.Sprintf("no domain-control challenge artifact found for %s — publish the DNS-01 TXT record or the HTTP-01 resource from challenges[]", reg.FQDN()),
-	)
+	return s.verifyOrderProof(ctx, reg, "registration:"+reg.AgentID, order.OrderRef, order.Challenges, order.ExpiresAt)
 }
 
 // verifyChallengeArtifacts checks the challenge set and returns the
@@ -839,13 +772,6 @@ func (s *RegistrationService) signIdentityCSR(
 	return &signed, stored, nil
 }
 
-// isV1Lane reports whether the caller asked for V1 TL emission.
-// Empty string is treated as V2 (backwards compatible default for
-// callers predating the V1 lane).
-func isV1Lane(schemaVersion string) bool {
-	return schemaVersion == "V1"
-}
-
 // VerifyDNSResult is returned by VerifyDNS. DNSMismatches is non-empty
 // when records don't match; the handler maps that to 422 per spec.
 type VerifyDNSResult struct {
@@ -887,7 +813,7 @@ func (m DNSMismatch) IsIncorrect() bool {
 // the production-state DNS records + identity/server cert
 // fingerprints + per-protocol metadata hashes — the shape a verifier
 // uses to audit the agent offline.
-func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string, in VerifyInput) (*VerifyDNSResult, error) {
+func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string) (*VerifyDNSResult, error) {
 	now := s.clock()
 
 	reg, err := s.agents.FindByAgentID(ctx, agentID)
@@ -999,7 +925,7 @@ func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string, in 
 	// (Both lanes emit the same eventType token in version-specific
 	// envelope shapes; the seal runs outside the tx so the network round
 	// trip never holds the SQLite write lock.)
-	sealed, err := s.sealActivationEvent(ctx, reg, attested, perRecord, in.SchemaVersion, now)
+	sealed, err := s.sealActivationEvent(ctx, reg, attested, perRecord, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1094,15 +1020,7 @@ func (s *RegistrationService) verifyDNSRecords(ctx context.Context, fqdn string,
 	return out, res.Results, nil
 }
 
-// buildAgentRegisteredEvent assembles the V2 inner event (including
-// attestations) that lands in the log when the agent transitions to
-// ACTIVE. The attestations shape is the V2 unified-array deviation
-// (see internal/tl/event/event.go): typed DNSRecord array for
-// provisioned state, identityCerts[] / serverCerts[] arrays with
-// algorithm-prefixed fingerprints, optional metadataHashes. The
-// eventType token matches V1 (`AGENT_REGISTERED`) — only the
-// attestation shape differs between lanes.
-func (s *RegistrationService) buildAgentRegisteredEvent(
+func (s *RegistrationService) buildAgentSnapshot(
 	ctx context.Context,
 	reg *domain.AgentRegistration,
 	expected []domain.ExpectedDNSRecord,
@@ -1152,7 +1070,7 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 	// the build — this leaf is signed and appended to an append-only
 	// log, so silently emitting empty serverCerts[] would be a
 	// permanently wrong artifact from a recoverable fault.
-	var serverCertInfos []event.CertificateInfo
+	serverCertInfos := []event.CertificateInfo{}
 	serverCerts, berr := s.attestedServerCerts(ctx, reg.AgentID, now)
 	if berr != nil {
 		return nil, berr
@@ -1168,6 +1086,9 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 	// `expiresAt` is required at the event level per the reference TL
 	// spec — the earlier of the latest expiry in each certificate family.
 	inner.ExpiresAt = agentCertExpiry(identityCerts, serverCerts, now)
+	if len(serverCertInfos) == 0 {
+		inner.ExpiresAt = inner.Timestamp
+	}
 
 	// `domainValidation` is the method that actually satisfied the
 	// domain-control gate, recorded on the order at gate-pass time
@@ -1185,28 +1106,10 @@ func (s *RegistrationService) buildAgentRegisteredEvent(
 	return inner, nil
 }
 
-// RevokeInput carries the caller's stated reason; the domain aggregate
-// validates it. `SchemaVersion` selects which TL lane the revocation
-// event flows to: "V1" enqueues AGENT_REVOKED to
-// /v1/internal/agents/event, "V2" (default) enqueues AGENT_REVOKED
-// to /v2/internal/agents/event.
+// RevokeInput carries the owner's reason for revocation.
 type RevokeInput struct {
-	Reason        domain.RevocationReason
-	Comments      string
-	SchemaVersion string
-}
-
-// VerifyInput is the shared per-call option set for the verify-*
-// service methods. `SchemaVersion` decides which TL lane the
-// resulting lifecycle event flows to.
-//
-// verify-acme is only the domain-control gate and emits nothing to
-// the TL under the terminal-only event model — no leaf is written
-// until the agent reaches ACTIVE. verify-dns drives that ACTIVE
-// transition, which emits AGENT_REGISTERED on both lanes (only the
-// attestation shape differs between V1 and V2).
-type VerifyInput struct {
-	SchemaVersion string
+	Reason   domain.RevocationReason
+	Comments string
 }
 
 // RevokeResult is returned to the handler; the handler maps it to
@@ -1337,12 +1240,6 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 	// row never landed — leaving the TL with no record of the
 	// revocation.
 	//
-	// AGENT_REVOKED: terminal in both lanes. Same `eventType` token
-	// on both V1 and V2 — only the attestation shape differs. The
-	// V1 envelope carries the cert fingerprints being revoked
-	// (rotation-array `validIdentityCerts[]` / `validServerCerts[]`)
-	// plus the DNS records the operator should tear down (map-typed
-	// `dnsRecordsProvisioned`). V2 uses the unified cert arrays.
 	if err := s.uow.Run(ctx, func(txCtx context.Context) error {
 		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
 		if err != nil {
@@ -1383,73 +1280,22 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 				}
 			}
 		}
-		if isV1Lane(in.SchemaVersion) {
-			v1Inner, err := s.buildAgentRevokedV1Event(reg, certs, in.Reason, now)
-			if err != nil {
-				return err
-			}
-			return s.enqueueTLEventV1(txCtx, string(eventv1.TypeAgentRevoked), reg, v1Inner, now)
-		}
-		inner, err := s.buildAgentRevokedV2Event(reg, certs, in.Reason, now)
-		if err != nil {
-			return err
-		}
-		return s.enqueueTLEvent(txCtx, string(event.TypeAgentRevoked), reg, inner, now)
+		return s.enqueueRevocation(txCtx, reg, in.Reason, now)
 	}); err != nil {
 		return nil, err
 	}
 
-	s.logger.Info().Str("agentId", reg.AgentID).Str("schemaVersion", in.SchemaVersion).
+	s.logger.Info().Str("agentId", reg.AgentID).Str("schemaVersion", event.SchemaVersionV3).
 		Msg("revocation and pending-work cancellation committed; TL publication queued")
 	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg)}, nil
 }
 
-// buildAgentRevokedV2Event assembles the V2 AGENT_REVOKED inner
-// event: the revoked identity-cert fingerprints as attestations plus
-// the event-level `expiresAt`, which is required per the reference TL
-// spec even on terminal events. Uses the certs that WERE valid at the
-// point of revocation — at this exact moment the original notAfter
-// values are still in hand, so they feed through directly.
-func (s *RegistrationService) buildAgentRevokedV2Event(
-	reg *domain.AgentRegistration, certs []*domain.StoredCertificate,
-	reason domain.RevocationReason, now time.Time,
-) (*event.Event, error) {
+// Revocation must remain possible without proof or a usable certificate snapshot.
+func (s *RegistrationService) enqueueRevocation(ctx context.Context, reg *domain.AgentRegistration, reason domain.RevocationReason, now time.Time) error {
 	inner := s.baseInnerEvent(reg, event.TypeAgentRevoked, now)
-	inner.RevokedAt = now.UTC().Format(time.RFC3339)
+	inner.RevokedAt = inner.Timestamp
 	inner.RevocationReasonCode = string(reason)
-	idCertInfos := make([]event.CertificateInfo, 0, len(certs))
-	for _, c := range certs {
-		fp, ferr := fingerprintOf(c.CertificatePEM)
-		if ferr != nil {
-			return nil, ferr
-		}
-		idCertInfos = append(idCertInfos, event.CertificateInfo{
-			Fingerprint: fp,
-			CertType:    "X509-OV-CLIENT",
-			NotAfter:    c.ExpirationTimestamp.UTC().Format(time.RFC3339),
-		})
-	}
-	var minExpiry time.Time
-	for _, c := range certs {
-		if c.ExpirationTimestamp.IsZero() {
-			continue
-		}
-		if minExpiry.IsZero() || c.ExpirationTimestamp.Before(minExpiry) {
-			minExpiry = c.ExpirationTimestamp
-		}
-	}
-	if reg.ServerCert != nil && !reg.ServerCert.ValidToTimestamp.IsZero() {
-		if minExpiry.IsZero() || reg.ServerCert.ValidToTimestamp.Before(minExpiry) {
-			minExpiry = reg.ServerCert.ValidToTimestamp
-		}
-	}
-	if !minExpiry.IsZero() {
-		inner.ExpiresAt = minExpiry.UTC().Format(time.RFC3339)
-	}
-	inner.Attestations = &event.Attestations{
-		IdentityCerts: idCertInfos,
-	}
-	return inner, nil
+	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
 }
 
 // cancelPending terminates a pending registration through the revoke

@@ -22,17 +22,7 @@ import (
 //     reference spec exactly — field names, optional vs required,
 //     enum values. A V1 SDK compiled against the reference will
 //     decode our responses without a single tag fix.
-//   - The handlers share business logic with V2 via the same
-//     `*service.RegistrationService`. The service-layer branch
-//     between V1 and V2 happens only at the outbox-emit step
-//     (different envelope shape, different TL ingest lane — see
-//     `internal/ra/service/v1event.go`).
-//   - TL leaf emission on POST /register is deliberately deferred to
-//     the verify-dns / verify-acme handlers. The V1 reference only
-//     writes the AGENT_REGISTERED leaf when the full registration
-//     completes (domain validated + certs issued + DNS live); the
-//     initial POST returns a 202 with pending state and emits
-//     nothing to the TL.
+//   - Registration uses ANS_TXT and the shared activation and publication path.
 //
 // ans deviations from the reference that apply here:
 //
@@ -170,11 +160,7 @@ type v1AgentDetailResponse struct {
 	Links                 []v1LinkDTO                    `json:"links,omitempty"`
 }
 
-// Register is the handler for POST /v1/agents/register. Produces an
-// AgentRegistrationPending response (202). Does NOT emit a TL event —
-// the V1 AGENT_REGISTERED leaf is written only once the registration
-// completes (domain validated + DNS live), which happens in the
-// verify-dns / verify-acme handlers.
+// Register creates a pending versioned registration on the V1 management API.
 func (h *V1RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB
 

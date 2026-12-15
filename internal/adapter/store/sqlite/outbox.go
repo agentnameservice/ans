@@ -13,7 +13,7 @@ import (
 // but it is used by the RA→TL client worker.
 //
 // SchemaVersion names the envelope schema the RA serialized the
-// inner-event payload for ("V1" or "V2"). The worker uses it to
+// inner-event payload for ("V1", "V2" or "V3"). The worker uses it to
 // route to the matching TL ingest lane. Both the column and this
 // field were added together (migration 003) so the worker never
 // sees an empty value.
@@ -291,4 +291,22 @@ func (s *OutboxStore) Backlog(ctx context.Context) (Backlog, error) {
  COALESCE(MIN(CASE WHEN dead_at_ms IS NULL THEN created_at_ms END), 0) AS oldest_ms
  FROM outbox_events WHERE sent_at_ms IS NULL AND cancelled_at_ms IS NULL`)
 	return b, mapSQLErr(err)
+}
+
+// LatestAgentSnapshot includes accepted changes waiting for delivery. The
+// outbox publishes them in commit order, so each new snapshot follows these facts.
+func (s *OutboxStore) LatestAgentSnapshot(ctx context.Context, agentID string) (string, []byte, error) {
+	var row struct {
+		Lane    string `db:"schema_version"`
+		Payload []byte `db:"payload_json"`
+	}
+	err := s.db.extx(ctx).GetContext(ctx, &row, `SELECT schema_version,payload_json FROM outbox_events
+		WHERE agent_id=? AND cancelled_at_ms IS NULL AND dead_at_ms IS NULL
+		  AND (event_type IN ('AGENT_REGISTERED','AGENT_UPDATED','AGENT_DEPRECATED')
+		       OR (event_type='AGENT_RENEWED' AND json_extract(payload_json,'$.innerEventCanonical.renewalStatus')='SUCCESS'))
+		ORDER BY id DESC LIMIT 1`, agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.LoadActivationSeal(ctx, agentID)
+	}
+	return row.Lane, row.Payload, err
 }

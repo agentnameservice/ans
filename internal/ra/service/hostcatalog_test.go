@@ -20,7 +20,7 @@ import (
 // fakeHostAgentStore implements port.AgentStore but only FindAllByAgentHost;
 // the embedded nil interface makes any other call panic (none are reached).
 type fakeHostAgentStore struct {
-	port.AgentStore
+	RegistrationStore
 	byHost map[string][]*domain.AgentRegistration
 }
 

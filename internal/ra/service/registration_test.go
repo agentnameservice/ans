@@ -183,11 +183,11 @@ func TestRevoke_RollsBackOnOutboxFailure(t *testing.T) {
 		// Pre-conditions for the test: agent committed, identity cert
 		// signed via verify-acme, agent moved to ACTIVE via verify-dns.
 		if _, err := fx.svc.VerifyACME(context.Background(),
-			anyAgentID(t, fx, fx.req.AnsName), service.VerifyInput{}); err != nil {
+			anyAgentID(t, fx, fx.req.AnsName)); err != nil {
 			t.Fatalf("verify-acme prereq: %v", err)
 		}
 		if _, err := fx.svc.VerifyDNS(context.Background(),
-			anyAgentID(t, fx, fx.req.AnsName), service.VerifyInput{}); err != nil {
+			anyAgentID(t, fx, fx.req.AnsName)); err != nil {
 			t.Fatalf("verify-dns prereq: %v", err)
 		}
 	} else {
@@ -267,7 +267,7 @@ type regFixture struct {
 	outboxStore  *sqlite.OutboxStore
 	sealer       *recordingAgentSealer
 	uow          port.UnitOfWork
-	agents       port.AgentStore
+	agents       service.RegistrationStore
 	endpoints    port.EndpointStore
 	certs        port.CertificateStore
 	byoc         port.ByocCertificateStore
@@ -451,3 +451,7 @@ func (failingOutbox) PrepareActivationSeal(context.Context, string, string, []by
 }
 
 func (failingOutbox) CancelPending(context.Context, string) error { return nil }
+
+func (failingOutbox) LatestAgentSnapshot(context.Context, string) (string, []byte, error) {
+	return "", nil, errors.New("outbox unavailable")
+}

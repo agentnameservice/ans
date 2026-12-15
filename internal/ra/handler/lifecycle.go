@@ -364,7 +364,7 @@ func (h *LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, proof)
 		return
 	}
-	res, err := h.svc.VerifyACME(r.Context(), agentID, service.VerifyInput{})
+	res, err := h.svc.VerifyACME(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -385,7 +385,7 @@ func (h *LifecycleHandler) VerifyACME(w http.ResponseWriter, r *http.Request) {
 // VerifyDNS handles POST .../verify-dns.
 func (h *LifecycleHandler) VerifyDNS(w http.ResponseWriter, r *http.Request) {
 	agentID := chi.URLParam(r, "agentId")
-	res, err := h.svc.VerifyDNS(r.Context(), agentID, service.VerifyInput{})
+	res, err := h.svc.VerifyDNS(r.Context(), agentID)
 	if err != nil {
 		h.writeError(w, err)
 		return

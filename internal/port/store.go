@@ -29,10 +29,6 @@ type ListFilter struct {
 // AgentStore persists AgentRegistration aggregates and supports all
 // query patterns required by the V2 management and registration APIs.
 type AgentStore interface {
-	SaveDomainValidation(ctx context.Context, v *domain.DomainValidation) error
-	FindDomainValidation(ctx context.Context, ownerID, agentID, id string) (*domain.DomainValidation, error)
-	FindDomainProof(ctx context.Context, ownerID, host string, now time.Time) (*domain.DomainValidation, error)
-
 	// Save inserts or updates an AgentRegistration. If agent.ID == 0 the
 	// implementation must assign a new ID and set it on the aggregate.
 	Save(ctx context.Context, agent *domain.AgentRegistration) error

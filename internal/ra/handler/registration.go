@@ -33,15 +33,15 @@ func NewRegistrationHandler(svc *service.RegistrationService, logger zerolog.Log
 // `ServerCertificateIssuer` port; the BYOC path routes through
 // the certificate validator.
 type registrationRequest struct {
-	AgentDisplayName          string        `json:"agentDisplayName"`
-	AgentDescription          string        `json:"agentDescription,omitempty"`
-	Version                   string        `json:"version"`
-	AgentHost                 string        `json:"agentHost"`
-	Endpoints                 []endpointDTO `json:"endpoints"`
-	IdentityCSRPEM            string        `json:"identityCsrPEM"`
-	ServerCsrPEM              string        `json:"serverCsrPEM,omitempty"`
-	ServerCertificatePEM      string        `json:"serverCertificatePEM,omitempty"`
-	ServerCertificateChainPEM string        `json:"serverCertificateChainPEM,omitempty"`
+	AgentDisplayName          string          `json:"agentDisplayName"`
+	AgentDescription          string          `json:"agentDescription,omitempty"`
+	Version                   json.RawMessage `json:"version"`
+	AgentHost                 string          `json:"agentHost"`
+	Endpoints                 []endpointDTO   `json:"endpoints"`
+	IdentityCSRPEM            string          `json:"identityCsrPEM"`
+	ServerCsrPEM              string          `json:"serverCsrPEM,omitempty"`
+	ServerCertificatePEM      string          `json:"serverCertificatePEM,omitempty"`
+	ServerCertificateChainPEM string          `json:"serverCertificateChainPEM,omitempty"`
 
 	// DiscoveryProfiles is the set of DNS record families the RA emits
 	// for this registration. Each element is one of "ANS_DNSAID" or
@@ -124,7 +124,22 @@ type linkDTO struct {
 	Href string `json:"href"`
 }
 
-// Register is the handler for POST /v2/ans/agents.
+func (r registrationRequest) name() (domain.AnsName, error) {
+	if r.Version == nil {
+		return domain.NewVersionlessAnsName(r.AgentHost)
+	}
+	var version string
+	if err := json.Unmarshal(r.Version, &version); err != nil || version == "" {
+		return domain.AnsName{}, domain.NewValidationError("MALFORMED_SEMVER", "omit version or supply a nonempty MAJOR.MINOR.PATCH string")
+	}
+	v, err := domain.ParseSemVer(version)
+	if err != nil {
+		return domain.AnsName{}, err
+	}
+	return domain.NewAnsName(v, r.AgentHost)
+}
+
+// Register accepts an optional version on the V2 management API.
 func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// Limit body size to prevent memory exhaustion from malicious clients.
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MiB
@@ -142,13 +157,7 @@ func (h *RegistrationHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse version + host into an AnsName.
-	semver, err := domain.ParseSemVer(req.Version)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	ansName, err := domain.NewAnsName(semver, req.AgentHost)
+	ansName, err := req.name()
 	if err != nil {
 		h.writeError(w, err)
 		return

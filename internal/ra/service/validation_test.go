@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/agentnameservice/ans/internal/domain"
-	"github.com/agentnameservice/ans/internal/ra/service"
 )
 
 func invalidateProofs(t *testing.T, fx *regFixture) {
@@ -74,10 +73,10 @@ func TestProofExpiryAndFreshValidationPreservePendingRegistration(t *testing.T) 
 	res, err := svc.RegisterAgent(ctx, fx.req)
 	require.NoError(t, err)
 	id := res.Registration.AgentID
-	_, err = svc.VerifyACME(ctx, id, service.VerifyInput{})
+	_, err = svc.VerifyACME(ctx, id)
 	require.NoError(t, err)
 	now = now.Add(31 * 24 * time.Hour)
-	_, err = svc.VerifyDNS(ctx, id, service.VerifyInput{})
+	_, err = svc.VerifyDNS(ctx, id)
 	mustErrCode(t, err, "DOMAIN_VALIDATION_REQUIRED")
 	ch, err := svc.StartDomainValidation(ctx, fx.req.OwnerID, id, "", "")
 	require.NoError(t, err)
@@ -88,7 +87,7 @@ func TestProofExpiryAndFreshValidationPreservePendingRegistration(t *testing.T) 
 	require.NoError(t, err)
 	_, err = svc.CompleteDomainValidation(ctx, fx.req.OwnerID, id, ch.ID)
 	require.NoError(t, err)
-	active, err := svc.VerifyDNS(ctx, id, service.VerifyInput{})
+	active, err := svc.VerifyDNS(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, id, active.Registration.AgentID)
 	require.Equal(t, domain.StatusActive, active.Registration.Status)
@@ -137,7 +136,7 @@ func TestBYOCReuseDoesNotExtendVerification(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, res.Registration.CertOrder.Challenges)
 	svc.WithDNSVerifier(failingDNSVerifier{})
-	_, err = svc.VerifyACME(ctx, res.Registration.AgentID, service.VerifyInput{})
+	_, err = svc.VerifyACME(ctx, res.Registration.AgentID)
 	require.NoError(t, err)
 	got, err := svc.GetByAgentID(ctx, res.Registration.AgentID)
 	require.NoError(t, err)

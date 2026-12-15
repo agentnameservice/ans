@@ -17,7 +17,6 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // OutboxEnqueuer is the subset of the SQLite OutboxStore the
@@ -27,7 +26,7 @@ import (
 // the rest of the OutboxStore surface.
 //
 // `schemaVersion` identifies which envelope shape the RA serialized
-// the payload for ("V1" or "V2") so the outbox worker can POST to
+// the payload for ("V1", "V2" or "V3") so the outbox worker can POST to
 // the matching TL ingest lane.
 //
 // When the caller is inside a `port.UnitOfWork.Run`, the active
@@ -35,6 +34,7 @@ import (
 // picks it up automatically. No explicit `*sql.Tx` parameter — that
 // would leak SQL details into the port.
 type OutboxEnqueuer interface {
+	LatestAgentSnapshot(ctx context.Context, agentID string) (string, []byte, error)
 	// CancelPending fences undelivered modifications in the revocation transaction.
 	CancelPending(ctx context.Context, agentID string) error
 	// Activation uses durable evidence but still seals synchronously. These
@@ -56,12 +56,7 @@ type OutboxEnqueuer interface {
 // domain-side representation of the registration request body; V1
 // and V2 HTTP handlers both populate this shape.
 //
-// `SchemaVersion` selects which TL lane the resulting event flows
-// to: "V2" (default) stamps the outbox row to route to
-// `/v2/internal/agents/event` with a V2 AGENT_REGISTRATION event;
-// "V1" stamps it to route to `/v1/internal/agents/event` with a V1
-// AGENT_REGISTERED event. Empty treated as "V2" for backwards
-// compatibility with callers predating the V1 lane.
+// SchemaVersion selects the registration API and its discovery defaults.
 type RegisterRequest struct {
 	OwnerID     string
 	AnsName     domain.AnsName
@@ -143,6 +138,14 @@ type OutboxPayload struct {
 // registration's challenge expires.
 const registrationChallengeWindow = 24 * time.Hour
 
+// RegistrationStore persists registrations and owner-scoped validation evidence.
+type RegistrationStore interface {
+	port.AgentStore
+	SaveDomainValidation(ctx context.Context, v *domain.HostValidation) error
+	FindDomainValidation(ctx context.Context, ownerID, agentID, id string) (*domain.HostValidation, error)
+	FindDomainProof(ctx context.Context, ownerID, host string, now time.Time) (*domain.HostValidation, error)
+}
+
 // RegistrationService is the aggregate-level service for the POST and
 // verify-* endpoints.
 //
@@ -155,7 +158,7 @@ const registrationChallengeWindow = 24 * time.Hour
 // sqlx.Tx, cloud adapters can use TransactWriteItems-style atomic
 // batches.
 type RegistrationService struct {
-	agents            port.AgentStore
+	agents            RegistrationStore
 	endpoints         port.EndpointStore
 	certs             port.CertificateStore
 	byoc              port.ByocCertificateStore
@@ -204,7 +207,7 @@ type RegistrationService struct {
 }
 
 // AgentEventSealer submits one producer-signed agent event to the TL's
-// V1/V2 ingest lane and returns only after the TL acknowledges the seal.
+// original ingest route and returns only after the TL acknowledges the seal.
 // It is the agent-lane analogue of IdentityEventSealer: used to seal
 // AGENT_REGISTERED inline at activation so an agent is reported ACTIVE
 // only once its leaf is durable in the Transparency Log. On success it
@@ -241,7 +244,7 @@ type EventSigner struct {
 // registry through service.NewDefaultProfileRegistry. There is no
 // optional builder.
 func NewRegistrationService(
-	agents port.AgentStore,
+	agents RegistrationStore,
 	endpoints port.EndpointStore,
 	certs port.CertificateStore,
 	byoc port.ByocCertificateStore,
@@ -770,19 +773,6 @@ func errHostTaken(agentHost string) error {
 	)
 }
 
-// signCanonical produces the producer's detached JWS over the canonical
-// inner-event bytes. Returns "" when no signer is configured (tests only).
-func (s *RegistrationService) signCanonical(ctx context.Context, innerCanonical []byte, now time.Time) (string, error) {
-	if s.signer == nil {
-		return "", nil
-	}
-	return anscrypto.SignDetachedJWS(
-		ctx, s.signer.KeyManager, s.signer.KeyID,
-		anscrypto.JWSProtectedHeader{Typ: "JWT", Timestamp: now.Unix(), RAID: s.signer.RaID},
-		innerCanonical,
-	)
-}
-
 // sealedActivation is what a successful inline activation seal leaves
 // behind for the commit phase: the lane tag, the exact OutboxPayload
 // bytes the TL verified (canonical inner event + producer signature),
@@ -811,7 +801,7 @@ type sealedActivation struct {
 func (s *RegistrationService) sealActivationEvent(
 	ctx context.Context, reg *domain.AgentRegistration,
 	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
-	schemaVersion string, now time.Time,
+	now time.Time,
 ) (*sealedActivation, error) {
 	if s.agentSealer == nil {
 		return nil, domain.NewUnavailableError("TL_UNAVAILABLE",
@@ -826,29 +816,18 @@ func (s *RegistrationService) sealActivationEvent(
 		return nil, fmt.Errorf("load activation evidence: %w", err)
 	}
 	if payload == nil {
-		lane, canonical, err := s.buildActivationLeaf(ctx, reg, expected, perRecord, schemaVersion, now)
+		inner, err := s.buildActivationLeaf(ctx, reg, expected, perRecord, now)
 		if err != nil {
 			return nil, err
 		}
-		signature, err := s.signCanonical(ctx, canonical, now)
+		candidate, err := s.signAndMarshalPayload(ctx, inner, now)
 		if err != nil {
-			return nil, fmt.Errorf("sign agent event: %w", err)
+			return nil, err
 		}
-		candidate, err := json.Marshal(OutboxPayload{InnerEventCanonical: json.RawMessage(canonical), ProducerSignature: signature})
-		if err != nil {
-			return nil, fmt.Errorf("marshal activation evidence: %w", err)
-		}
-		schemaVer, payload, err = s.outbox.PrepareActivationSeal(ctx, reg.AgentID, lane, candidate)
+		schemaVer, payload, err = s.outbox.PrepareActivationSeal(ctx, reg.AgentID, event.SchemaVersionV3, candidate)
 		if err != nil {
 			return nil, fmt.Errorf("persist activation evidence: %w", err)
 		}
-	}
-	requestedLane := "V2"
-	if isV1Lane(schemaVersion) {
-		requestedLane = "V1"
-	}
-	if schemaVer != requestedLane {
-		return nil, domain.NewConflictError("ACTIVATION_LANE_CONFLICT", "retry activation using the API version that prepared its signed evidence")
 	}
 	var persisted OutboxPayload
 	if err := json.Unmarshal(payload, &persisted); err != nil {
@@ -891,55 +870,27 @@ func (s *RegistrationService) sealActivationEvent(
 		Dur("sealDuration", s.clock().Sub(sealStart)).
 		Msg("agent activation event sealed")
 
-	// The original payload was durably prepared before the first seal attempt.
-
 	return &sealedActivation{SchemaVersion: schemaVer, Payload: payload, LogID: logID}, nil
 }
 
-// buildActivationLeaf builds and JCS-canonicalizes the single terminal
-// AGENT_REGISTERED leaf for the requested lane, returning the
-// schema-version tag and the canonical bytes the RA will sign and seal.
-// The two lanes diverge only in the event builder and canonicalizer; the
-// sign-and-seal tail in sealActivationEvent is shared.
-func (s *RegistrationService) buildActivationLeaf(
-	ctx context.Context, reg *domain.AgentRegistration,
-	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
-	schemaVersion string, now time.Time,
-) (string, []byte, error) {
+// A prepared submission is retried verbatim even if its proof has since expired.
+func (s *RegistrationService) buildActivationLeaf(ctx context.Context, reg *domain.AgentRegistration,
+	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification, now time.Time,
+) (*event.Event, error) {
 	if err := s.requireProof(ctx, reg); err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	// Replaying an already signed activation must not depend on a fresh
-	// certificate lookup. Check validity when preparing the original event.
-	cert, err := s.loadServerCert(ctx, reg.AgentID)
+	inner, err := s.buildAgentSnapshot(ctx, reg, expected, perRecord, now)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	if cert == nil || now.Before(cert.ValidFromTimestamp) || now.After(cert.ValidToTimestamp) {
-		return "", nil, domain.NewValidationError("SERVER_CERT_REQUIRED", "activation requires a valid server certificate")
+	if len(inner.Attestations.ServerCerts) == 0 {
+		return nil, domain.NewValidationError("SERVER_CERT_REQUIRED", "activation requires a valid server certificate")
 	}
-	reg.ServerCert = cert
-	if isV1Lane(schemaVersion) {
-		inner, err := s.buildAgentRegisteredV1Event(ctx, reg, expected, now)
-		if err != nil {
-			return "", nil, err
-		}
-		canonical, err := eventv1.CanonicalizeEvent(inner)
-		if err != nil {
-			return "", nil, fmt.Errorf("canonicalize V1 agent event: %w", err)
-		}
-		return eventv1.SchemaVersion, canonical, nil
+	if err := inner.ValidateV3(nil); err != nil {
+		return nil, domain.NewValidationError("INVALID_ACTIVATION_EVIDENCE", err.Error())
 	}
-
-	inner, err := s.buildAgentRegisteredEvent(ctx, reg, expected, perRecord, now)
-	if err != nil {
-		return "", nil, err
-	}
-	canonical, err := event.CanonicalizeEvent(inner)
-	if err != nil {
-		return "", nil, fmt.Errorf("canonicalize agent event: %w", err)
-	}
-	return event.SchemaVersion, canonical, nil
+	return inner, nil
 }
 
 // baseInnerEvent populates the fields every event carries about its
@@ -961,7 +912,7 @@ func (s *RegistrationService) baseInnerEvent(reg *domain.AgentRegistration, et e
 		Agent: &event.Agent{
 			Host:    reg.FQDN(),
 			Name:    reg.Details.DisplayName,
-			Version: reg.AnsName.Version().String(),
+			Version: reg.AnsName.VersionString(),
 		},
 		RaID:      raID,
 		IssuedAt:  now.UTC().Format(time.RFC3339),
@@ -1015,12 +966,7 @@ func (s *RegistrationService) enqueueTLEvent(ctx context.Context, eventTypeTag s
 	if err != nil {
 		return err
 	}
-	// V2 callers route through this path; the schema_version column
-	// is stamped with `event.SchemaVersion` ("V2"). V1 callers route
-	// through `enqueueTLEventV1` in v1event.go, which stamps
-	// `eventv1.SchemaVersion` ("V1"). The outbox worker reads that
-	// column to pick which TL ingest URL each row POSTs to.
-	if _, err := s.outbox.Enqueue(ctx, eventTypeTag, reg.AgentID, event.SchemaVersion, payload, now); err != nil {
+	if _, err := s.outbox.Enqueue(ctx, eventTypeTag, reg.AgentID, event.SchemaVersionV3, payload, now); err != nil {
 		return err
 	}
 	return nil

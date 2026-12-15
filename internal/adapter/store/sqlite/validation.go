@@ -11,7 +11,7 @@ import (
 
 // SaveDomainValidation fixes the verification time on the first successful
 // check. Repeating that check or retrying issuance cannot extend its deadline.
-func (s *AgentStore) SaveDomainValidation(ctx context.Context, v *domain.DomainValidation) error {
+func (s *AgentStore) SaveDomainValidation(ctx context.Context, v *domain.HostValidation) error {
 	const query = `INSERT INTO domain_validations
 		(validation_id, owner_id, agent_id, domain, method, token, expires_at_ms, validated_at_ms, reusable_until_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -38,8 +38,8 @@ type validationRow struct {
 	Invalidated sql.NullInt64        `db:"invalidated_at_ms"`
 }
 
-func (r validationRow) toDomain() *domain.DomainValidation {
-	v := &domain.DomainValidation{ID: r.ID, OwnerID: r.OwnerID, AgentID: r.AgentID, Domain: r.Domain,
+func (r validationRow) toDomain() *domain.HostValidation {
+	v := &domain.HostValidation{ID: r.ID, OwnerID: r.OwnerID, AgentID: r.AgentID, Domain: r.Domain,
 		Challenge: domain.Challenge{Type: r.Method, Token: r.Token}, ExpiresAt: msToTime(r.Expires), Invalidated: r.Invalidated.Valid}
 	if r.Validated.Valid {
 		v.ValidatedAt, v.ReusableUntil = msToTime(r.Validated.Int64), msToTime(r.Until.Int64)
@@ -47,7 +47,7 @@ func (r validationRow) toDomain() *domain.DomainValidation {
 	return v
 }
 
-func (s *AgentStore) FindDomainValidation(ctx context.Context, ownerID, agentID, id string) (*domain.DomainValidation, error) {
+func (s *AgentStore) FindDomainValidation(ctx context.Context, ownerID, agentID, id string) (*domain.HostValidation, error) {
 	var row validationRow
 	err := s.db.extx(ctx).GetContext(ctx, &row, `SELECT * FROM domain_validations
 		WHERE owner_id=? AND agent_id=? AND validation_id=?`, ownerID, agentID, id)
@@ -59,7 +59,7 @@ func (s *AgentStore) FindDomainValidation(ctx context.Context, ownerID, agentID,
 
 // FindDomainProof prefers a currently usable proof and otherwise returns the
 // latest result so the owner can inspect its deadline. DNS scope ends at a label.
-func (s *AgentStore) FindDomainProof(ctx context.Context, ownerID, host string, now time.Time) (*domain.DomainValidation, error) {
+func (s *AgentStore) FindDomainProof(ctx context.Context, ownerID, host string, now time.Time) (*domain.HostValidation, error) {
 	var row validationRow
 	const query = `SELECT * FROM domain_validations
 		WHERE owner_id=? AND validated_at_ms IS NOT NULL
@@ -68,7 +68,7 @@ func (s *AgentStore) FindDomainProof(ctx context.Context, ownerID, host string, 
 			validated_at_ms DESC, rowid DESC LIMIT 1`
 	err := s.db.extx(ctx).GetContext(ctx, &row, query, ownerID, host, host, now.UnixMilli(), now.UnixMilli())
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, nil //nolint:nilnil // Registrations without proof have no validation detail.
 	}
 	if err != nil {
 		return nil, err

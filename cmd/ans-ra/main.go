@@ -383,9 +383,6 @@ func run(cfgPath string) error {
 	r.Post("/v1/agents/register", v1regH.Register)
 	r.With(readOwnership).Get("/v1/agents/{agentId}", v1regH.Detail)
 
-	// V1 lifecycle (verify-acme, verify-dns, revoke). V1 TL emits
-	// AGENT_REGISTERED on successful verify-dns and AGENT_REVOKED on
-	// revoke — the two terminal leaves V1 agents ever receive.
 	v1lifeH := handler.NewV1LifecycleHandler(regSvc, logger)
 	r.With(writeOwnership).Post("/v1/agents/{agentId}/verify-acme", v1lifeH.VerifyACME)
 	r.With(writeOwnership).Post("/v1/agents/{agentId}/verify-dns", v1lifeH.VerifyDNS)

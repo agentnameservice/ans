@@ -18,11 +18,15 @@ func TestDomainValidationHTTP(t *testing.T) {
 	rec = fx.request(t, "POST", base+"/domain-validation", bytes.NewReader([]byte(`{"domain":"example.com"}`)), owner)
 	require.Equal(t, 202, rec.Code, rec.Body.String())
 	var issued struct {
-		ValidationID, Domain string
-		Challenge            struct {
-			Type      string
-			DNSRecord struct{ Name, Value string }
-		}
+		ValidationID string `json:"validationId"`
+		Domain       string `json:"domain"`
+		Challenge    struct {
+			Type      string `json:"type"`
+			DNSRecord struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"dnsRecord"`
+		} `json:"challenge"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &issued))
 	require.NotEmpty(t, issued.ValidationID)
@@ -42,8 +46,8 @@ func TestDomainValidationHTTP(t *testing.T) {
 	rec = fx.request(t, "GET", base, nil, owner)
 	require.Equal(t, 200, rec.Code)
 	var detail struct {
-		AgentStatus      string
-		DomainValidation json.RawMessage
+		AgentStatus      string          `json:"agentStatus"`
+		DomainValidation json.RawMessage `json:"domainValidation"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
 	require.Equal(t, "PENDING_VALIDATION", detail.AgentStatus)

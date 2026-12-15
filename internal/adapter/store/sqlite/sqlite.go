@@ -136,9 +136,13 @@ func (d *DB) migrate(ctx context.Context) error {
 		}
 		if rebuild {
 			var violations int
-			if err := tx.GetContext(ctx, &violations, "SELECT count(*) FROM pragma_foreign_key_check"); err != nil || violations != 0 {
+			if err := tx.GetContext(ctx, &violations, "SELECT count(*) FROM pragma_foreign_key_check"); err != nil {
 				_ = tx.Rollback()
-				return fmt.Errorf("sqlite: registration migration failed foreign key check (%d violations): %v", violations, err)
+				return fmt.Errorf("sqlite: registration migration foreign key check: %w", err)
+			}
+			if violations != 0 {
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlite: registration migration failed foreign key check (%d violations)", violations)
 			}
 		}
 		if _, err := tx.ExecContext(ctx,

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,7 +24,7 @@ type DomainProof struct {
 	Reusable      bool                 `json:"reusable"`
 }
 
-func proofResult(v *domain.DomainValidation, now time.Time) *DomainProof {
+func proofResult(v *domain.HostValidation, now time.Time) *DomainProof {
 	if v == nil {
 		return nil
 	}
@@ -75,7 +77,7 @@ func (s *RegistrationService) validationAgent(ctx context.Context, ownerID, agen
 }
 
 // StartDomainValidation creates a challenge independently of any certificate order.
-func (s *RegistrationService) StartDomainValidation(ctx context.Context, ownerID, agentID, target string, method domain.ChallengeType) (*domain.DomainValidation, error) {
+func (s *RegistrationService) StartDomainValidation(ctx context.Context, ownerID, agentID, target string, method domain.ChallengeType) (*domain.HostValidation, error) {
 	reg, err := s.validationAgent(ctx, ownerID, agentID)
 	if err != nil {
 		return nil, err
@@ -94,7 +96,7 @@ func (s *RegistrationService) StartDomainValidation(ctx context.Context, ownerID
 	if err != nil {
 		return nil, err
 	}
-	v := &domain.DomainValidation{ID: uuid.NewString(), OwnerID: ownerID, AgentID: agentID, Domain: target,
+	v := &domain.HostValidation{ID: uuid.NewString(), OwnerID: ownerID, AgentID: agentID, Domain: target,
 		Challenge: domain.Challenge{Type: method, Token: token}, ExpiresAt: s.clock().Add(registrationChallengeWindow).UTC().Truncate(time.Millisecond)}
 	if err := s.agents.SaveDomainValidation(ctx, v); err != nil {
 		return nil, err
@@ -155,7 +157,7 @@ func (s *RegistrationService) CompleteDomainValidation(ctx context.Context, owne
 }
 
 // Order checks use a stable identifier. Issuance retries cannot refresh the clock.
-func (s *RegistrationService) recordProof(ctx context.Context, v *domain.DomainValidation) error {
+func (s *RegistrationService) recordProof(ctx context.Context, v *domain.HostValidation) error {
 	now := s.clock().UTC().Truncate(time.Millisecond)
 	if !now.Before(v.ExpiresAt) {
 		return domain.NewValidationError("ACME_CHALLENGE_EXPIRED", "challenge expired during verification")
@@ -163,4 +165,34 @@ func (s *RegistrationService) recordProof(ctx context.Context, v *domain.DomainV
 	v.ValidatedAt = now
 	v.ReusableUntil = now.Add(proofWindow)
 	return s.agents.SaveDomainValidation(ctx, v)
+}
+
+// An issuer's challenge must be completed even when the account has ANS proof.
+func (s *RegistrationService) verifyOrderProof(ctx context.Context, reg *domain.AgentRegistration, id, ref string, challenges []domain.Challenge, deadline time.Time) ([]domain.ChallengeType, error) {
+	if len(challenges) == 0 {
+		return nil, s.requireProof(ctx, reg)
+	}
+	if ref == "" {
+		err := s.requireProof(ctx, reg)
+		if !errors.Is(err, domain.ErrConflict) {
+			return nil, err
+		}
+	}
+	verified, err := s.verifyChallengeArtifacts(ctx, reg.FQDN(), challenges)
+	if err != nil {
+		return nil, fmt.Errorf("acme verify: %w", err)
+	}
+	if len(verified) == 0 {
+		return nil, domain.NewValidationError("ACME_CHALLENGE_MISSING", "publish one DNS-01 or HTTP-01 challenge artifact")
+	}
+	v := &domain.HostValidation{
+		ID: id, OwnerID: reg.OwnerID, AgentID: reg.AgentID, Domain: reg.FQDN(),
+		Challenge: domain.Challenge{Type: verified[0]}, ExpiresAt: deadline,
+	}
+	if err := s.recordProof(ctx, v); err != nil {
+		return nil, err
+	}
+	reg.CertOrder.RecordVerifiedChallenge(verified[0])
+	s.logger.Info().Str("agentId", reg.AgentID).Str("challengeType", string(verified[0])).Msg("domain control verified")
+	return verified, nil
 }

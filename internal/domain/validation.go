@@ -2,9 +2,9 @@ package domain
 
 import "time"
 
-// DomainValidation binds a challenge and its immutable result to an account.
+// HostValidation binds a challenge and its immutable result to an account.
 // Multiple proofs may overlap. A new challenge never replaces a usable proof.
-type DomainValidation struct {
+type HostValidation struct {
 	ID, OwnerID, AgentID, Domain string
 	Challenge                    Challenge
 	ExpiresAt                    time.Time
@@ -12,6 +12,6 @@ type DomainValidation struct {
 	Invalidated                  bool
 }
 
-func (v *DomainValidation) Reusable(now time.Time) bool {
+func (v *HostValidation) Reusable(now time.Time) bool {
 	return v != nil && !v.Invalidated && !v.ValidatedAt.IsZero() && !now.Before(v.ValidatedAt) && now.Before(v.ReusableUntil)
 }

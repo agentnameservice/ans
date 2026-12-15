@@ -41,7 +41,7 @@ func registerRival(t *testing.T, fx *regFixture, ownerID, version string) string
 	if err != nil {
 		t.Fatalf("register rival: %v", err)
 	}
-	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID); err != nil {
 		t.Fatalf("rival verify-acme: %v", err)
 	}
 	return resp.Registration.AgentID
@@ -56,7 +56,7 @@ func driveToPendingDNS(t *testing.T, fx *regFixture) string {
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(ctx, resp.Registration.AgentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 	return resp.Registration.AgentID
@@ -103,7 +103,7 @@ func TestVerifyDNS_RivalActivatedMidSeal_LoserAborts(t *testing.T) {
 		}
 	}
 
-	_, err := fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	_, err := fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 
 	loser, err := fx.agents.FindByAgentID(ctx, loserID)
@@ -123,7 +123,7 @@ func TestVerifyDNS_RivalActivatedMidSeal_LoserAborts(t *testing.T) {
 
 	// No wedge: the loser's retry gets the same clean 409 (the host is
 	// genuinely held), not a mutual-409 deadlock.
-	_, err = fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	_, err = fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 }
 
@@ -171,7 +171,7 @@ func TestVerifyDNS_ConflictCancelledMidSeal_NotResurrected(t *testing.T) {
 		}
 	}
 
-	_, err := fx.svc.VerifyDNS(ctx, loserID, service.VerifyInput{})
+	_, err := fx.svc.VerifyDNS(ctx, loserID)
 	mustHostTaken(t, err)
 
 	loser, err := fx.agents.FindByAgentID(ctx, loserID)
@@ -207,7 +207,7 @@ func TestVerifyDNS_ConflictCancelRevokesLoserCerts(t *testing.T) {
 	}
 
 	winnerID := registerRival(t, fx, "owner-2", "2.0.0")
-	if _, err := fx.svc.VerifyDNS(ctx, winnerID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyDNS(ctx, winnerID); err != nil {
 		t.Fatalf("winner verify-dns: %v", err)
 	}
 

@@ -146,7 +146,7 @@ func TestRevoke_PendingDNS_CancelsWithoutTLEmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("verify-acme: %v", err)
 	}
 
@@ -207,7 +207,7 @@ func TestRevoke_FailedOrder_Cancellable(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err == nil {
+	if _, err := svc.VerifyACME(context.Background(), agentID); err == nil {
 		t.Fatal("precondition: verify-acme should fail terminally")
 	}
 
@@ -231,7 +231,7 @@ func TestRevoke_Cancel_InvalidReason(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := anyAgentID(t, fx, fx.req.AnsName)
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{}); err != nil {
+	if _, err := fx.svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatal(err)
 	}
 	_, err := fx.svc.Revoke(context.Background(), agentID, service.RevokeInput{

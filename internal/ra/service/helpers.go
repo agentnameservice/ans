@@ -45,13 +45,8 @@ import (
 // The handler-side conversion (toDomainDiscoveryProfiles) preserves
 // the nil-vs-empty distinction, but both nil and empty normalize to the
 // default here so the distinction no longer changes the outcome.
-//
-// V1 detection routes through isV1Lane (lifecycle.go) so a future
-// schema-version evolution updates one site, not several. The error
-// message references ValidDiscoveryProfiles() so adding a third profile
-// is a one-place change.
 func applyDiscoveryProfiles(reg *domain.AgentRegistration, req RegisterRequest) error {
-	if isV1Lane(req.SchemaVersion) {
+	if req.SchemaVersion == "V1" {
 		reg.DiscoveryProfiles = []domain.DiscoveryProfile{domain.DiscoveryProfileANSTXT}
 		return nil
 	}

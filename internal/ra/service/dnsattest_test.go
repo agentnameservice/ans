@@ -18,9 +18,7 @@ import (
 
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
-	"github.com/agentnameservice/ans/internal/ra/service"
 	event "github.com/agentnameservice/ans/internal/tl/event"
-	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
 // selectiveDNSVerifier answers per record against the set it was handed:
@@ -114,13 +112,13 @@ func activateWithHTTPSUnverified(
 		t.Fatalf("precondition: register should succeed; got: %v", err)
 	}
 	agentID := resp.Registration.AgentID
-	if _, err := fx.svc.VerifyACME(context.Background(), agentID, service.VerifyInput{SchemaVersion: schemaVersion}); err != nil {
+	if _, err := fx.svc.VerifyACME(context.Background(), agentID); err != nil {
 		t.Fatalf("precondition: verify-acme should pass the gate; got: %v", err)
 	}
 
 	fx.svc.WithDNSVerifier(v)
 
-	if _, err := fx.svc.VerifyDNS(context.Background(), agentID, service.VerifyInput{SchemaVersion: schemaVersion}); err != nil {
+	if _, err := fx.svc.VerifyDNS(context.Background(), agentID); err != nil {
 		t.Fatalf("an unpublished optional record must not block activation; verify-dns failed: %v", err)
 	}
 
@@ -176,121 +174,57 @@ func partitionHanded(handed []domain.ExpectedDNSRecord) (published, unpublished 
 	return published, unpublished
 }
 
-// TestVerifyDNS_SealedV2LeafOmitsUnpublishedOptionalRecord is the
-// regression this whole change exists for. The V2 leaf's
-// dnsRecordsProvisioned[] used to be built from the expected set, so an
-// operator who skipped the optional HTTPS got a signed, append-only claim
-// that they had published one.
-func TestVerifyDNS_SealedV2LeafOmitsUnpublishedOptionalRecord(t *testing.T) {
-	t.Parallel()
-	fx, handed := activateWithAbsentHTTPS(t, "")
-	published, unpublished := partitionHanded(handed)
+func TestVerifyDNS_UnpublishedOptionalRecord(t *testing.T) {
+	for _, api := range []string{"V1", "V2"} {
+		t.Run(api, func(t *testing.T) {
+			fx, handed := activateWithAbsentHTTPS(t, api)
+			published, unpublished := partitionHanded(handed)
 
-	var attested []event.DNSRecord
-	sawV2 := false
-	for _, s := range fx.sealer.sealed() {
-		if s.SchemaVersion != event.SchemaVersion {
-			continue
-		}
-		var ev event.Event
-		if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
-			t.Fatalf("unmarshal inner V2 event: %v", err)
-		}
-		if ev.EventType != event.TypeAgentRegistered {
-			continue
-		}
-		sawV2 = true
-		if ev.Attestations == nil {
-			t.Fatal("V2 AGENT_REGISTERED must carry attestations")
-		}
-		attested = ev.Attestations.DNSRecordsProvisioned
-	}
-	if !sawV2 {
-		t.Fatal("expected a sealed V2 AGENT_REGISTERED event")
-	}
+			var attested []event.DNSRecord
+			sawV3 := false
+			for _, s := range fx.sealer.sealed() {
+				if s.SchemaVersion != event.SchemaVersionV3 {
+					continue
+				}
+				var ev event.Event
+				if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
+					t.Fatalf("unmarshal inner V3 event: %v", err)
+				}
+				if ev.EventType != event.TypeAgentRegistered {
+					continue
+				}
+				sawV3 = true
+				if ev.Attestations == nil {
+					t.Fatal("V3 AGENT_REGISTERED must carry attestations")
+				}
+				attested = ev.Attestations.DNSRecordsProvisioned
+			}
+			if !sawV3 {
+				t.Fatal("expected a sealed V3 AGENT_REGISTERED event")
+			}
 
-	inLeaf := make(map[string]bool, len(attested))
-	for _, r := range attested {
-		inLeaf[r.Name+"|"+r.Type+"|"+r.Data] = true
-	}
-	for _, r := range unpublished {
-		key := r.Name + "|" + string(r.Type) + "|" + r.Value
-		if inLeaf[key] {
-			t.Errorf("leaf attests %s %s, which DNS did not answer with", r.Type, r.Name)
-		}
-	}
-	for _, r := range published {
-		key := r.Name + "|" + string(r.Type) + "|" + r.Value
-		if !inLeaf[key] {
-			t.Errorf("leaf is missing %s %s, which DNS did answer with", r.Type, r.Name)
-		}
-	}
-	// Count check catches the other direction: a record in the leaf that
-	// verify-dns never asked about.
-	if len(attested) != len(published) {
-		t.Errorf("leaf record count: got %d want %d (attested %+v)", len(attested), len(published), attested)
-	}
-}
-
-// TestVerifyDNS_SealedV1LeafOmitsUnpublishedOptionalRecord covers the
-// other lane. V1's dnsRecordsProvisioned is a map[name]data, built by a
-// separate builder, so the shared filter needs pinning on both sides.
-func TestVerifyDNS_SealedV1LeafOmitsUnpublishedOptionalRecord(t *testing.T) {
-	t.Parallel()
-	fx, handed := activateWithAbsentHTTPS(t, eventv1.SchemaVersion)
-	published, unpublished := partitionHanded(handed)
-
-	var attested map[string]string
-	sawV1 := false
-	for _, s := range fx.sealer.sealed() {
-		if s.SchemaVersion != eventv1.SchemaVersion {
-			continue
-		}
-		var ev eventv1.Event
-		if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
-			t.Fatalf("unmarshal inner V1 event: %v", err)
-		}
-		if ev.EventType != eventv1.TypeAgentRegistered {
-			continue
-		}
-		sawV1 = true
-		if ev.Attestations == nil {
-			t.Fatal("V1 AGENT_REGISTERED must carry attestations")
-		}
-		attested = ev.Attestations.DNSRecordsProvisioned
-	}
-	if !sawV1 {
-		t.Fatal("expected a sealed V1 AGENT_REGISTERED event")
-	}
-
-	// V1 keys on name alone, so a dropped record only proves anything if
-	// no surviving record shares its owner name.
-	publishedNames := make(map[string]bool, len(published))
-	for _, r := range published {
-		publishedNames[r.Name] = true
-		if attested[r.Name] != r.Value {
-			t.Errorf("V1 map for %s: got %q want %q", r.Name, attested[r.Name], r.Value)
-		}
-	}
-	for _, r := range unpublished {
-		if publishedNames[r.Name] {
-			continue
-		}
-		if _, ok := attested[r.Name]; ok {
-			t.Errorf("V1 map attests %s, which DNS did not answer with", r.Name)
-		}
-	}
-	// The skip above exists because V1 keys on name alone, but if it fired
-	// for every dropped record the negative assertion would be vacuous and
-	// this test would pin nothing. Fail loudly rather than pass silently.
-	provedSomething := false
-	for _, r := range unpublished {
-		if !publishedNames[r.Name] {
-			provedSomething = true
-		}
-	}
-	if len(unpublished) > 0 && !provedSomething {
-		t.Fatal("vacuous: every dropped record shares an owner name with a surviving one, so nothing was asserted")
+			inLeaf := make(map[string]bool, len(attested))
+			for _, r := range attested {
+				inLeaf[r.Name+"|"+r.Type+"|"+r.Data] = true
+			}
+			for _, r := range unpublished {
+				key := r.Name + "|" + string(r.Type) + "|" + r.Value
+				if inLeaf[key] {
+					t.Errorf("leaf attests %s %s, which DNS did not answer with", r.Type, r.Name)
+				}
+			}
+			for _, r := range published {
+				key := r.Name + "|" + string(r.Type) + "|" + r.Value
+				if !inLeaf[key] {
+					t.Errorf("leaf is missing %s %s, which DNS did answer with", r.Type, r.Name)
+				}
+			}
+			// Count check catches the other direction: a record in the leaf that
+			// verify-dns never asked about.
+			if len(attested) != len(published) {
+				t.Errorf("leaf record count: got %d want %d (attested %+v)", len(attested), len(published), attested)
+			}
+		})
 	}
 }
 
@@ -313,26 +247,26 @@ func TestVerifyDNS_LookupFailureOnOptionalRecordStillActivatesAndNarrows(t *test
 	published, unverified := partitionHanded(handed)
 
 	var attested []event.DNSRecord
-	sawV2 := false
+	sawV3 := false
 	for _, s := range fx.sealer.sealed() {
-		if s.SchemaVersion != event.SchemaVersion {
+		if s.SchemaVersion != event.SchemaVersionV3 {
 			continue
 		}
 		var ev event.Event
 		if err := json.Unmarshal(s.InnerCanonical, &ev); err != nil {
-			t.Fatalf("unmarshal inner V2 event: %v", err)
+			t.Fatalf("unmarshal inner V3 event: %v", err)
 		}
 		if ev.EventType != event.TypeAgentRegistered {
 			continue
 		}
-		sawV2 = true
+		sawV3 = true
 		if ev.Attestations == nil {
-			t.Fatal("V2 AGENT_REGISTERED must carry attestations")
+			t.Fatal("V3 AGENT_REGISTERED must carry attestations")
 		}
 		attested = ev.Attestations.DNSRecordsProvisioned
 	}
-	if !sawV2 {
-		t.Fatal("expected a sealed V2 AGENT_REGISTERED event")
+	if !sawV3 {
+		t.Fatal("expected a sealed V3 AGENT_REGISTERED event")
 	}
 
 	inLeaf := make(map[string]bool, len(attested))
