@@ -222,6 +222,17 @@ func TestAgentEndpoint_ValidateHostMatch(t *testing.T) {
 		assert.NoError(t, e.ValidateHostMatch("agent.example.com"))
 	})
 
+	t.Run("metadata must use the same host", func(t *testing.T) {
+		ep := e
+		ep.DocumentationURL = "https://docs.example.com"
+		ep.MetadataURL = "https://AGENT.example.com:8443/card"
+		require.NoError(t, ep.ValidateHostMatch("agent.example.com"))
+		ep.MetadataURL = "https://cdn.example.com/card"
+		var problem *Error
+		require.ErrorAs(t, ep.ValidateHostMatch("agent.example.com"), &problem)
+		require.Equal(t, "ENDPOINT_HOST_MISMATCH", problem.Code)
+	})
+
 	t.Run("mismatched host", func(t *testing.T) {
 		assert.ErrorIs(t, e.ValidateHostMatch("other.example.com"), ErrValidation)
 	})
@@ -271,7 +282,9 @@ func TestAgentEndpoints_Validate(t *testing.T) {
 				{Protocol: ProtocolMCP, AgentURL: "https://agent.example.com/x"},
 			},
 		}
-		assert.ErrorIs(t, e.Validate(fqdn), ErrValidation)
+		var problem *Error
+		require.ErrorAs(t, e.Validate(fqdn), &problem)
+		require.Equal(t, "DUPLICATE_PROTOCOL", problem.Code)
 	})
 
 	t.Run("host mismatch", func(t *testing.T) {

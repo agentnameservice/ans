@@ -146,26 +146,27 @@ func (e AgentEndpoint) Validate() error {
 	return nil
 }
 
-// ValidateHostMatch checks that the endpoint URL's hostname matches the expected FQDN.
+// ValidateHostMatch applies the registration host to both protocol URLs.
+// Documentation links may point to a separate site.
 func (e AgentEndpoint) ValidateHostMatch(expectedFQDN string) error {
-	parsed, err := url.Parse(e.AgentURL)
+	if err := matchEndpointHost(e.AgentURL, "agentUrl", expectedFQDN); err != nil {
+		return err
+	}
+	if e.MetadataURL != "" {
+		return matchEndpointHost(e.MetadataURL, "metaDataUrl", expectedFQDN)
+	}
+	return nil
+}
+
+func matchEndpointHost(raw, field, expected string) error {
+	parsed, err := url.Parse(raw)
 	if err != nil {
-		return NewValidationError(
-			"INVALID_ENDPOINT",
-			fmt.Sprintf("cannot parse agentUrl: %v", err),
-		)
+		return NewValidationError("INVALID_ENDPOINT", fmt.Sprintf("cannot parse %s: %v", field, err))
 	}
-
-	hostname := strings.ToLower(parsed.Hostname())
-	expected := strings.ToLower(expectedFQDN)
-
-	if hostname != expected {
-		return NewValidationError(
-			"ENDPOINT_HOST_MISMATCH",
-			fmt.Sprintf("endpoint hostname %q does not match agent FQDN %q", hostname, expected),
-		)
+	if !strings.EqualFold(parsed.Hostname(), expected) {
+		return NewValidationError("ENDPOINT_HOST_MISMATCH",
+			fmt.Sprintf("%s hostname %q does not match agent FQDN %q", field, parsed.Hostname(), expected))
 	}
-
 	return nil
 }
 
@@ -181,12 +182,6 @@ func (ae AgentEndpoints) Validate(expectedFQDN string) error {
 		return NewValidationError("INVALID_ENDPOINTS", "at least one endpoint is required")
 	}
 
-	// Check for duplicate protocol+URL pairs.
-	type key struct {
-		protocol Protocol
-		url      string
-	}
-	seen := make(map[key]bool, len(ae.Endpoints))
 	protocols := make(map[Protocol]bool, len(ae.Endpoints))
 
 	for _, ep := range ae.Endpoints {
@@ -197,15 +192,6 @@ func (ae AgentEndpoints) Validate(expectedFQDN string) error {
 		if err := ep.ValidateHostMatch(expectedFQDN); err != nil {
 			return err
 		}
-
-		k := key{protocol: ep.Protocol, url: ep.AgentURL}
-		if seen[k] {
-			return NewValidationError(
-				"DUPLICATE_ENDPOINT",
-				fmt.Sprintf("duplicate endpoint: protocol=%s url=%s", ep.Protocol, ep.AgentURL),
-			)
-		}
-		seen[k] = true
 
 		if protocols[ep.Protocol] {
 			return NewValidationError(
