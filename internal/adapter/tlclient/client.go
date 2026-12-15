@@ -39,11 +39,7 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
-// AppendResult is the parsed success response from the TL's ingest
-// endpoint — same JSON shape on both V1 and V2 lanes. `LogID`,
-// `Message`, and `Success` mirror the reference TL's
-// AgentEventResponse; the remaining fields are ans-specific
-// additions carrying the Merkle-tree position.
+// AppendResult is the common acknowledgement for new and duplicate submissions.
 type AppendResult struct {
 	LogID     string `json:"logId"`
 	Message   string `json:"message"`
@@ -106,9 +102,6 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 // Append POSTs the given inner-event canonical bytes to the TL's
 // ingest lane for the named schema version, with the producer's
 // detached-JWS signature in the X-Signature header.
-//
-// schemaVersion selects the URL path
-// (`/v1/internal/agents/event` vs `/v2/internal/agents/event`).
 //
 // The caller is responsible for the outbox-replay invariant: `body`
 // and `producerSig` must be the exact bytes that were originally
@@ -296,20 +289,8 @@ func (c *Client) SealIdentityEvent(ctx context.Context, innerCanonical []byte, p
 	}
 }
 
-// SealAgentEvent submits a producer-signed AGENT event on the V1 or V2
-// ingest lane and returns only after the TL acknowledges the seal — the
-// client half of seal-before-success for agent ACTIVATION (ANS-1 §12.3:
-// "the RA MUST NOT activate without a sealed event"). Used by the
-// registration service to seal AGENT_REGISTERED inline at verify-dns,
-// before the agent is reported ACTIVE. On success it returns the
-// TL-assigned logId from the ack — the activation path persists it on a
-// pre-delivered outbox row so the sealed event surfaces on the
-// agent-events feed (which gates on log_id) without riding the worker.
-// Error mapping mirrors SealIdentityEvent: transient → TL_UNAVAILABLE
-// (retryable, nothing consumed — the activation can be retried),
-// permanent → TL_REJECTED_EVENT (the RA produced an event the TL refuses
-// — a pipeline bug operators must see). schemaVersion selects the lane
-// ("V1" or "V2").
+// SealAgentEvent waits for TL acknowledgement before the RA may activate
+// a registration. The returned log ID also identifies the activation in the feed.
 func (c *Client) SealAgentEvent(ctx context.Context, schemaVersion string, innerCanonical []byte, producerSig string) (string, error) {
 	res, err := c.Append(ctx, schemaVersion, innerCanonical, producerSig)
 	if err != nil {

@@ -94,25 +94,12 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 	}, nil
 }
 
-// isTerminal returns true for statuses that should NOT receive status
-// tokens — the reference uses 410 Gone for these. REVOKED and
-// EXPIRED are the terminal set; DEPRECATED is not terminal (the
-// agent is still reachable, just scheduled for rotation).
+// Expired and revoked registrations cannot receive a current status token.
 func isTerminal(status string) bool {
 	return status == "REVOKED" || status == "EXPIRED"
 }
 
-// buildStatusClaims extracts the cert fingerprints + metadata hashes
-// from the event's attestation block. The attestation shape is the
-// one defined in `internal/tl/event/event.go` — identityCerts[],
-// serverCerts[], metadataHashes{}, dnsRecordsProvisioned[].
-//
-// `rec.RawEvent` is the JCS-canonical *outer envelope* bytes
-// (`{payload:{logId, producer:{event, keyId, signature}}, schemaVersion,
-// signature}`), so attestations live at
-// `payload.producer.event.attestations`. Drilling that path manually
-// here keeps the function schema-agnostic — it does the same job for
-// V1 and V2 envelopes.
+// Status claims use the same eligible certificate evidence as the badge.
 func buildStatusClaimsAt(rec *sqlitetl.EventRecord, status string, now time.Time) (*receipt.StatusTokenClaims, error) {
 	var env map[string]any
 	if err := json.Unmarshal([]byte(rec.RawEvent), &env); err != nil {
@@ -130,9 +117,9 @@ func buildStatusClaimsAt(rec *sqlitetl.EventRecord, status string, now time.Time
 		return claims, nil
 	}
 	// Attestation cert-list shape is schema-dependent:
-	//   V2 → `identityCerts[]` / `serverCerts[]` (unified arrays).
+	//   V2, V3 → `identityCerts[]` / `serverCerts[]` (unified arrays).
 	//   V1 → `validIdentityCerts[]` / `validServerCerts[]` (rotation arrays)
-	// Prefer V2; fall back to V1.
+	// V1 uses the rotation arrays when available.
 	var expiry time.Time
 	var err error
 	claims.ValidIdentityCerts, expiry, err = currentCertFingerprints(certFamily(attest, "identityCerts", "validIdentityCerts", "identityCert"), now)

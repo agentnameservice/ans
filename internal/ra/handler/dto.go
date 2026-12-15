@@ -163,19 +163,14 @@ func buildRegistrationPendingBlock(reg *domain.AgentRegistration, r *http.Reques
 	case domain.StatusPendingValidation:
 		base := schemeOf(r) + "://" + r.Host + "/v2/ans/agents/" + reg.AgentID
 		if reg.CertOrder.State == domain.OrderStateFailed {
-			// Terminal provider failure. The dead challenges are not
-			// worth relaying, and CONFIGURE_DNS/VALIDATE_DOMAIN would
-			// loop the operator into a verify-acme that only returns
-			// CERT_ORDER_FAILED. The actionable step is to cancel and
-			// register a new version (the ANS name is immutable once
-			// used).
+			// A terminal issuer failure leaves no challenge the owner can complete.
 			return &registrationPendingResponse{
 				AgentID: reg.AgentID,
 				Status:  registrationStatusPendingCerts,
 				AnsName: reg.AnsName.String(),
 				NextSteps: []nextStepDTO{
 					{Action: "CANCEL",
-						Description: "Certificate issuance failed — cancel this registration (POST /revoke) and register a new version",
+						Description: "Certificate issuance failed. Cancel this registration with POST /revoke before registering again.",
 						Endpoint:    base + "/revoke"},
 				},
 				ExpiresAt: rfc3339Zero(reg.CertOrder.ExpiresAt),

@@ -203,9 +203,7 @@ func (h *V1RegistrationHandler) Register(w http.ResponseWriter, r *http.Request)
 		ServerCsrPEM:              req.ServerCSRPEM,
 		ServerCertificatePEM:      req.ServerCertificatePEM,
 		ServerCertificateChainPEM: req.ServerCertificateChainPEM,
-		// V1 route ⇒ V1 outbox lane. The service stamps
-		// `schema_version = "V1"` on the outbox row so the worker
-		// POSTs to /v1/internal/agents/event on the TL.
+		// The management API selects the ANS_TXT discovery profile.
 		SchemaVersion: "V1",
 	})
 	if err != nil {

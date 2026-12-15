@@ -109,11 +109,7 @@ func (h *Handlers) WithLogger(logger zerolog.Logger) *Handlers {
 // chi routes the specific path to our handler instead of attempting
 // to serve a (non-existent) `root-keys` file from the tile root.
 func (h *Handlers) Mount(r chi.Router, tileRoot string) {
-	// Ingest — two lanes for the two envelope schemas. V1 matches
-	// the reference TL byte-for-byte (swagger §13
-	// `/v1/internal/agents/event`); V2 is the ans-only lane the
-	// RA's `/v2/*` routes feed. Each handler rejects the wrong
-	// schema at parse time inside the codec.
+	// Keep each ingest path available for already-signed submissions.
 	r.Post("/v1/internal/agents/event", h.AppendEventV1)
 	r.Post("/v2/internal/agents/event", h.AppendEventV2)
 	r.Post("/v3/internal/agents/event", h.AppendEventV3)
@@ -168,25 +164,8 @@ func (h *Handlers) Mount(r chi.Router, tileRoot string) {
 	r.Method(http.MethodGet, "/tile/*", tileFS)
 }
 
-// AppendEventV1 handles POST /v1/internal/agents/event — ingest for
-// V1-schema producer events. Exact path match with the reference TL.
-//
-// AppendEventV2 handles POST /v2/internal/agents/event — ingest for
-// V2-schema producer events (ans-only, emitted by the RA's `/v2/*`
-// routes).
-//
-// Contract (both):
-//
-//   - Body is the JCS-canonicalized producer-event JSON — not an
-//     envelope; the TL wraps. Max 256 KiB.
-//   - X-Signature header is a detached JWS over the body, signed by
-//     the producer (RA). Missing → 422 NO_PRODUCER_SIGNATURE.
-//
-// The handler does no JSON decoding — the raw bytes go straight to the
-// service so canonicalization happens exactly once, at the sig-verify
-// boundary. The version guard lives one layer down, inside the
-// codec's ParseAndBuild (a body whose `eventType` can't be parsed as
-// the target schema's enum fails validation and returns 422).
+// Each route accepts a raw inner event and a detached X-Signature.
+// The TL verifies the producer before wrapping the event in its envelope.
 
 // AppendEventV1 is the V1 ingest entrypoint.
 func (h *Handlers) AppendEventV1(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +177,7 @@ func (h *Handlers) AppendEventV2(w http.ResponseWriter, r *http.Request) {
 	h.appendEvent(w, r, h.log.AppendV2)
 }
 
+// AppendEventV3 accepts V3 agent snapshots and revocations.
 func (h *Handlers) AppendEventV3(w http.ResponseWriter, r *http.Request) {
 	h.appendEvent(w, r, h.log.AppendV3)
 }

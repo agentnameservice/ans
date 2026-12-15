@@ -19,20 +19,8 @@ import (
 	"github.com/agentnameservice/ans/internal/tl/event"
 )
 
-// OutboxEnqueuer is the subset of the SQLite OutboxStore the
-// RegistrationService depends on. Kept narrow on purpose: a test can
-// substitute a fake without pulling in a real DB handle, and a future
-// cloud-adapter (SNS, Kafka) can implement Enqueue without claiming
-// the rest of the OutboxStore surface.
-//
-// `schemaVersion` identifies which envelope shape the RA serialized
-// the payload for ("V1", "V2" or "V3") so the outbox worker can POST to
-// the matching TL ingest lane.
-//
-// When the caller is inside a `port.UnitOfWork.Run`, the active
-// transaction is threaded through `ctx`; the SQLite implementation
-// picks it up automatically. No explicit `*sql.Tx` parameter — that
-// would leak SQL details into the port.
+// OutboxEnqueuer keeps the original route and signed bytes for each
+// delivery. Mutations join the unit of work carried by the context.
 type OutboxEnqueuer interface {
 	RejectActivationAttempt(ctx context.Context, agentID string) error
 	NextCancelledActivation(ctx context.Context, now time.Time) (agentID, signature string, err error)

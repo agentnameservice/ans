@@ -1,9 +1,5 @@
-// Package event defines the V1 Transparency Log event envelope and the
-// canonicalization / leaf-hash rules the TL and its verifiers rely on.
-//
-// The schema mirrors the reference TL's V1 event envelope
-// byte-for-byte. Shape is a contract — any deviation breaks offline
-// verifiers.
+// Package event defines V2 and V3 agent event envelopes and the
+// canonicalization and leaf-hash rules shared with verifiers.
 //
 // Life-cycle of an envelope:
 //
@@ -46,32 +42,17 @@ const (
 	SchemaVersionV3 = "V3"
 )
 
-// Type classifies an ANS lifecycle event. Values match the reference
-// RA's `EventType` enum. The TL accepts any string (it just parses
-// and stores), but the producer side is authoritative for which
-// tokens are legitimate event types on the wire.
+// Type classifies a signed lifecycle event. WARNING and EXPIRED are
+// computed when reading certificate evidence.
 type Type string
 
-// V2 lane uses the same four-value eventType enum as V1: the RA
-// emits a single terminal leaf per lifecycle transition, and the TL
-// derives WARNING / EXPIRED at read time from the attested cert
-// expiry. No intermediate (AGENT_REGISTRATION / DOMAIN_VALIDATION /
-// AGENT_ACTIVE) events exist on either lane.
-//
-// What V2 changes relative to V1 is the envelope's attestation
-// *shape* — singleton + rotation-array cert pairs collapse into
-// `identityCerts[]` / `serverCerts[]`, and the DNS-records map
-// becomes a typed `dnsRecordsProvisioned[]` array — NOT the event
-// type enum. See the CLAUDE.md "Event envelope attestations shape"
-// deviation row.
 const (
 	// TypeAgentRegistered — agent transitioned to ACTIVE (certs
 	// issued + DNS provisioned + domain validated). Single terminal
 	// "registration complete" leaf; emitted once at verify-dns.
 	TypeAgentRegistered Type = "AGENT_REGISTERED"
 
-	// TypeAgentRenewed — a server or identity certificate renewal cycle
-	// completed. Emitted once per renewal.
+	// TypeAgentRenewed covers additions, replacements and retirements.
 	TypeAgentRenewed Type = "AGENT_RENEWED"
 
 	// TypeAgentRevoked — the agent was revoked (by the owner or
@@ -98,7 +79,6 @@ func (t Type) IsValid() bool {
 }
 
 // Envelope is the top-level structure appended to the Merkle tree.
-// Byte-for-byte compatible with the reference TL's V1 event envelope.
 type Envelope struct {
 	Payload       *Payload `json:"payload,omitempty"`
 	SchemaVersion string   `json:"schemaVersion,omitempty"`
@@ -176,24 +156,13 @@ type DNSRecord struct {
 	Name string `json:"name"`
 	Data string `json:"data"`
 	Type string `json:"type"`
-	// DNSSECVerified is true when the RA's verifier observed the
-	// DNSSEC authenticated-data bit on the response that produced
-	// this attestation. Set on TLSA, SVCB, and HTTPS records, whose
-	// lookups capture the AD bit; absent on TXT, which doesn't, and
-	// absent on any lookup where the resolver chain didn't validate.
-	// Because DNSSEC signs RRsets, records sharing an owner name and
-	// type share one AD bit. `omitempty` so the field drops out
-	// unless true — matches V1 byte-for-byte when zero.
+	// DNSSEC authenticates a whole RRset. All observations with the
+	// same owner and type share the resolver's authenticated-data bit.
 	DNSSECVerified bool `json:"dnssecVerified,omitempty"`
 }
 
-// CertificateInfo describes one certificate by fingerprint + type + expiry.
-//
-// `fingerprint` is the textual algorithm-prefixed digest ("SHA256:<hex>")
-// so verifiers can match without knowing which hash we used.
-// `type` is a textual classification ("X509-OV-CLIENT" for identity
-// certs, "X509-DV-SERVER" for BYOC server certs, or any operator-
-// assigned value). `notAfter` is the cert's validity end in RFC3339.
+// CertificateInfo preserves admission facts for a single binding.
+// An absent SharedKey means the admission decision was not recorded.
 type CertificateInfo struct {
 	Fingerprint            string `json:"fingerprint"`
 	CertType               string `json:"type"`

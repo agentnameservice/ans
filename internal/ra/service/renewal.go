@@ -448,8 +448,7 @@ func (s *RegistrationService) finalizeBYOCRenewal(
 	return &VerifyRenewalACMEResult{Renewal: r, Sync: true}, nil
 }
 
-// commitCertificateRenewal stores the complete valid-certificate event in the
-// same transaction as the certificate and completed renewal.
+// Commit the signed snapshot, certificate and completed renewal together.
 func (s *RegistrationService) commitCertificateRenewal(
 	ctx context.Context, reg *domain.AgentRegistration, r *domain.ServerCertificateRenewal,
 	cert *domain.ByocServerCertificate, signedCSR *domain.AgentCSR,

@@ -149,22 +149,17 @@ func (s *LogService) WithClock(fn func() time.Time) { s.nowFn = fn }
 // WithUUIDFn overrides the logId generator (for tests).
 func (s *LogService) WithUUIDFn(fn func() (string, error)) { s.uuidFn = fn }
 
-// AppendV2 ingests a V2-schema producer event. Wired to the
-// `POST /v2/internal/agents/event` route. The RA's V2 routes
-// (`/v2/ans/agents/*`) sign and submit events in this shape.
+// AppendV2 retains the original route for V2 submissions and retries.
 func (s *LogService) AppendV2(ctx context.Context, in AppendInput) (*AppendResult, error) {
 	return s.append(ctx, in, agentCodec{})
 }
 
+// AppendV3 ingests new agent lifecycle events from both management APIs.
 func (s *LogService) AppendV3(ctx context.Context, in AppendInput) (*AppendResult, error) {
 	return s.append(ctx, in, agentCodec{v3: true})
 }
 
-// AppendV1 ingests a V1-schema producer event. Wired to the
-// `POST /v1/internal/agents/event` route — the reference TL's
-// original ingest path, still the only shape the reference RA emits.
-// The RA's V1 routes (`/v1/agents/*`) sign and submit events in this
-// shape to match the reference byte-for-byte.
+// AppendV1 retains the original route for V1 submissions and retries.
 func (s *LogService) AppendV1(ctx context.Context, in AppendInput) (*AppendResult, error) {
 	return s.append(ctx, in, v1Codec{})
 }
@@ -334,11 +329,7 @@ func (s *LogService) completeAppend(ctx context.Context, env event.Signable, eve
 	return &AppendResult{LogID: logID, LeafIndex: res.LeafIndex, LeafHash: res.LeafHash, TreeSize: res.LeafIndex + 1}, nil
 }
 
-// setOuterSignature populates the envelope's outer TL-attestation
-// signature. Both V1 and V2 envelopes expose a public `Signature`
-// field, so we type-switch once here rather than widening
-// `event.Signable` with a `SetSignature(string)` method that would
-// leak a write-side concern into every read-side consumer of View.
+// Attach the TL signature only after signing the envelope without it.
 func setOuterSignature(env event.Signable, sig string) error {
 	switch e := env.(type) {
 	case *event.Envelope:

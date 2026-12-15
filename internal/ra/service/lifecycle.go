@@ -413,19 +413,19 @@ func (s *RegistrationService) gateOrderChallenges(
 	switch {
 	case order.IsZero():
 		return nil, domain.NewValidationError("ACME_CHALLENGE_MISSING",
-			"registration has no persisted domain-control proof; register a new version")
+			"Registration has no saved challenge. Cancel it before registering again.")
 	case order.State == domain.OrderStateIssuing && order.VerifiedChallenge.IsValid():
 		return nil, s.requireProof(ctx, reg)
 	case order.State == domain.OrderStateFailed:
 		return nil, domain.NewValidationError("CERT_ORDER_FAILED",
-			"certificate order failed terminally; cancel this registration (POST /revoke) and register a new version")
+			"Certificate issuance failed. Cancel this registration with POST /revoke before registering again.")
 	case order.State != domain.OrderStatePending && order.State != domain.OrderStateIssuing:
 		return nil, domain.NewValidationError("ACME_CHALLENGE_MISSING",
 			"registration has no pending order with verifiable domain-control proof")
 	}
 	if order.IsExpired(now) {
 		return nil, domain.NewValidationError("ACME_CHALLENGE_EXPIRED",
-			"the domain-control challenge window has expired; this registration will auto-expire — register a new version to retry")
+			"The challenge window has closed. Register again after this pending registration expires.")
 	}
 	return s.verifyOrderProof(ctx, reg, "registration:"+reg.AgentID, order.OrderRef, order.Challenges, order.ExpiresAt)
 }
@@ -758,18 +758,8 @@ func (s *RegistrationService) VerifyDNS(ctx context.Context, agentID string) (*V
 			Msg("omitting unverified optional DNS records from the activation attestation")
 	}
 
-	// Seal-before-success (ANS-1 §12.3: "the RA MUST NOT activate without a
-	// sealed event (step (d) is the point of no return)"). AGENT_REGISTERED
-	// is the single terminal transition that marks the agent live in the
-	// log; we submit it to the TL INLINE and report the agent ACTIVE only
-	// after the TL acknowledges the seal — mirroring the identity lane. A
-	// failed seal IS a failed activation: the prepared evidence persists, the agent
-	// stays PENDING_DNS, and the operator retries verify-dns once the TL is
-	// reachable. This is what makes a downstream catalog entry's
-	// SCITT-receipt/badge links point at TL records that actually exist.
-	// (Both lanes emit the same eventType token in version-specific
-	// envelope shapes; the seal runs outside the tx so the network round
-	// trip never holds the SQLite write lock.)
+	// Wait for the seal outside the database transaction. Commit only if
+	// this registration still owns the name and can become active.
 	sealed, err := s.sealActivationEvent(ctx, reg, attested, perRecord, now)
 	if err != nil {
 		return nil, err
