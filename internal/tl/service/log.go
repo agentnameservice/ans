@@ -21,6 +21,7 @@ import (
 
 	sqlitetl "github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/tl/event"
 	identityevent "github.com/agentnameservice/ans/internal/tl/event/identity"
@@ -152,7 +153,11 @@ func (s *LogService) WithUUIDFn(fn func() (string, error)) { s.uuidFn = fn }
 // `POST /v2/internal/agents/event` route. The RA's V2 routes
 // (`/v2/ans/agents/*`) sign and submit events in this shape.
 func (s *LogService) AppendV2(ctx context.Context, in AppendInput) (*AppendResult, error) {
-	return s.append(ctx, in, v2Codec{})
+	return s.append(ctx, in, agentCodec{})
+}
+
+func (s *LogService) AppendV3(ctx context.Context, in AppendInput) (*AppendResult, error) {
+	return s.append(ctx, in, agentCodec{v3: true})
 }
 
 // AppendV1 ingests a V1-schema producer event. Wired to the
@@ -234,22 +239,10 @@ func (s *LogService) append(ctx context.Context, in AppendInput, codec envelopeC
 		if gerr != nil {
 			return nil, gerr
 		}
-		lh, lerr := rec.LeafHashBytes()
-		if lerr != nil {
-			return nil, lerr
+		if rec.SchemaVersion != env.Version() {
+			return nil, domain.NewConflictError("AGENT_STATE_CONFLICT", "retry a sealed event on its original route")
 		}
-		// TreeSize on a duplicate is the *current* tree size, not
-		// `existingIdx + 1`. If N events were appended after this
-		// leaf, existingIdx + 1 understates the real tree, which
-		// would lie to a client trying to fetch a receipt against a
-		// specific size. Read from the mirrored checkpoint cache.
-		return &AppendResult{
-			LogID:     rec.LogID,
-			LeafIndex: existingIdx,
-			LeafHash:  lh,
-			Duplicate: true,
-			TreeSize:  s.currentTreeSize(ctx, existingIdx),
-		}, nil
+		return s.duplicateResult(ctx, rec)
 	}
 	if err := s.checkAgentState(ctx, env, innerCanonical); err != nil {
 		s.logger.Warn().Err(err).Str("ansName", env.AnsName()).Str("eventType", env.EventType()).Msg("agent event rejected")

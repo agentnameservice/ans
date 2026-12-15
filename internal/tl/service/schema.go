@@ -61,21 +61,7 @@ func NewSchemaService() (*SchemaService, error) {
 // Get returns the JSON-schema bytes for the requested version, or
 // domain.ErrNotFound (→ 404) when the version isn't known.
 //
-// We ship three versions, all sharing the reference's flat
-// `{logId, producer}` top-level shape with draft-07 + `definitions`:
-//
-//   - V0, V1 — structural mirrors of the reference TL's schema
-//     endpoints so historical verifiers work against us unchanged.
-//     The `version` field's pattern is the one ans-wide deviation:
-//     `^\d+\.\d+\.\d+$` (bare semver) instead of the reference's
-//     `^v\d+\.\d+\.\d+$` — see the "TXT-payload version format"
-//     deviation in CLAUDE.md, which states the v-prefixed form only
-//     lives inside the ANS name's hostname label.
-//   - V2    — V1-shape extended with the attestation deviations this
-//     build actually emits: unified `identityCerts[]` /
-//     `serverCerts[]` arrays (replacing V1's singleton +
-//     rotation-window pair) and typed `dnsRecordsProvisioned[]`
-//     records (replacing V1's `map[name]value`).
+// V0 through V2 remain available for verifying historical envelopes.
 func (s *SchemaService) Get(_ context.Context, version string) ([]byte, error) {
 	body, ok := s.schemas[version]
 	if !ok {

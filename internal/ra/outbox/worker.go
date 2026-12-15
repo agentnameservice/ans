@@ -186,7 +186,7 @@ func (w *Worker) process(ctx context.Context, ev *sqlite.OutboxEvent) {
 		return
 	}
 
-	if ev.SchemaVersion != "V1" && ev.SchemaVersion != "V2" {
+	if ev.SchemaVersion != "V1" && ev.SchemaVersion != "V2" && ev.SchemaVersion != "V3" {
 		// Pre-migration rows default to V2 at the column level, but
 		// if a row somehow lacks a version (manual insert, bad
 		// fixture), bail rather than guess — guessing risks posting

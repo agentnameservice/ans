@@ -17,8 +17,8 @@
           "type": "string"
         },
         "version": {
-          "description": "Semantic version of the agent",
-          "pattern": "^\\d+\\.\\d+\\.\\d+$",
+          "description": "Agent version as signed. Sealed events use both bare and v-prefixed versions.",
+          "pattern": "^v?\\d+\\.\\d+\\.\\d+$",
           "type": "string"
         }
       },
@@ -29,10 +29,17 @@
       "type": "object"
     },
     "Attestations": {
-      "description": "V2 attestations: `identityCerts[]` / `serverCerts[]` collapse V1's singleton + rotation-window pair into one ordered array per cert family (single-cert case is a one-element array). `dnsRecordsProvisioned` becomes a typed array of `{name, data, type}` records (V1 used `map[name]value`). See CLAUDE.md \"Event envelope `attestations` shape\" deviation.",
+      "not": {
+        "anyOf": [
+          { "required": ["identityCert"] },
+          { "required": ["serverCert"] },
+          { "required": ["validIdentityCerts"] },
+          { "required": ["validServerCerts"] }
+        ]
+      },
       "properties": {
         "dnsRecordsProvisioned": {
-          "description": "Production-state DNS records the agent must publish (TRUST / BADGE / CERTIFICATE_BINDING / DISCOVERY). ACME challenge records are never attested here — they are ephemeral and torn down after validation.",
+          "description": "DNS records provisioned for the agent",
           "items": {
             "$ref": "#/definitions/DNSRecord"
           },
@@ -48,7 +55,7 @@
           "type": "string"
         },
         "identityCerts": {
-          "description": "Identity certificate evidence for this agent version: all currently valid certificates, or the last-expiring non-revoked certificate if the family has lapsed. An expired notAfter remains expiry evidence, not current authorization.",
+          "description": "Identity certificate evidence at event time. A renewal includes all valid overlap, or the last-expiring certificate if the required group has lapsed.",
           "items": {
             "$ref": "#/definitions/CertificateExtended"
           },
@@ -59,22 +66,21 @@
             "pattern": "^SHA256:[a-f0-9]+$",
             "type": "string"
           },
-          "description": "Per-protocol SHA-256 hashes of the agent's metadata documents, provided by the AHP at registration time. Keyed by protocol name (e.g. \"A2A\", \"MCP\").",
+          "description": "Per-protocol SHA-256 hashes of metadata documents (e.g. A2A, MCP)",
           "type": "object"
         },
         "serverCerts": {
-          "description": "Server certificate evidence for this agent version: all currently valid certificates, or the last-expiring certificate if the family has lapsed. An expired notAfter remains expiry evidence, not current authorization.",
+          "description": "Server certificate evidence at event time. A renewal includes all valid overlap, or the last-expiring certificate if the group has lapsed.",
           "items": {
             "$ref": "#/definitions/CertificateExtended"
           },
           "type": "array"
         }
       },
-      "required": [],
       "type": "object"
     },
     "CertificateExtended": {
-      "description": "Certificate attestation. `notAfter` is the cert expiry (from which the TL derives badge WARNING/EXPIRED at read time).",
+      "description": "Certificate with optional notAfter",
       "properties": {
         "fingerprint": {
           "description": "SHA256 fingerprint of the certificate",
@@ -89,6 +95,7 @@
         "type": {
           "description": "Type of certificate",
           "enum": [
+            "X509-DV-CLIENT",
             "X509-DV-SERVER",
             "X509-EV-CLIENT",
             "X509-EV-SERVER",
@@ -105,18 +112,17 @@
       "type": "object"
     },
     "DNSRecord": {
-      "description": "One DNS record attesting the agent's production DNS state at event time.",
       "properties": {
         "data": {
-          "description": "Record data (e.g. full TXT value, TLSA record, HTTPS params)",
+          "description": "DNS record value",
           "type": "string"
         },
         "name": {
-          "description": "DNS record owner name",
+          "description": "DNS record name",
           "type": "string"
         },
         "type": {
-          "description": "DNS record type",
+          "description": "DNS record type. TLSA is retained for reading historical events.",
           "enum": [
             "HTTPS",
             "SVCB",
@@ -124,15 +130,12 @@
             "TXT"
           ],
           "type": "string"
-        },
-        "dnssecVerified": {
-          "description": "Indicates that the RA's verifier observed the DNSSEC authenticated-data bit on the response that produced the attestation",
-          "type": "boolean"
         }
       },
       "type": "object"
     },
     "Event": {
+      "description": "Sealed event as read from the log. Historical renewals can contain incomplete evidence. New submissions follow the ingest requirements in ANS-1 §6.3 and the TL OpenAPI.",
       "properties": {
         "agent": {
           "$ref": "#/definitions/Agent"
@@ -156,12 +159,13 @@
             "AGENT_DEPRECATED",
             "AGENT_REGISTERED",
             "AGENT_RENEWED",
-            "AGENT_REVOKED"
+            "AGENT_REVOKED",
+            "AGENT_UPDATED"
           ],
           "type": "string"
         },
         "expiresAt": {
-          "description": "Certificate expiration timestamp (ISO 8601)",
+          "description": "Registration expiry for this snapshot, the earliest of the latest certificate expirations in its required groups (RFC 3339).",
           "format": "date-time",
           "type": "string"
         },
@@ -171,11 +175,11 @@
           "type": "string"
         },
         "raId": {
-          "description": "Registration Authority identifier",
+          "description": "Identifier of the RA instance that signed this event.",
           "type": "string"
         },
         "renewalStatus": {
-          "description": "Status of certificate renewal",
+          "description": "New server renewal and identity rotation events carry SUCCESS. Historical sealed entries can omit this field or record PENDING or FAILED.",
           "enum": [
             "FAILED",
             "PENDING",
@@ -184,15 +188,19 @@
           "type": "string"
         },
         "revocationReasonCode": {
-          "description": "Revocation reason code",
+          "description": "RFC 5280 revocation reason code",
           "enum": [
             "AA_COMPROMISE",
             "AFFILIATION_CHANGED",
+            "CA_COMPROMISE",
             "CERTIFICATE_HOLD",
             "CESSATION_OF_OPERATION",
+            "EXPIRED_CERT",
             "KEY_COMPROMISE",
             "PRIVILEGE_WITHDRAWN",
-            "SUPERSEDED"
+            "REMOVE_FROM_CRL",
+            "SUPERSEDED",
+            "UNSPECIFIED"
           ],
           "type": "string"
         },
@@ -212,8 +220,6 @@
         "ansName",
         "eventType",
         "agent",
-        "attestations",
-        "issuedAt",
         "raId",
         "timestamp"
       ],
@@ -241,7 +247,7 @@
       "type": "object"
     }
   },
-  "description": "A transparency log entry for ANS (Agent Name System) Registry events with cryptographic attestations. V2 is the evolution of V1 with unified identityCerts[] / serverCerts[] arrays and typed dnsRecordsProvisioned[] records.",
+  "description": "Transparency log entry for ANS registry events (V2 attestation layout: DNS records as objects, certificate lists)",
   "properties": {
     "logId": {
       "description": "Unique identifier for this log entry (UUIDv7)",

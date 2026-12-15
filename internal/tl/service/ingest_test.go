@@ -134,6 +134,8 @@ func TestLogService_RejectsConflictingStatesAllowsChangedRenewals(t *testing.T) 
 	tb.inner = base
 	tb.inner.Agent = &baseAgent
 	tb.inner.EventType = event.TypeAgentRenewed
+	tb.inner.RenewalStatus = "SUCCESS"
+	tb.inner.ExpiresAt = "2030-01-01T00:00:00Z"
 	for i := range 2 {
 		tb.inner.Attestations = &event.Attestations{ServerCerts: []event.CertificateInfo{{
 			Fingerprint: fmt.Sprintf("SHA256:%064d", i),
@@ -374,16 +376,20 @@ func TestLogService_DeprecationCannotBeReversedByRenewal(t *testing.T) {
 	appendFixture(t, tb)
 	tb.inner.EventType = event.TypeAgentRenewed
 	tb.inner.Timestamp = "2030-01-02T00:00:00Z"
-	body, sig := tb.signedFixtureBody(t)
-	_, err := tb.logSvc.AppendV2(t.Context(), service.AppendInput{RawBody: body, ProducerSignature: sig})
-	var de *domain.Error
-	if !errors.As(err, &de) || de.Code != "AGENT_STATE_CONFLICT" {
-		t.Fatalf("wanted lifecycle conflict: %v", err)
+	tb.inner.RenewalStatus = "SUCCESS"
+	tb.inner.ExpiresAt = "2031-01-01T00:00:00Z"
+	tb.inner.Attestations = &event.Attestations{ServerCerts: []event.CertificateInfo{{
+		Fingerprint: fmt.Sprintf("SHA256:%064d", 3), CertType: "X509-DV-SERVER", NotAfter: tb.inner.ExpiresAt,
+	}}}
+	appendFixture(t, tb)
+	tb.logSvc.WithClock(func() time.Time { return time.Date(2030, 1, 3, 0, 0, 0, 0, time.UTC) })
+	status, err := service.NewBadgeService(tb.logSvc).StatusOf(t.Context(), tb.inner.AnsID)
+	if err != nil || status != service.BadgeDeprecated {
+		t.Fatalf("renewal lost deprecation: %s %v", status, err)
 	}
-	assertTreeSize(t, tb, 2)
 	tb.inner.EventType = event.TypeAgentRevoked
 	appendFixture(t, tb)
-	assertTreeSize(t, tb, 3)
+	assertTreeSize(t, tb, 4)
 }
 
 func TestLogService_RejectsTrustedForeignProducerWithSpecificCode(t *testing.T) {

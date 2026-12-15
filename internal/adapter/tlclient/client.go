@@ -71,10 +71,12 @@ func ingestPathForVersion(schemaVersion string) (string, error) {
 		return "/v1/internal/agents/event", nil
 	case "V2":
 		return "/v2/internal/agents/event", nil
+	case "V3":
+		return "/v3/internal/agents/event", nil
 	case "IDENTITY":
 		return "/v1/internal/identities/event", nil
 	default:
-		return "", fmt.Errorf("tlclient: unknown schemaVersion %q (want V1, V2, or IDENTITY)", schemaVersion)
+		return "", fmt.Errorf("tlclient: unknown schemaVersion %q (want V1, V2, V3, or IDENTITY)", schemaVersion)
 	}
 }
 

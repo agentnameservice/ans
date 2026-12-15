@@ -57,7 +57,7 @@ func NewStatusTokenService(log *LogService, generator receipt.StatusTokenGenerat
 //   - domain.ErrNotFound (→ 404) when no events exist for agentID.
 //   - Other errors propagate unchanged for the handler's 500 path.
 func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*StatusToken, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 	}
 	now := s.log.nowFn()
 	status := string(currentAgentStatus(rec, wrapper.certExpiresAt(), now, 30*24*time.Hour))
-	if isTerminal(status) {
+	if wrapper.noServer || isTerminal(status) {
 		return nil, ErrStatusTokenNotIssued
 	}
 
@@ -80,6 +80,9 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 	if expiry := wrapper.certExpiresAt(); !expiry.IsZero() &&
 		(claims.ValidUntil.IsZero() || expiry.Before(claims.ValidUntil)) {
 		claims.ValidUntil = expiry
+	}
+	if !claims.ValidUntil.IsZero() && claims.ValidUntil.Unix() <= now.Unix() {
+		return nil, ErrStatusTokenNotIssued
 	}
 	bytes, err := s.generator.GenerateStatusToken(ctx, claims)
 	if err != nil {
@@ -204,7 +207,7 @@ func currentCertFingerprints(v any, now time.Time) ([]receipt.CertFingerprint, t
 		// Remember expired entries too; a duplicate cannot restore their authority.
 		seen[fp] = attestedCertificate{certType: ct, expiry: expiry}
 		if !expiry.IsZero() {
-			if !now.Before(expiry) {
+			if now.After(expiry) {
 				continue
 			}
 			if earliest.IsZero() || expiry.Before(earliest) {

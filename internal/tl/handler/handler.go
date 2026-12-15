@@ -116,6 +116,7 @@ func (h *Handlers) Mount(r chi.Router, tileRoot string) {
 	// schema at parse time inside the codec.
 	r.Post("/v1/internal/agents/event", h.AppendEventV1)
 	r.Post("/v2/internal/agents/event", h.AppendEventV2)
+	r.Post("/v3/internal/agents/event", h.AppendEventV3)
 
 	// Identity ingest — the IDENTITY_* event family rides the same
 	// producer-signature lane into the same Merkle tree; the
@@ -195,6 +196,10 @@ func (h *Handlers) AppendEventV1(w http.ResponseWriter, r *http.Request) {
 // AppendEventV2 is the V2 ingest entrypoint.
 func (h *Handlers) AppendEventV2(w http.ResponseWriter, r *http.Request) {
 	h.appendEvent(w, r, h.log.AppendV2)
+}
+
+func (h *Handlers) AppendEventV3(w http.ResponseWriter, r *http.Request) {
+	h.appendEvent(w, r, h.log.AppendV3)
 }
 
 // AppendEventIdentity is the identity-family ingest entrypoint —
@@ -547,7 +552,8 @@ func (h *Handlers) GetStatusToken(w http.ResponseWriter, r *http.Request) {
 	tok, err := h.statusToken.ForAgent(r.Context(), agentID)
 	if err != nil {
 		if errors.Is(err, service.ErrStatusTokenNotIssued) {
-			// 410 Gone — terminal state, stop asking.
+			// An expired registration can recover on the same URL.
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusGone)
 			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Gone","status":410,"code":"AGENT_TERMINAL","detail":"status tokens are not issued for terminal-state agents"}`))

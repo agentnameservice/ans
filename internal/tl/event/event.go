@@ -41,16 +41,10 @@ import (
 	"github.com/agentnameservice/ans/internal/domain"
 )
 
-// SchemaVersion pins the envelope version. "V2" because our V2 RA
-// API emits the richer attestation shape (unified identityCerts[] /
-// serverCerts[] arrays, typed dnsRecordsProvisioned[], prefixed
-// fingerprints). The reference ships V1 (and historically V0) with
-// singleton certs + map-based DNS records; our TL can still serve
-// those schemas at `/v1/log/schema/V0` + `/v1/log/schema/V1` for
-// backwards-compat lookups, but every envelope we *produce* carries
-// `schemaVersion: "V2"`. JCS is byte-precise so the capitalisation
-// and value have to be exact.
-const SchemaVersion = "V2"
+const (
+	SchemaVersion   = "V2"
+	SchemaVersionV3 = "V3"
+)
 
 // Type classifies an ANS lifecycle event. Values match the reference
 // RA's `EventType` enum. The TL accepts any string (it just parses
@@ -87,6 +81,7 @@ const (
 	// TypeAgentDeprecated — the agent was superseded by a newer
 	// version and is scheduled for rotation.
 	TypeAgentDeprecated Type = "AGENT_DEPRECATED"
+	TypeAgentUpdated    Type = "AGENT_UPDATED"
 )
 
 // IsValid reports whether t is a recognized event type.
@@ -95,7 +90,7 @@ func (t Type) IsValid() bool {
 	case TypeAgentRegistered,
 		TypeAgentRenewed,
 		TypeAgentRevoked,
-		TypeAgentDeprecated:
+		TypeAgentDeprecated, TypeAgentUpdated:
 		return true
 	default:
 		return false
@@ -123,9 +118,23 @@ type Payload struct {
 // Producer records the event together with the producer's identity
 // and its detached-JWS attestation over the inner Event.
 type Producer struct {
-	Event     *Event `json:"event"`
-	KeyID     string `json:"keyId"`
-	Signature string `json:"signature"`
+	// Keep optional fields exactly as signed, including explicit false and empty arrays.
+	SignedEvent json.RawMessage `json:"-"`
+	Event       *Event          `json:"event"`
+	KeyID       string          `json:"keyId"`
+	Signature   string          `json:"signature"`
+}
+
+func (p Producer) MarshalJSON() ([]byte, error) {
+	if p.SignedEvent == nil {
+		type wire Producer
+		return json.Marshal(wire(p))
+	}
+	return json.Marshal(struct {
+		Event     json.RawMessage `json:"event"`
+		KeyID     string          `json:"keyId"`
+		Signature string          `json:"signature"`
+	}{p.SignedEvent, p.KeyID, p.Signature})
 }
 
 // Event is the producer-authored payload. The producer JCS-canonicalizes
@@ -149,56 +158,20 @@ type Event struct {
 type Agent struct {
 	Host       string `json:"host"`
 	Name       string `json:"name"`
-	Version    string `json:"version"`
+	Version    string `json:"version,omitempty"`
 	ProviderID string `json:"providerId,omitempty"`
 }
 
-// Attestations captures evidence the RA recorded at the time of the
-// event: cert fingerprints, DNS provisioning state, metadata hashes.
-// Every field is optional — producers populate what applies to the
-// event type.
-//
-// Shape note — intentional deviation from the reference TL's V1
-// RA-attestations schema, which exposes two representations for each
-// cert set: a singleton `identityCert` / `serverCert` plus
-// rotation-window arrays `validIdentityCerts` / `validServerCerts`.
-// We collapse those into single arrays (`identityCerts`,
-// `serverCerts`) on the OSS path — a single active cert is a
-// one-element array, rotation windows are N-element arrays. See
-// CLAUDE.md deviations table. `dnsRecordsProvisioned` likewise
-// becomes a typed array of name/data/type records (reference uses a
-// `map[string]string`), which is lossy when the RA needs to publish
-// more than one record of the same type or record data containing an
-// `=` sign.
+// Attestations distinguishes an explicitly empty V3 role from an omitted legacy field.
 type Attestations struct {
 	DomainValidation      string            `json:"domainValidation,omitempty"`
-	DNSRecordsProvisioned []DNSRecord       `json:"dnsRecordsProvisioned,omitempty"`
-	IdentityCerts         []CertificateInfo `json:"identityCerts,omitempty"`
-	ServerCerts           []CertificateInfo `json:"serverCerts,omitempty"`
+	DNSRecordsProvisioned []DNSRecord       `json:"dnsRecordsProvisioned,omitzero"`
+	IdentityCerts         []CertificateInfo `json:"identityCerts,omitzero"`
+	ServerCerts           []CertificateInfo `json:"serverCerts,omitzero"`
 	MetadataHashes        map[string]string `json:"metadataHashes,omitempty"`
 }
 
-// DNSRecord is one DNS record attesting the agent's *production*
-// DNS state at event time — the records an independent verifier
-// would see if they queried the authoritative nameserver after the
-// agent was activated.
-//
-// What belongs here: `_ans` TXT (discovery), `_ans-badge` TXT
-// (badge), TLSA (DANE binding when DNSSEC is enabled), HTTPS/SVCB
-// RRs (endpoint discovery), A/AAAA as needed.
-//
-// What does NOT belong here: ACME challenge records
-// (`_acme-challenge.*`). Those are ephemeral validation artifacts
-// torn down after domain control is proved; the method used to
-// validate is captured separately in `Attestations.DomainValidation`
-// (e.g., "ACME-DNS-01"). Logging challenge tokens would both leak
-// short-lived secrets and create dangling records the TL claims
-// still exist.
-//
-// `type` is the DNS RR type as a textual token ("TXT", "A", "AAAA",
-// "TLSA", "HTTPS", "CAA", "SRV"). `data` is the record data in its
-// zone-file text form; keep it raw so verifiers can reconstruct what
-// the authoritative nameserver would serve.
+// DNSRecord represents observed DNS. Only historical leaves carry TLSA.
 type DNSRecord struct {
 	Name string `json:"name"`
 	Data string `json:"data"`
@@ -222,9 +195,11 @@ type DNSRecord struct {
 // certs, "X509-DV-SERVER" for BYOC server certs, or any operator-
 // assigned value). `notAfter` is the cert's validity end in RFC3339.
 type CertificateInfo struct {
-	Fingerprint string `json:"fingerprint"`
-	CertType    string `json:"type"`
-	NotAfter    string `json:"notAfter,omitempty"`
+	Fingerprint            string `json:"fingerprint"`
+	CertType               string `json:"type"`
+	NotAfter               string `json:"notAfter,omitempty"`
+	IssuerRevocationStatus string `json:"issuerRevocationStatus,omitempty"`
+	SharedKey              *bool  `json:"sharedKey,omitempty"`
 }
 
 // Validate returns nil if the envelope has the minimum fields the TL
@@ -235,8 +210,8 @@ func (e *Envelope) Validate() error {
 	if e == nil {
 		return errors.New("event: nil envelope")
 	}
-	if e.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("event: schemaVersion must be %q, got %q", SchemaVersion, e.SchemaVersion)
+	if e.SchemaVersion != SchemaVersion && e.SchemaVersion != SchemaVersionV3 {
+		return fmt.Errorf("event: unsupported schemaVersion %q", e.SchemaVersion)
 	}
 	if e.Payload == nil {
 		return errors.New("event: payload required")

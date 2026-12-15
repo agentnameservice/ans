@@ -16,6 +16,7 @@ import (
 // sets `schemaVersion` so clients pick the right parser for the
 // inner event.
 type envelopeWrapper struct {
+	noServer      bool
 	SchemaVersion string          `json:"schemaVersion,omitempty"`
 	Signature     string          `json:"signature,omitempty"`
 	Status        string          `json:"status,omitempty"`
@@ -50,6 +51,7 @@ func parseEnvelopeWrapper(raw string) (*envelopeWrapper, error) {
 			return nil, fmt.Errorf("decode attested certificate dates: %w", err)
 		}
 		event := payload.Producer.Event
+		w.noServer = w.SchemaVersion == "V3" && len(event.Attestations.Server) == 0
 		if _, err := domain.ParseAttestedExpiry(event.ExpiresAt); err != nil {
 			return nil, err
 		}
@@ -137,7 +139,7 @@ func (w *envelopeWrapper) certExpiresAt() time.Time {
 			earliest = latest
 		}
 	}
-	if earliest.IsZero() {
+	if earliest.IsZero() || (!fallback.IsZero() && fallback.Before(earliest)) {
 		return fallback
 	}
 	return earliest

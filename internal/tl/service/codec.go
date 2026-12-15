@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/tl/event"
 	identityevent "github.com/agentnameservice/ans/internal/tl/event/identity"
@@ -16,10 +17,6 @@ import (
 // it in a TL-owned envelope. All other ingest steps (producer sig
 // verify, Tessera append, SQLite mirror, checkpoint refresh) are
 // version-agnostic and live on `LogService` directly.
-//
-// Two implementations exist: `v2Codec` produces `event.Envelope` (V2
-// shape), `v1Codec` produces `v1.Envelope` (V1 shape). Both return an
-// `event.Signable` so the shared ingest code treats them uniformly.
 type envelopeCodec interface {
 	// ParseAndBuild consumes the raw producer-event body and returns
 	// the envelope ready to be signed plus the canonical bytes of
@@ -34,13 +31,12 @@ type envelopeCodec interface {
 	) (env event.Signable, innerCanonical []byte, err error)
 }
 
-// v2Codec implements envelopeCodec for the V2 schema, matching the
-// shape our own `/v2/*` RA routes emit.
-type v2Codec struct{}
+// V2 and V3 share the array-based agent envelope.
+type agentCodec struct{ v3 bool }
 
 // ParseAndBuild unmarshals raw into `event.Event` (V2), validates it,
 // stamps the verified raID, canonicalizes, and wraps in an envelope.
-func (v2Codec) ParseAndBuild(
+func (c agentCodec) ParseAndBuild(
 	raw []byte,
 	raID, keyID, sig, logID string,
 ) (event.Signable, []byte, error) {
@@ -54,6 +50,9 @@ func (v2Codec) ParseAndBuild(
 	// Producers may omit raId in the body; we authoritatively take
 	// it from the verified JWS header. A mismatch between the two is
 	// a contract violation.
+	if c.v3 && inner.RaID == "" {
+		return nil, nil, domain.NewValidationError("INVALID_EVENT", "V3 requires raId")
+	}
 	if inner.RaID == "" {
 		inner.RaID = raID
 	} else if inner.RaID != raID {
@@ -67,6 +66,14 @@ func (v2Codec) ParseAndBuild(
 		return nil, nil, fmt.Errorf("service: canonicalize V2 inner: %w", err)
 	}
 	env := event.BuildEnvelope(logID, &inner, keyID, sig)
+	if c.v3 {
+		canonical, err = anscrypto.Canonicalize(raw)
+		if err != nil {
+			return nil, nil, domain.NewValidationError("INVALID_EVENT_BODY", err.Error())
+		}
+		env.SchemaVersion = event.SchemaVersionV3
+		env.Payload.Producer.SignedEvent = canonical
+	}
 	return env, canonical, nil
 }
 

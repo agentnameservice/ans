@@ -10,11 +10,11 @@ import (
 	"testing"
 )
 
-// ----- v2Codec.ParseAndBuild -----
+// ----- agentCodec.ParseAndBuild -----
 
 func TestV2Codec_ParseAndBuild_HappyPath(t *testing.T) {
 	t.Parallel()
-	c := v2Codec{}
+	c := agentCodec{}
 	body := []byte(`{
 		"ansId":"10000000-0000-4000-8000-000000000001",
 		"ansName":"ans://v1.0.0.agent.example.com",
@@ -38,7 +38,7 @@ func TestV2Codec_ParseAndBuild_HappyPath(t *testing.T) {
 
 func TestV2Codec_ParseAndBuild_BadJSON(t *testing.T) {
 	t.Parallel()
-	_, _, err := v2Codec{}.ParseAndBuild(
+	_, _, err := agentCodec{}.ParseAndBuild(
 		[]byte("{not json"), "ra-test", "k", "s", "l")
 	if err == nil {
 		t.Error("expected error for malformed JSON")
@@ -49,7 +49,7 @@ func TestV2Codec_ParseAndBuild_ValidateFails(t *testing.T) {
 	t.Parallel()
 	// Missing required fields → Validate returns a non-nil error.
 	body := []byte(`{}`)
-	_, _, err := v2Codec{}.ParseAndBuild(body, "ra-test", "k", "s", "l")
+	_, _, err := agentCodec{}.ParseAndBuild(body, "ra-test", "k", "s", "l")
 	if err == nil {
 		t.Error("expected validation error for empty event")
 	}
@@ -66,7 +66,7 @@ func TestV2Codec_ParseAndBuild_RaidMismatch(t *testing.T) {
 		"issuedAt":"2026-04-17T00:00:00Z",
 		"timestamp":"2026-04-17T00:00:00Z"
 	}`)
-	_, _, err := v2Codec{}.ParseAndBuild(body, "ra-test", "k", "s", "l")
+	_, _, err := agentCodec{}.ParseAndBuild(body, "ra-test", "k", "s", "l")
 	if err == nil {
 		t.Fatal("expected RAID_MISMATCH error")
 	}
@@ -86,7 +86,7 @@ func TestV2Codec_ParseAndBuild_StampsBlankRAID(t *testing.T) {
 		"issuedAt":"2026-04-17T00:00:00Z",
 		"timestamp":"2026-04-17T00:00:00Z"
 	}`)
-	env, canonical, err := v2Codec{}.ParseAndBuild(body, "ra-stamped", "k", "s", "l")
+	env, canonical, err := agentCodec{}.ParseAndBuild(body, "ra-stamped", "k", "s", "l")
 	if err != nil {
 		t.Fatalf("ParseAndBuild: %v", err)
 	}

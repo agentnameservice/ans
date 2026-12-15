@@ -94,7 +94,7 @@ func NewBadgeService(log *LogService) *BadgeService {
 // checkpoint doesn't yet cover the leaf — clients can retry shortly
 // after the next checkpoint tick.
 func (s *BadgeService) Get(ctx context.Context, agentID string) (*TransparencyLog, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func (s *BadgeService) Get(ctx context.Context, agentID string) (*TransparencyLo
 // §5.6.3 visibility predicate but discards the proof, so calling the
 // full Get() per linked agent was O(total) wasted proof builds.
 func (s *BadgeService) StatusOf(ctx context.Context, agentID string) (BadgeStatus, error) {
-	rec, err := s.log.LatestEventByAgent(ctx, agentID)
+	rec, err := s.log.currentEvidence(ctx, agentID)
 	if err != nil {
 		return "", err
 	}
@@ -116,7 +116,7 @@ func (s *BadgeService) StatusOf(ctx context.Context, agentID string) (BadgeStatu
 	if err != nil {
 		return "", err
 	}
-	return s.statusFromRecord(rec, wrapper.certExpiresAt()), nil
+	return s.snapshotStatus(rec, wrapper), nil
 }
 
 // buildTransparencyLog assembles a TransparencyLog from a stored
@@ -158,13 +158,12 @@ func (s *BadgeService) buildTransparencyLog(ctx context.Context, rec *sqlitetl.E
 	// the wire field lives on `payload.producer.event.expiresAt`, not
 	// on the wrapper, so we don't surface it here — callers that
 	// need the raw value parse `payload` themselves.
-	exp := wrapper.certExpiresAt()
 	return &TransparencyLog{
 		MerkleProof:   proof,
 		Payload:       wrapper.Payload,
 		SchemaVersion: schema,
 		Signature:     wrapper.Signature,
-		Status:        s.statusFromRecord(rec, exp),
+		Status:        s.snapshotStatus(rec, wrapper),
 	}, nil
 }
 
@@ -174,6 +173,13 @@ func (s *BadgeService) buildTransparencyLog(ctx context.Context, rec *sqlitetl.E
 // event type (AGENT_REVOKED, AGENT_DEPRECATED); WARNING / EXPIRED
 // come from `now` vs `certExpiresAt` and carry no corresponding
 // event.
+func (s *BadgeService) snapshotStatus(rec *sqlitetl.EventRecord, wrapper *envelopeWrapper) BadgeStatus {
+	if wrapper.noServer && rec.EventType != "AGENT_REVOKED" {
+		return BadgeExpired
+	}
+	return s.statusFromRecord(rec, wrapper.certExpiresAt())
+}
+
 func (s *BadgeService) statusFromRecord(rec *sqlitetl.EventRecord, certExpiresAt time.Time) BadgeStatus {
 	now := time.Now().UTC()
 	if s.log != nil {
@@ -189,11 +195,11 @@ func currentAgentStatus(rec *sqlitetl.EventRecord, certExpiresAt, now time.Time,
 		return BadgeRevoked
 	}
 	if !certExpiresAt.IsZero() {
-		if !now.Before(certExpiresAt) {
+		if now.After(certExpiresAt) {
 			return BadgeExpired
 		}
 	}
-	if rec.EventType == "AGENT_DEPRECATED" {
+	if rec.Deprecated || rec.EventType == "AGENT_DEPRECATED" {
 		return BadgeDeprecated
 	}
 	if !certExpiresAt.IsZero() && certExpiresAt.Sub(now) < warningWindow {

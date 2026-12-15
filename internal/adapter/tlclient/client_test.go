@@ -258,6 +258,12 @@ func TestAppend_URLRoutingBySchemaVersion(t *testing.T) {
 	if p := readPath(); p != "/v2/internal/agents/event" {
 		t.Errorf("V2 path: got %q, want /v2/internal/agents/event", p)
 	}
+	if _, err := c.Append(context.Background(), "V3", []byte(`{"e":1}`), "sig"); err != nil {
+		t.Fatalf("V3 append: %v", err)
+	}
+	if p := readPath(); p != "/v3/internal/agents/event" {
+		t.Errorf("V3 path: got %q, want /v3/internal/agents/event", p)
+	}
 }
 
 // TestAppend_UnknownSchemaVersion errors before hitting the network
