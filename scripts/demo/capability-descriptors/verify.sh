@@ -163,9 +163,7 @@ cat <<JSON
     ]
   }
 JSON
-printf '\n  Note: metaDataUrl host == agentHost, as the emit-side URL policy\n'
-printf '  requires (internal/catalog/generate.go). An off-host descriptor is\n'
-printf '  catalog-ineligible and is published without an integrity pin.\n'
+printf '\n  The RA requires the metaDataUrl hostname to match agentHost.\n'
 
 # ---------------------------------------------------------------------------
 header "4. What the descriptor advertises"

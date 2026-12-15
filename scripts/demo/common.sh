@@ -60,6 +60,7 @@ RA_API_KEY="${RA_API_KEY:-ans-dev-key-change-me}"
 # is configured. Keep the secret configured by default so SDK-based
 # tests work against a freshly-started demo stack.
 RA_API_SECRET="${RA_API_SECRET:-ans-dev-secret-change-me}"
+RA_ID="${RA_ID:-ans-ra-local}"
 TL_API_KEY="${TL_API_KEY:-tl-internal-key}"
 
 # ----- colors (disabled when stderr isn't a tty) -----

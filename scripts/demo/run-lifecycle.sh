@@ -271,7 +271,10 @@ curl_tl GET "/v1/agents/$AGENT_ID/audit" >/dev/null
 
 # ----- 11. TL badge -----
 header "11. TL: GET /v1/agents/$AGENT_ID (badge)"
-curl_tl GET "/v1/agents/$AGENT_ID" >/dev/null
+BADGE=$(curl_tl GET "/v1/agents/$AGENT_ID")
+printf '%s' "$BADGE" | jq -e '.schemaVersion == "V3" and
+    (.payload.producer.event.attestations.dnsRecordsProvisioned | all(.type != "TLSA"))' >/dev/null \
+  || fail "expected a V3 badge without operator-managed TLSA records"
 
 # ----- 12. TL root keys -----
 #
@@ -376,8 +379,8 @@ fi
 #       static API key, which maps to IsAdmin=true);
 #   (b) the bootstrapped RA signer is actually in SQLite;
 #   (c) the list response is the shape admin tooling will consume.
-header "16. TL: GET /internal/v1/producer-keys/ra/ans-ra-local  (admin)"
-curl_tl GET "/internal/v1/producer-keys/ra/ans-ra-local" >/dev/null
+header "16. TL: GET /internal/v1/producer-keys/ra/$RA_ID  (admin)"
+curl_tl GET "/internal/v1/producer-keys/ra/$RA_ID" >/dev/null
 
 # ----- 17-20. Verified identity (the WHO behind this agent) -----
 #

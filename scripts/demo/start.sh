@@ -168,7 +168,11 @@ echo "$([ "$WITH_ACME" -eq 1 ] && echo acme || echo self)" >"$DATA/issuer-mode"
 # demo script, so whatever this run appends below (ans-dns zone path,
 # DNS verifier mode/server) is what downstream scripts see — stale
 # values from a previous run must not leak into this one.
-: >"$DATA/env"
+# The operator provisions a fresh (raId, kid) on each start, including --keep.
+RUN_ID=$(openssl rand -hex 16)
+RA_ID="ans-ra-$RUN_ID"
+RA_KEY_ID="ans-ra-signer-$RUN_ID"
+echo "RA_ID=$RA_ID" >"$DATA/env"
 
 # ----- RA config -----
 header "Compose RA config"
@@ -285,8 +289,8 @@ tl-client:
   timeout: 10s
 
 signer:
-  keyId: "ans-ra-signer"
-  raId: "ans-ra-local"
+  keyId: "$RA_KEY_ID"
+  raId: "$RA_ID"
 
 log:
   level: info
@@ -340,7 +344,7 @@ note "logs → $DATA/ra.log"
 wait_ready "$RA_URL/v2/admin/ready"
 ok "ans-ra ready (pid $RA_PID) at $RA_URL"
 
-RA_PUB="$DATA/ra/keys/ans-ra-signer.pub"
+RA_PUB="$DATA/ra/keys/$RA_KEY_ID.pub"
 if [ ! -f "$RA_PUB" ]; then
   fail "expected RA pubkey at $RA_PUB but it wasn't written"
 fi
@@ -381,8 +385,8 @@ attestation:
   keyId: "ans-tl-attestation"
 
 producerKeys:
-  - raId: "ans-ra-local"
-    keyId: "ans-ra-signer"
+  - raId: "$RA_ID"
+    keyId: "$RA_KEY_ID"
     algorithm: "ES256"
     publicKeyPem: |
 YAML
