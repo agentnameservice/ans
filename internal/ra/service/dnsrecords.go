@@ -195,12 +195,8 @@ const (
 	dropCauseNoResult    = "NO_RESULT"
 )
 
-// droppedRecord is the log-safe view of a record attestedDNSRecords
-// removed. Name, type and cause only: record values carry cert
-// fingerprints and endpoint metadata that have no business in log
-// aggregation, matching the 422 mismatch log's discipline. Error is the
-// resolver's own text (an rcode or a network error), present only on the
-// LOOKUP_ERROR cause.
+// droppedRecord omits the expected and observed values. Both can
+// contain endpoint metadata that should stay out of operator logs.
 type droppedRecord struct {
 	Name  string `json:"name"`
 	Type  string `json:"type"`

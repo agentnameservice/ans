@@ -98,11 +98,7 @@ func TestV1Register_HappyPath(t *testing.T) {
 	if resp.AnsName != "ans://v1.0.0.agent.example.com" {
 		t.Errorf("ansName: got %q", resp.AnsName)
 	}
-	// Register-time 202 intentionally has NO `dnsRecords[]` —
-	// production DNS records (TRUST/BADGE/DISCOVERY/TLSA) only
-	// materialize after verify-acme issues the certs. The
-	// operator's DNS action at this stage is the ACME challenge,
-	// surfaced in `challenges[]`.
+	// Publish the ACME challenge before installing discovery records.
 	if len(resp.DNSRecords) != 0 {
 		t.Errorf("dnsRecords should be empty before verify-acme, got %d entries", len(resp.DNSRecords))
 	}

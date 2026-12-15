@@ -35,7 +35,7 @@ func TestNoopVerifier_MarksAllRecordsFound(t *testing.T) {
 	v := NewNoopVerifier()
 	expected := []domain.ExpectedDNSRecord{
 		{Name: "_ans.agent.example.com", Type: domain.DNSRecordTXT, Value: "v1", Required: true},
-		{Name: "_ans-tlsa.agent.example.com", Type: domain.DNSRecordTLSA, Value: "hash", Required: false},
+		{Name: "agent.example.com", Type: domain.DNSRecordHTTPS, Value: "1 . alpn=h2", Required: false},
 	}
 	got, err := v.VerifyRecords(context.Background(), "agent.example.com", expected)
 	if err != nil {
@@ -229,45 +229,14 @@ func TestLookupVerifier_TXTMatchAndMismatch(t *testing.T) {
 	}
 }
 
-func TestLookupVerifier_TLSA_Match_WithoutDNSSEC(t *testing.T) {
+func TestLookupVerifierDoesNotCheckOperatorTLSA(t *testing.T) {
 	t.Parallel()
 	s := newTestServer(t)
-	s.setAD(false)
-	s.add("_443._tcp.agent.example.com.", "TLSA",
-		`_443._tcp.agent.example.com. 3600 IN TLSA 3 1 1 e31701de748c6339aa403571c2052d715d5fe83dbec9906611fbc430965c0133`)
-
-	recs := []domain.ExpectedDNSRecord{{
+	got := s.verifyAgainst(t, []domain.ExpectedDNSRecord{{
 		Name: "_443._tcp.agent.example.com", Type: domain.DNSRecordTLSA,
-		Value:    "3 1 1 e31701de748c6339aa403571c2052d715d5fe83dbec9906611fbc430965c0133",
-		Required: true,
-	}}
-	got := s.verifyAgainst(t, recs)
-	if !got[0].found {
-		t.Errorf("TLSA should match; got=%+v", got[0])
-	}
-	if got[0].dnssec {
-		t.Error("DNSSECVerified must be false when resolver did not set AD bit")
-	}
-}
-
-func TestLookupVerifier_TLSA_DNSSECFlagPropagates(t *testing.T) {
-	t.Parallel()
-	s := newTestServer(t)
-	s.setAD(true) // simulate a validating resolver
-	s.add("_443._tcp.agent.example.com.", "TLSA",
-		`_443._tcp.agent.example.com. 3600 IN TLSA 3 1 1 e31701de748c6339aa403571c2052d715d5fe83dbec9906611fbc430965c0133`)
-
-	recs := []domain.ExpectedDNSRecord{{
-		Name: "_443._tcp.agent.example.com", Type: domain.DNSRecordTLSA,
-		Value:    "3 1 1 E31701DE748C6339AA403571C2052D715D5FE83DBEC9906611FBC430965C0133", // uppercase hex; normalizer must lowercase
-		Required: true,
-	}}
-	got := s.verifyAgainst(t, recs)
-	if !got[0].found {
-		t.Errorf("TLSA should match regardless of hex casing; got=%+v", got[0])
-	}
-	if !got[0].dnssec {
-		t.Error("DNSSECVerified must surface true when the response carried the AD bit")
+	}})
+	if got[0].errString != "unsupported record type: TLSA" || got[0].found {
+		t.Errorf("unexpected TLSA verification result: %+v", got[0])
 	}
 }
 
@@ -638,11 +607,6 @@ func TestLookupVerifier_SVCB(t *testing.T) {
 	}
 }
 
-// TestLookupVerifier_HTTPS_DNSSECFlagPropagates locks in that
-// verifyHTTPS surfaces the AD bit so a DNSSEC-validated mismatch in a
-// signed zone trips the lifecycle hard-fail rule (HTTPS_DNSSEC_MISMATCH)
-// the same way TLSA_DNSSEC_MISMATCH does. Without this propagation the
-// service layer would silently accept a rewritten HTTPS record.
 func TestLookupVerifier_HTTPS_DNSSECFlagPropagates(t *testing.T) {
 	t.Parallel()
 	s := newTestServer(t)
@@ -730,9 +694,7 @@ func TestLookupVerifier_NXDOMAINIsAbsenceNotError(t *testing.T) {
 //
 // The three columns are the ones the drop classification has to keep
 // apart: NXDOMAIN and NODATA are both ordinary absence (Error empty), and
-// SERVFAIL is a fault (Error set). TLSA is the type an operator most often
-// declines, and the apex HTTPS/SVCB rows are the NODATA shape — the name
-// exists with other records, just not this type.
+// SERVFAIL is a fault (Error set).
 func TestLookupVerifier_AbsenceShapesAndFaultsAreDistinguishable(t *testing.T) {
 	t.Parallel()
 
@@ -742,7 +704,6 @@ func TestLookupVerifier_AbsenceShapesAndFaultsAreDistinguishable(t *testing.T) {
 		value string
 	}{
 		{domain.DNSRecordTXT, "TXT", "v=ans1; irrelevant"},
-		{domain.DNSRecordTLSA, "TLSA", "3 0 1 abcdef"},
 		{domain.DNSRecordHTTPS, "HTTPS", "1 . alpn=h2"},
 		{domain.DNSRecordSVCB, "SVCB", "1 . alpn=a2a port=443"},
 	}

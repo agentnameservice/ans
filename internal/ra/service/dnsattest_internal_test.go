@@ -1,16 +1,5 @@
 package service
 
-// White-box tests for attestedDNSRecords, the filter that decides what
-// `dnsRecordsProvisioned[]` claims in the AGENT_REGISTERED leaf.
-//
-// The leaf is signed and appended to a log nobody can amend, so the
-// invariant these tests defend is one-directional: a record may only
-// appear in the attestation if a verification result said it was found.
-// Every case below is a shape the real lookup verifier produces.
-//
-// attestedDNSRecords is unexported, so this is an internal-package test.
-// It reuses rec() from lifecycle_verifydns_test.go.
-
 import (
 	"strings"
 	"testing"
@@ -19,27 +8,10 @@ import (
 	"github.com/agentnameservice/ans/internal/port"
 )
 
-// verified pairs an expected record with the verifier's verdict, mirroring
-// what the lookup adapter returns: the same Record struct it was handed,
-// plus Found. With found=false, Actual and Error both stay empty, which is
-// the MISSING shape — the adapter produces it for both NXDOMAIN (the name
-// does not exist, which is what declining an optional record looks like)
-// and NODATA (the name exists with no records of this type). See
-// TestDropCauseMatchesLookupAdapterShapes for why those two must not carry
-// an Error.
 func verified(r domain.ExpectedDNSRecord, found bool) port.RecordVerification {
 	return port.RecordVerification{Record: r, Found: found}
 }
 
-// mismatched models the other not-found shape the real verifier produces:
-// the zone HAS a record at that name and type, but its value disagrees.
-// verifyTLSA and friends set Actual to the live value and leave Found
-// false (internal/adapter/dns/lookup.go).
-//
-// This shape is why the filter's predicate must be Found alone. Widening
-// it to "we saw something at that name" would attest the value the RA
-// expected while the zone serves a different one, which is a strictly
-// worse false claim than the one this filter exists to remove.
 func mismatched(r domain.ExpectedDNSRecord, live string) port.RecordVerification {
 	return port.RecordVerification{Record: r, Found: false, Actual: live}
 }
@@ -59,108 +31,30 @@ func TestAttestedDNSRecords(t *testing.T) {
 		fqdn      = "agent.example.com"
 		txtName   = "_ans.agent.example.com"
 		badgeName = "_ans-badge.agent.example.com"
-		tlsaName  = "_443._tcp.agent.example.com"
 	)
 
 	var (
 		svcb  = rec(fqdn, domain.DNSRecordSVCB, "1 . alpn=mcp port=443", true)
 		txt   = rec(txtName, domain.DNSRecordTXT, "v=ans1; ...", true)
 		badge = rec(badgeName, domain.DNSRecordTXT, "v=ans-badge1; ...", true)
-		tlsa  = rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 aabb", false)
+		a2a   = rec(fqdn, domain.DNSRecordSVCB, "1 . alpn=a2a port=443", false)
 		https = rec(fqdn, domain.DNSRecordHTTPS, "1 . alpn=h2", false)
 	)
 
 	cases := []struct {
-		name      string
-		expected  []domain.ExpectedDNSRecord
-		perRecord []port.RecordVerification
-		want      []domain.ExpectedDNSRecord
-		// wantDropped pins the log-safe account of what was removed and
-		// why. Asserting the cause matters as much as asserting the set:
-		// the three not-found shapes are indistinguishable in the logs
-		// without it, and only one of them is a normal operator choice.
+		name        string
+		expected    []domain.ExpectedDNSRecord
+		perRecord   []port.RecordVerification
+		want        []domain.ExpectedDNSRecord
 		wantDropped []droppedRecord
 	}{
 		{
-			// No verifier wired (local dev): verifyDNSRecords returns a nil
-			// perRecord and treats DNS as correct. There is no observation to
-			// filter against, so the expected set passes through and the
-			// quickstart keeps emitting the full record list.
-			name:        "nil_perRecord_passes_expected_through",
-			expected:    []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			perRecord:   nil,
-			want:        []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			wantDropped: nil,
+			name:     "nil_perRecord_passes_expected_through",
+			expected: []domain.ExpectedDNSRecord{txt, https, badge},
+			want:     []domain.ExpectedDNSRecord{txt, https, badge},
 		},
 		{
-			// The default-profile bug this filter exists to fix. Operator
-			// published SVCB and badge, skipped the optional TLSA. Activation
-			// succeeds either way; the leaf must not claim the TLSA.
-			//
-			// On real DNS this is the NXDOMAIN shape: declining DANE means
-			// never creating `_443._tcp.<fqdn>`, so the name does not exist.
-			// The adapter reports that as Found=false with Error empty, which
-			// is why this drops as MISSING rather than LOOKUP_ERROR and stays
-			// on the INFO arm.
 			name:     "unpublished_optional_is_dropped",
-			expected: []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			perRecord: []port.RecordVerification{
-				verified(svcb, true), verified(badge, true), verified(tlsa, false),
-			},
-			want:        []domain.ExpectedDNSRecord{svcb, badge},
-			wantDropped: []droppedRecord{{Name: tlsaName, Type: "TLSA", Cause: "MISSING"}},
-		},
-		{
-			// The operator who did opt into DANE keeps their TLSA attested —
-			// the filter narrows to observation, it does not blanket-drop
-			// optional records.
-			name:     "published_optional_is_kept",
-			expected: []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			perRecord: []port.RecordVerification{
-				verified(svcb, true), verified(badge, true), verified(tlsa, true),
-			},
-			want:        []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			wantDropped: nil,
-		},
-		{
-			// The MISMATCH shape, and the reason the predicate is Found
-			// alone. The operator's zone HAS a TLSA at that name, but it
-			// binds a stale fingerprint from before a cert reissue. On an
-			// unsigned zone this raises no 422 (TLSA is optional and the
-			// DNSSEC hard-fail arm needs the AD bit), so it reaches the
-			// seal. Attesting it would sign the fingerprint the RA
-			// expected while the zone serves a different one.
-			name:     "optional_with_mismatched_value_is_dropped",
-			expected: []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			perRecord: []port.RecordVerification{
-				verified(svcb, true), verified(badge, true), mismatched(tlsa, "3 0 1 ccdd"),
-			},
-			want:        []domain.ExpectedDNSRecord{svcb, badge},
-			wantDropped: []droppedRecord{{Name: tlsaName, Type: "TLSA", Cause: "MISMATCH"}},
-		},
-		{
-			// A resolver fault, and the precedence rule in dropCause. A
-			// failed lookup leaves Actual empty, so classifying on Actual
-			// first would report this as MISSING and hide an upstream
-			// fault behind "the operator didn't publish it". The Error arm
-			// runs first precisely to keep them apart.
-			name:     "optional_lookup_error_is_dropped_and_not_reported_as_missing",
-			expected: []domain.ExpectedDNSRecord{svcb, badge, tlsa},
-			perRecord: []port.RecordVerification{
-				verified(svcb, true), verified(badge, true), lookupFailed(tlsa, "rcode SERVFAIL"),
-			},
-			want: []domain.ExpectedDNSRecord{svcb, badge},
-			wantDropped: []droppedRecord{
-				{Name: tlsaName, Type: "TLSA", Cause: "LOOKUP_ERROR", Error: "rcode SERVFAIL"},
-			},
-		},
-		{
-			// Union mode (ANS_TXT + ANS_DNSAID): SVCB rows are flipped
-			// Required=false and the apex HTTPS RR is optional. A CNAME-at-apex
-			// operator structurally cannot publish HTTPS (RFC 1034 §3.6.2), so
-			// the leaf must not assert it — while the TXT rows they did publish
-			// survive.
-			name:     "union_mode_drops_unpublishable_apex_https",
 			expected: []domain.ExpectedDNSRecord{txt, https, badge},
 			perRecord: []port.RecordVerification{
 				verified(txt, true), verified(https, false), verified(badge, true),
@@ -169,34 +63,42 @@ func TestAttestedDNSRecords(t *testing.T) {
 			wantDropped: []droppedRecord{{Name: fqdn, Type: "HTTPS", Cause: "MISSING"}},
 		},
 		{
-			// Ordering is load-bearing: ComputeRequiredDNSRecords regroups to
-			// [discovery..., badge, TLSA] to pin the V2 canonical bytes, and
-			// those bytes are what the RA signs and the TL dedupes on. The
-			// filter walks `expected`, so relative order survives even though
-			// perRecord arrives shuffled.
-			name:     "preserves_expected_order_regardless_of_perRecord_order",
-			expected: []domain.ExpectedDNSRecord{txt, svcb, badge, tlsa},
+			name:     "optional_with_mismatched_value_is_dropped",
+			expected: []domain.ExpectedDNSRecord{txt, https, badge},
 			perRecord: []port.RecordVerification{
-				verified(tlsa, true), verified(badge, true),
-				verified(svcb, true), verified(txt, true),
+				verified(txt, true), mismatched(https, "1 . alpn=h3"), verified(badge, true),
 			},
-			want:        []domain.ExpectedDNSRecord{txt, svcb, badge, tlsa},
-			wantDropped: nil,
+			want:        []domain.ExpectedDNSRecord{txt, badge},
+			wantDropped: []droppedRecord{{Name: fqdn, Type: "HTTPS", Cause: "MISMATCH"}},
 		},
 		{
-			// Why recordKey includes Value. Two TLSA rows share one owner name
-			// and type during a cert rollover. The operator published the new
-			// one and has not yet added the old one; keying on name+type alone
-			// would let the found row vouch for the absent one.
-			name:     "two_tlsa_at_one_name_attest_independently",
-			expected: []domain.ExpectedDNSRecord{badge, tlsa, rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 ccdd", false)},
+			name:     "optional_lookup_error_is_dropped_and_not_reported_as_missing",
+			expected: []domain.ExpectedDNSRecord{txt, https, badge},
 			perRecord: []port.RecordVerification{
-				verified(badge, true),
-				verified(tlsa, false),
-				verified(rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 ccdd", false), true),
+				verified(txt, true), lookupFailed(https, "rcode SERVFAIL"), verified(badge, true),
 			},
-			want:        []domain.ExpectedDNSRecord{badge, rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 ccdd", false)},
-			wantDropped: []droppedRecord{{Name: tlsaName, Type: "TLSA", Cause: "MISSING"}},
+			want: []domain.ExpectedDNSRecord{txt, badge},
+			wantDropped: []droppedRecord{
+				{Name: fqdn, Type: "HTTPS", Cause: "LOOKUP_ERROR", Error: "rcode SERVFAIL"},
+			},
+		},
+		{
+			name:     "published_optional_records_keep_announced_order",
+			expected: []domain.ExpectedDNSRecord{txt, https, svcb, badge},
+			perRecord: []port.RecordVerification{
+				verified(https, true), verified(badge, true),
+				verified(svcb, true), verified(txt, true),
+			},
+			want: []domain.ExpectedDNSRecord{txt, https, svcb, badge},
+		},
+		{
+			name:     "two_svcb_values_at_one_name_attest_independently",
+			expected: []domain.ExpectedDNSRecord{txt, a2a, svcb, badge},
+			perRecord: []port.RecordVerification{
+				verified(txt, true), verified(a2a, false), verified(svcb, true), verified(badge, true),
+			},
+			want:        []domain.ExpectedDNSRecord{txt, svcb, badge},
+			wantDropped: []droppedRecord{{Name: fqdn, Type: "SVCB", Cause: "MISSING"}},
 		},
 		{
 			// A record absent from perRecord entirely (not merely Found=false)
@@ -254,59 +156,22 @@ func TestAttestedDNSRecords(t *testing.T) {
 	}
 }
 
-// TestAttestedDNSRecords_DropsNothingWhenAllFound pins the no-op case that
-// keeps the quickstart and every noop-verifier test stable: the noop
-// adapter reports Found=true for every record it is handed, so the filter
-// must return the expected set unchanged rather than reordering or
-// reallocating it into a different shape.
-func TestAttestedDNSRecords_DropsNothingWhenAllFound(t *testing.T) {
-	t.Parallel()
-	expected := []domain.ExpectedDNSRecord{
-		rec("_ans.a.example.com", domain.DNSRecordTXT, "v=ans1", true),
-		rec("a.example.com", domain.DNSRecordSVCB, "1 . alpn=mcp", true),
-		rec("_443._tcp.a.example.com", domain.DNSRecordTLSA, "3 0 1 ab", false),
-	}
-	perRecord := make([]port.RecordVerification, 0, len(expected))
-	for _, r := range expected {
-		perRecord = append(perRecord, verified(r, true))
-	}
-	got, dropped := attestedDNSRecords(expected, perRecord)
-	if len(got) != len(expected) {
-		t.Fatalf("count: got %d want %d", len(got), len(expected))
-	}
-	for i := range expected {
-		if got[i] != expected[i] {
-			t.Errorf("record[%d]: got %+v want %+v", i, got[i], expected[i])
-		}
-	}
-	// No drops means the caller logs nothing at all, so a phantom entry
-	// here would produce a log line contradicting the leaf.
-	if len(dropped) != 0 {
-		t.Errorf("want no dropped records, got %+v", dropped)
-	}
-}
-
-// TestAttestedDNSRecords_DropSummaryIsLogSafe pins the log-safety
-// contract on the summary the seal path emits. Record values hold cert
-// fingerprints (TLSA) and endpoint metadata (SVCB, HTTPS, TXT), and the
-// live value a mismatch turned up is operator zone content. None of it
-// may reach log aggregation.
 func TestAttestedDNSRecords_DropSummaryIsLogSafe(t *testing.T) {
 	t.Parallel()
 	const (
-		expectedTLSA = "3 0 1 deadbeef"
-		liveTLSA     = "3 0 1 cafebabe"
-		expectedSVCB = "1 . alpn=mcp port=8443"
+		expectedHTTPS = "1 . alpn=h2"
+		liveHTTPS     = "1 . alpn=h3"
+		expectedSVCB  = "1 . alpn=mcp port=8443"
 	)
 	txtRec := rec("_ans.a.example.com", domain.DNSRecordTXT, "v=ans1", true)
-	tlsaRec := rec("_443._tcp.a.example.com", domain.DNSRecordTLSA, expectedTLSA, false)
+	httpsRec := rec("a.example.com", domain.DNSRecordHTTPS, expectedHTTPS, false)
 	svcbRec := rec("a.example.com", domain.DNSRecordSVCB, expectedSVCB, false)
 
 	_, dropped := attestedDNSRecords(
-		[]domain.ExpectedDNSRecord{txtRec, tlsaRec, svcbRec},
+		[]domain.ExpectedDNSRecord{txtRec, httpsRec, svcbRec},
 		[]port.RecordVerification{
 			verified(txtRec, true),
-			mismatched(tlsaRec, liveTLSA),
+			mismatched(httpsRec, liveHTTPS),
 			lookupFailed(svcbRec, "rcode SERVFAIL"),
 		},
 	)
@@ -314,11 +179,7 @@ func TestAttestedDNSRecords_DropSummaryIsLogSafe(t *testing.T) {
 		t.Fatalf("dropped count: got %d want 2 (%+v)", len(dropped), dropped)
 	}
 
-	// Every field of every entry, checked against every value in play. The
-	// struct has no Value field today, so this cannot fail now; it exists so
-	// that adding one, or widening Error to carry a record body, fails here
-	// instead of silently shipping cert fingerprints to a log aggregator.
-	secrets := []string{expectedTLSA, liveTLSA, expectedSVCB, "v=ans1"}
+	secrets := []string{expectedHTTPS, liveHTTPS, expectedSVCB, "v=ans1"}
 	for _, d := range dropped {
 		for _, field := range []string{d.Name, d.Type, d.Cause, d.Error} {
 			for _, s := range secrets {
@@ -336,24 +197,9 @@ func TestAttestedDNSRecords_DropSummaryIsLogSafe(t *testing.T) {
 	}
 }
 
-// TestDropCauseMatchesLookupAdapterShapes is the seam test between this
-// classification and the adapter that feeds it. Every case below is the
-// exact port.RecordVerification the real LookupVerifier emits for one DNS
-// outcome, so the two stay in agreement.
-//
-// This exists because the classification is only as good as the adapter's
-// contract, and that contract is easy to get wrong in a way no
-// service-level test would catch: the adapter used to report NXDOMAIN
-// through Error, which put the single most common drop — an operator
-// declining DANE, which yields NXDOMAIN on real DNS because the
-// `_443._tcp` owner name is never created — on the LOOKUP_ERROR/WARN arm.
-// Hand-built fixtures modelled absence as Error=="" and so agreed with the
-// intent while the adapter disagreed with both. The adapter side is pinned
-// by TestLookupVerifier_AbsenceShapesAndFaultsAreDistinguishable; this is
-// the other half.
 func TestDropCauseMatchesLookupAdapterShapes(t *testing.T) {
 	t.Parallel()
-	rec := rec("_443._tcp.a.example.com", domain.DNSRecordTLSA, "3 0 1 abcd", false)
+	rec := rec("a.example.com", domain.DNSRecordHTTPS, "1 . alpn=h2", false)
 
 	cases := []struct {
 		name string
@@ -365,7 +211,7 @@ func TestDropCauseMatchesLookupAdapterShapes(t *testing.T) {
 	}{
 		{
 			name:       "nxdomain",
-			dnsOutcome: "NXDOMAIN — owner name absent; the skip-DANE case",
+			dnsOutcome: "NXDOMAIN — owner name absent",
 			v:          port.RecordVerification{Record: rec},
 			haveResult: true,
 			want:       dropCauseMissing,
@@ -379,8 +225,8 @@ func TestDropCauseMatchesLookupAdapterShapes(t *testing.T) {
 		},
 		{
 			name:       "value_disagrees",
-			dnsOutcome: "NOERROR with a record whose value differs (stale fingerprint)",
-			v:          port.RecordVerification{Record: rec, Actual: "3 0 1 ffff"},
+			dnsOutcome: "NOERROR with a record whose value differs",
+			v:          port.RecordVerification{Record: rec, Actual: "1 . alpn=h3"},
 			haveResult: true,
 			want:       dropCauseMismatch,
 		},
@@ -441,7 +287,7 @@ func TestDroppedForLookupError(t *testing.T) {
 		{"resolver_failed", []droppedRecord{{Cause: dropCauseLookupError}}, true},
 		{
 			// One fault among ordinary drops still has to escalate, or a
-			// SERVFAIL hides behind an operator's skipped TLSA.
+			// SERVFAIL hides behind an operator's skipped HTTPS.
 			"one_fault_among_normal_drops",
 			[]droppedRecord{{Cause: dropCauseMissing}, {Cause: dropCauseLookupError}},
 			true,

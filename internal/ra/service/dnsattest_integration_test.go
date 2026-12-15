@@ -1,29 +1,5 @@
 package service
 
-// Integration cover across the seam that let a real defect through: the
-// lookup adapter's per-record output feeding the attestation filter and its
-// drop classification.
-//
-// Both sides were unit-tested and both were self-consistent, yet the pair
-// disagreed. The adapter reported NXDOMAIN through Error, while every
-// service-side fixture modelled ordinary absence as Error=="". So the
-// filter's INFO/MISSING arm was covered by tests that no real lookup could
-// produce, and the most common drop on real DNS — an operator declining
-// DANE, which yields NXDOMAIN because the `_443._tcp` owner name is never
-// created — landed on the WARN/LOOKUP_ERROR arm instead.
-//
-// Hand-written port.RecordVerification values cannot catch a disagreement
-// of that kind, because they encode what the author believes the adapter
-// does. These tests run the actual adapter against an actual nameserver and
-// hand the real results to the real filter, so the two are pinned to each
-// other rather than to an assumption.
-//
-// This is deliberately not driven through VerifyDNS. The drop summary is
-// only ever logged, so asserting the INFO/WARN level would mean swapping
-// the package-global zerolog logger from a parallel test. The cause is what
-// selects the level (droppedForLookupError reads exactly it), so pinning
-// the cause pins the level without the global mutation.
-
 import (
 	"context"
 	"net"
@@ -149,25 +125,19 @@ func (z *zone) verify(
 	return attestedDNSRecords(recs, res.Results)
 }
 
-// TestRealLookupOutputClassifiesAsMissing is the regression for the seam.
-// An operator publishes the required discovery and badge records and
-// declines the optional TLSA, which on real DNS means the `_443._tcp` label
-// does not exist. The filter must drop that row, and it must report the
-// drop as MISSING so it stays on the INFO arm — a routine operator choice,
-// not an upstream fault that quietly narrowed a signed attestation.
 func TestRealLookupOutputClassifiesAsMissing(t *testing.T) {
 	t.Parallel()
 	const (
 		badgeName = "_ans-badge.agent.example.com"
-		tlsaName  = "_443._tcp.agent.example.com"
-		badgeVal  = "v=ans-badge1; id=abc"
+		fqdn      = "agent.example.com"
+		badgeVal  = "v=ans-badge1; url=https://tl.example.com/v1/agents/abc"
 	)
 	z := newZone(t)
 	z.add(`_ans-badge.agent.example.com. 3600 IN TXT "`+badgeVal+`"`, "TXT")
 
 	recs := []domain.ExpectedDNSRecord{
 		rec(badgeName, domain.DNSRecordTXT, badgeVal, true),
-		rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 abcdef", false),
+		rec(fqdn, domain.DNSRecordHTTPS, "1 . alpn=h2", false),
 	}
 	attested, dropped := z.verify(t, recs)
 
@@ -178,7 +148,7 @@ func TestRealLookupOutputClassifiesAsMissing(t *testing.T) {
 		t.Fatalf("expected exactly one drop; got %+v", dropped)
 	}
 	got := dropped[0]
-	if got.Name != tlsaName || got.Type != string(domain.DNSRecordTLSA) {
+	if got.Name != fqdn || got.Type != string(domain.DNSRecordHTTPS) {
 		t.Errorf("wrong record dropped: %+v", got)
 	}
 	if got.Cause != dropCauseMissing {
@@ -192,10 +162,6 @@ func TestRealLookupOutputClassifiesAsMissing(t *testing.T) {
 	}
 }
 
-// TestRealLookupOutputClassifiesNodataAsMissing covers the other absence
-// shape end to end. The apex exists (it has other records) but carries no
-// HTTPS RR, which is NODATA rather than NXDOMAIN — the CNAME-at-apex
-// operator's position (RFC 1034 §3.6.2). It must classify identically.
 func TestRealLookupOutputClassifiesNodataAsMissing(t *testing.T) {
 	t.Parallel()
 	const fqdn = "agent.example.com"
@@ -216,18 +182,13 @@ func TestRealLookupOutputClassifiesNodataAsMissing(t *testing.T) {
 	}
 }
 
-// TestRealLookupOutputClassifiesServfailAsLookupError is the other side of
-// the split, and the reason the split exists. A SERVFAIL means the RA never
-// learned whether the record was published, so the narrowing of a signed
-// attestation was not the operator's decision and has to reach the logs at
-// WARN with the resolver's own reason attached.
 func TestRealLookupOutputClassifiesServfailAsLookupError(t *testing.T) {
 	t.Parallel()
-	const tlsaName = "_443._tcp.agent.example.com"
+	const fqdn = "agent.example.com"
 	z := newZone(t)
-	z.addServfail(tlsaName, "TLSA")
+	z.addServfail(fqdn, "HTTPS")
 
-	recs := []domain.ExpectedDNSRecord{rec(tlsaName, domain.DNSRecordTLSA, "3 0 1 abcdef", false)}
+	recs := []domain.ExpectedDNSRecord{rec(fqdn, domain.DNSRecordHTTPS, "1 . alpn=h2", false)}
 	attested, dropped := z.verify(t, recs)
 
 	if len(attested) != 0 {

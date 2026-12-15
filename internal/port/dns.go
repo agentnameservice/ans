@@ -39,14 +39,8 @@ type RecordVerification struct {
 	// something nobody intended. Widening Error to cover absence would
 	// collapse those two into one and make the distinction unrecoverable.
 	Error string
-	// DNSSECVerified is true when the response carried an
-	// authenticated-data (AD) bit from a validating resolver. Set
-	// on SVCB and HTTPS responses; surfaced to the TL
-	// attestation so a downstream verifier can trust the cert /
-	// capability / service binding without re-querying DNS. The
-	// service layer enforces a hard-fail rule when AD=true and the
-	// record's value disagrees with the expected one (the threat
-	// shape: an attacker rewrote a record in a DNSSEC-signed zone).
+	// DNSSECVerified reports the resolver's authenticated-data bit on
+	// HTTPS and SVCB answers, including answers with conflicting data.
 	DNSSECVerified bool
 }
 
