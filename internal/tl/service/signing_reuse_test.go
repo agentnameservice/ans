@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -344,5 +345,282 @@ func TestStatusTokenService_CacheErrorsFallBackToSigning(t *testing.T) {
 	}
 	if n := gen.n.Load(); n != 3 {
 		t.Fatalf("failing cache: %d signatures, want 3 (one per request)", n)
+	}
+}
+
+// testClock is a controllable clock shared by the log service and the
+// status-token generator; atomic so concurrent requests can read it.
+type testClock struct{ ns atomic.Int64 }
+
+func newTestClock(t time.Time) *testClock {
+	c := &testClock{}
+	c.set(t)
+	return c
+}
+func (c *testClock) now() time.Time  { return time.Unix(0, c.ns.Load()).UTC() }
+func (c *testClock) set(t time.Time) { c.ns.Store(t.UnixNano()) }
+
+// hookedStatusTokenCache wraps a cache and runs hooks after Get and before
+// Put, so a test can move the clock at exactly those points.
+type hookedStatusTokenCache struct {
+	inner     service.StatusTokenCache
+	afterGet  func()
+	beforePut func(service.CachedStatusToken)
+}
+
+func (c *hookedStatusTokenCache) Get(ctx context.Context, key string) (service.CachedStatusToken, bool, error) {
+	e, ok, err := c.inner.Get(ctx, key)
+	if c.afterGet != nil {
+		c.afterGet()
+	}
+	return e, ok, err
+}
+
+func (c *hookedStatusTokenCache) Put(ctx context.Context, key string, e service.CachedStatusToken) error {
+	if c.beforePut != nil {
+		c.beforePut(e)
+	}
+	return c.inner.Put(ctx, key, e)
+}
+
+// newClockedStatusSvc builds a reuse-enabled service whose log and generator
+// both read clock (the generator 10ms ahead, as signing takes time).
+func newClockedStatusSvc(t *testing.T, tb *receiptTestbed, clock *testClock, cache service.StatusTokenCache) (*service.StatusTokenService, *countingStatusGen) {
+	t.Helper()
+	tb.logSvc.WithClock(clock.now)
+	base, err := receiptpkg.NewKeyManagerStatusTokenGenerator(context.Background(), tb.testKMHandle(), "tl-receipt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.WithClock(func() time.Time { return clock.now().Add(10 * time.Millisecond) })
+	gen := &countingStatusGen{inner: base}
+	return service.NewStatusTokenService(tb.logSvc, gen, service.WithStatusTokenReuse(cache, 3*time.Hour)), gen
+}
+
+// assertServableAt fails unless tok verifies and its signed exp is after at.
+func assertServableAt(t *testing.T, tok *service.StatusToken, pub *ecdsa.PublicKey, at time.Time) {
+	t.Helper()
+	p, err := receiptpkg.VerifyStatusToken(tok.Bytes, pub)
+	if err != nil {
+		t.Fatalf("served token does not verify: %v", err)
+	}
+	if p.EXP <= at.Unix() {
+		t.Fatalf("served a token with exp %s at %s", time.Unix(p.EXP, 0).UTC().Format(time.RFC3339),
+			at.Format(time.RFC3339Nano))
+	}
+}
+
+// A cache read that returns at the token's exp must not serve it: the
+// expiry check uses the clock after Get, not the one read before it.
+func TestStatusTokenService_CacheReadEndingAtExpIsNotServed(t *testing.T) {
+	tb := newReceiptTestbed(t)
+	idA := tb.appendEvent(t)
+	tb.waitCheckpointCovers(t, idA)
+	clock := newTestClock(time.Now().UTC().Truncate(time.Second).Add(600 * time.Millisecond))
+	cache := &hookedStatusTokenCache{inner: service.NewMemoryStatusTokenCache(0)}
+	svc, gen := newClockedStatusSvc(t, tb, clock, cache)
+	ctx := context.Background()
+
+	first, err := svc.ForAgent(ctx, idA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := receiptpkg.VerifyStatusToken(first.Bytes, gen.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Unix(p.EXP, 0).UTC()
+
+	// The request starts a second before exp; the cache read finishes at exp.
+	clock.set(exp.Add(-time.Second))
+	var once sync.Once
+	cache.afterGet = func() { once.Do(func() { clock.set(exp) }) }
+	tok, err := svc.ForAgent(ctx, idA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertServableAt(t, tok, gen.PublicKey(), clock.now())
+	if n := gen.n.Load(); n != 2 {
+		t.Fatalf("%d signatures, want 2 (the warm-up and one re-sign)", n)
+	}
+}
+
+// A request that starts at exp while the first signature is still being
+// cached joins that signature; neither caller may be handed it.
+func TestStatusTokenService_SharedSignatureReachingExpIsNotServed(t *testing.T) {
+	tb := newReceiptTestbed(t)
+	idA := tb.appendEvent(t)
+	tb.waitCheckpointCovers(t, idA)
+	clock := newTestClock(time.Now().UTC())
+	inPut, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cache := &hookedStatusTokenCache{inner: service.NewMemoryStatusTokenCache(0)}
+	cache.beforePut = func(e service.CachedStatusToken) {
+		once.Do(func() { // only the first fill stalls, with the clock at its exp
+			clock.set(e.ExpiresAt)
+			close(inPut)
+			<-release
+		})
+	}
+	svc, gen := newClockedStatusSvc(t, tb, clock, cache)
+
+	type result struct {
+		tok *service.StatusToken
+		err error
+		at  time.Time
+	}
+	results := make(chan result, 2)
+	request := func() {
+		tok, err := svc.ForAgent(context.Background(), idA)
+		results <- result{tok, err, clock.now()}
+	}
+	go request() // signs, then stalls in Put with the clock at exp
+	<-inPut
+	go request()                       // starts at exp and joins the in-flight signature
+	time.Sleep(100 * time.Millisecond) // let the second request reach the singleflight
+	close(release)
+
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("ForAgent: %v", r.err)
+		}
+		assertServableAt(t, r.tok, gen.PublicKey(), r.at)
+	}
+	if n := gen.n.Load(); n < 2 {
+		t.Fatalf("%d signatures; the stale shared token must have been re-signed", n)
+	}
+}
+
+// When even the retry cannot produce a token that is valid at serve time,
+// the request fails instead of serving an expired token.
+func TestStatusTokenService_StaleAfterRetryIsAnError(t *testing.T) {
+	tb := newReceiptTestbed(t)
+	idA := tb.appendEvent(t)
+	tb.waitCheckpointCovers(t, idA)
+	now := time.Now().UTC()
+	tb.logSvc.WithClock(func() time.Time { return now })
+	base, err := receiptpkg.NewKeyManagerStatusTokenGenerator(context.Background(), tb.testKMHandle(), "tl-receipt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A generator clock two hours behind signs tokens that expired an hour ago.
+	base.WithClock(func() time.Time { return now.Add(-2 * time.Hour) })
+	gen := &countingStatusGen{inner: base}
+	svc := service.NewStatusTokenService(tb.logSvc, gen,
+		service.WithStatusTokenReuse(service.NewMemoryStatusTokenCache(0), 0))
+
+	tok, err := svc.ForAgent(context.Background(), idA)
+	if err == nil {
+		t.Fatalf("served a token that expired before it was returned (%d bytes)", len(tok.Bytes))
+	}
+	if !strings.Contains(err.Error(), "no token valid at serve time") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n := gen.n.Load(); n != 2 {
+		t.Fatalf("%d signatures, want 2 (the first attempt and one retry)", n)
+	}
+}
+
+// blockingStatusGen stalls the first signature until released, then honours
+// the context it was given, as a remote signer such as KMS would.
+type blockingStatusGen struct {
+	inner            receiptpkg.StatusTokenGenerator
+	started, release chan struct{}
+	once             sync.Once
+	n                atomic.Int32
+}
+
+func (g *blockingStatusGen) GenerateStatusToken(ctx context.Context, c *receiptpkg.StatusTokenClaims) ([]byte, error) {
+	g.n.Add(1)
+	g.once.Do(func() { close(g.started); <-g.release })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return g.inner.GenerateStatusToken(ctx, c)
+}
+func (g *blockingStatusGen) PublicKey() *ecdsa.PublicKey { return g.inner.PublicKey() }
+
+type blockingReceiptGen struct {
+	inner            receiptpkg.Generator
+	started, release chan struct{}
+	once             sync.Once
+	n                atomic.Int32
+}
+
+func (g *blockingReceiptGen) GenerateReceipt(ctx context.Context, p *receiptpkg.InclusionProof, ev []byte) ([]byte, error) {
+	g.n.Add(1)
+	g.once.Do(func() { close(g.started); <-g.release })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return g.inner.GenerateReceipt(ctx, p, ev)
+}
+func (g *blockingReceiptGen) PublicKey() *ecdsa.PublicKey { return g.inner.PublicKey() }
+
+// Cancelling the request that is signing must not fail another request
+// waiting on the same signature.
+func TestStatusTokenService_LeaderCancellationDoesNotFailWaiters(t *testing.T) {
+	tb := newReceiptTestbed(t)
+	idA := tb.appendEvent(t)
+	tb.waitCheckpointCovers(t, idA)
+	base, err := receiptpkg.NewKeyManagerStatusTokenGenerator(context.Background(), tb.testKMHandle(), "tl-receipt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := &blockingStatusGen{inner: base, started: make(chan struct{}), release: make(chan struct{})}
+	svc := service.NewStatusTokenService(tb.logSvc, gen,
+		service.WithStatusTokenReuse(service.NewMemoryStatusTokenCache(0), 0))
+
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = svc.ForAgent(leaderCtx, idA) }()
+	<-gen.started
+	waiter := make(chan error, 1)
+	go func() {
+		tok, err := svc.ForAgent(context.Background(), idA)
+		if err == nil {
+			_, err = receiptpkg.VerifyStatusToken(tok.Bytes, base.PublicKey())
+		}
+		waiter <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // let the waiter join the in-flight signature
+	cancel()
+	close(gen.release)
+	if err := <-waiter; err != nil {
+		t.Fatalf("waiter failed after the signing request was cancelled: %v", err)
+	}
+	if n := gen.n.Load(); n != 1 {
+		t.Fatalf("%d signatures, want 1", n)
+	}
+}
+
+func TestReceiptService_LeaderCancellationDoesNotFailWaiters(t *testing.T) {
+	tb := newReceiptTestbed(t)
+	idA := tb.appendEvent(t)
+	appendSecondAgent(t, tb) // a checkpoint covering B covers A; A has no receipt yet
+	gen := &blockingReceiptGen{inner: tb.receiptGen, started: make(chan struct{}), release: make(chan struct{})}
+	svc := service.NewReceiptService(tb.logSvc, tb.receiptStore, gen)
+
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = svc.ForAgent(leaderCtx, idA) }()
+	<-gen.started
+	waiter := make(chan error, 1)
+	go func() {
+		r, err := svc.ForAgent(context.Background(), idA)
+		if err == nil {
+			err = receiptpkg.Verify(r.Bytes, tb.receiptPub)
+		}
+		waiter <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // let the waiter join the in-flight signature
+	cancel()
+	close(gen.release)
+	if err := <-waiter; err != nil {
+		t.Fatalf("waiter failed after the signing request was cancelled: %v", err)
+	}
+	if n := gen.n.Load(); n != 1 {
+		t.Fatalf("%d signatures, want 1", n)
 	}
 }

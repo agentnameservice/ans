@@ -100,6 +100,53 @@ func NewStatusTokenService(log *LogService, generator receipt.StatusTokenGenerat
 //   - domain.ErrNotFound (→ 404) when no events exist for agentID.
 //   - Other errors propagate unchanged for the handler's 500 path.
 func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*StatusToken, error) {
+	tok, err := s.issue(ctx, agentID)
+	if !errors.Is(err, errStaleStatusToken) {
+		return tok, err
+	}
+	// The token reached its exp (or left the reuse window) between signing
+	// and serving, e.g. a cache read or a shared signature that completed at
+	// exp. Reload the event and rebuild the claims once.
+	s.logger.Debug().Str("agentId", agentID).
+		Msg("status token went stale before it was served; rebuilding claims and re-signing once")
+	tok, err = s.issue(ctx, agentID)
+	if errors.Is(err, errStaleStatusToken) {
+		s.logger.Error().Err(err).Str("agentId", agentID).
+			Msg("status token still stale after one retry; not serving it")
+		return nil, fmt.Errorf("status-token: no token valid at serve time after one retry: %w", err)
+	}
+	return tok, err
+}
+
+// errStaleStatusToken reports that the token in hand may no longer be
+// served: the clock reached its signed exp, or it left the reuse window,
+// after it was obtained. ForAgent retries once on it.
+var errStaleStatusToken = errors.New("status-token: token went stale before it could be served")
+
+// issuedStatusToken is a signed token together with the bounds that decide
+// whether it may still be served.
+type issuedStatusToken struct {
+	token    *StatusToken
+	issuedAt time.Time
+	// expiresAt is the token's signed exp. It is zero only when a freshly
+	// signed token could not be read back; that token is served uncached and
+	// is not checked against exp.
+	expiresAt time.Time
+}
+
+// servableAt reports whether t may be served at now: strictly before its
+// signed exp and inside the reuse window.
+func (s *StatusTokenService) servableAt(t issuedStatusToken, now time.Time) bool {
+	if !t.expiresAt.IsZero() && !now.Before(t.expiresAt) {
+		return false
+	}
+	return now.Sub(t.issuedAt) < s.reuseWindow
+}
+
+// issue produces one status token for the agent's latest event. With reuse
+// enabled it returns errStaleStatusToken when the token it obtained is no
+// longer servable by the time it would be returned.
+func (s *StatusTokenService) issue(ctx context.Context, agentID string) (*StatusToken, error) {
 	rec, err := s.log.LatestEventByAgent(ctx, agentID)
 	if err != nil {
 		return nil, err
@@ -131,17 +178,22 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 	// Cache key: any new event changes LogID; status covers time-driven
 	// transitions (e.g. ACTIVE -> DEPRECATED) on the same event.
 	key := rec.AgentID + "|" + rec.LogID + "|" + status
-	if tok, ok := s.cached(ctx, key, now); ok {
-		return tok, nil
+	if hit, ok := s.cached(ctx, key); ok {
+		return hit.token, nil
 	}
 	v, err, _ := s.inflight.Do(key, func() (any, error) {
-		if tok, ok := s.cached(ctx, key, now); ok { // a concurrent caller just filled it
-			return tok, nil
+		// This work is shared by every caller waiting on key, so it runs on
+		// its own context: one caller cancelling must not fail the others.
+		workCtx, cancel := context.WithTimeout(s.log.shutdownCtx, signingTimeout)
+		defer cancel()
+		if hit, ok := s.cached(workCtx, key); ok { // a concurrent caller just filled it
+			return hit, nil
 		}
-		tok, err := s.sign(ctx, claims)
+		tok, err := s.sign(workCtx, claims)
 		if err != nil {
 			return nil, err
 		}
+		issued := issuedStatusToken{token: tok, issuedAt: now}
 		// Cache until the token's own signed EXP. Reading it back (a local
 		// verification, only on a fill) keeps the cache from ever outliving
 		// the token: EXP has one-second resolution and is computed on the
@@ -150,36 +202,53 @@ func (s *StatusTokenService) ForAgent(ctx context.Context, agentID string) (*Sta
 		if err != nil {
 			s.logger.Error().Err(err).Str("agentId", rec.AgentID).
 				Msg("signed status token does not read back; serving it without caching")
-			return tok, nil
+			return issued, nil
 		}
-		if err := s.cache.Put(ctx, key, CachedStatusToken{Bytes: tok.Bytes, IssuedAt: now, ExpiresAt: time.Unix(p.EXP, 0)}); err != nil {
+		issued.expiresAt = time.Unix(p.EXP, 0)
+		if err := s.cache.Put(workCtx, key, CachedStatusToken{Bytes: tok.Bytes, IssuedAt: now, ExpiresAt: issued.expiresAt}); err != nil {
 			s.logger.Warn().Err(err).Str("agentId", rec.AgentID).Msg("status-token cache put failed; token served uncached")
 		}
-		return tok, nil
+		return issued, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	tok, ok := v.(*StatusToken)
-	if !ok { // NOTE: unreachable; the singleflight func only returns *StatusToken
+	issued, ok := v.(issuedStatusToken)
+	if !ok { // NOTE: unreachable; the singleflight func only returns issuedStatusToken
 		return nil, errors.New("status-token: unexpected cache value")
 	}
-	return tok, nil
+	// Each caller checks the clock when it receives the result: a shared
+	// signature can complete at or past exp, or reach a caller that started
+	// there.
+	if !s.servableAt(issued, s.log.nowFn()) {
+		return nil, errStaleStatusToken
+	}
+	return issued.token, nil
 }
 
-// cached returns the token stored under key if it may still be served at
-// now: inside the reuse window and strictly before its signed exp. A cache
-// error is logged and treated as a miss (the token is re-signed).
-func (s *StatusTokenService) cached(ctx context.Context, key string, now time.Time) (*StatusToken, bool) {
+// cached returns the token stored under key if it may still be served:
+// inside the reuse window and strictly before its signed exp, judged by the
+// clock after the cache read returns. A cache error is logged and treated
+// as a miss (the token is re-signed).
+func (s *StatusTokenService) cached(ctx context.Context, key string) (issuedStatusToken, bool) {
 	e, ok, err := s.cache.Get(ctx, key)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("key", key).Msg("status-token cache get failed; re-signing")
-		return nil, false
+		return issuedStatusToken{}, false
 	}
-	if !ok || !now.Before(e.ExpiresAt) || now.Sub(e.IssuedAt) >= s.reuseWindow {
-		return nil, false
+	if !ok {
+		return issuedStatusToken{}, false
 	}
-	return &StatusToken{Bytes: e.Bytes, ContentType: receipt.StatusTokenMediaType}, true
+	hit := issuedStatusToken{
+		token:     &StatusToken{Bytes: e.Bytes, ContentType: receipt.StatusTokenMediaType},
+		issuedAt:  e.IssuedAt,
+		expiresAt: e.ExpiresAt,
+	}
+	if !s.servableAt(hit, s.log.nowFn()) {
+		s.logger.Debug().Str("key", key).Msg("cached status token no longer servable; re-signing")
+		return issuedStatusToken{}, false
+	}
+	return hit, true
 }
 
 func (s *StatusTokenService) sign(ctx context.Context, claims *receipt.StatusTokenClaims) (*StatusToken, error) {

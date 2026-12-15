@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 
@@ -28,6 +29,14 @@ func decodeStdBase64(s string) ([]byte, error) {
 // checkpoint. Callers should retry after the configured checkpoint
 // interval; the TL handler maps this to 503 with Retry-After.
 var ErrLeafNotYetCovered = errors.New("tl: leaf not yet covered by a signed checkpoint")
+
+// signingTimeout bounds the lookups, signing and writes that singleflight
+// shares between concurrent callers (receipt minting and status-token
+// signing). The shared work runs on the log's shutdown context rather than
+// on any one caller's, as awaitAndStoreCheckpoint does, so a caller that
+// cancels cannot fail the others waiting on the same signature, while
+// shutdown still stops it.
+const signingTimeout = 30 * time.Second
 
 // Receipt is the wire representation handed to the handler: raw
 // COSE_Sign1 bytes + the content-type the handler should stamp on
@@ -106,10 +115,14 @@ func (s *ReceiptService) buildOrFetch(ctx context.Context, rec *sqlitetl.EventRe
 	}
 	// Concurrent first requests for a leaf share one signature.
 	v, err, _ := s.inflight.Do(strconv.FormatUint(rec.LeafIndex, 10), func() (any, error) {
-		if stored, err := s.stored(ctx, rec.LeafIndex); err != nil || stored != nil {
+		// This work is shared by every caller waiting on the leaf, so it runs
+		// on its own context: one caller cancelling must not fail the others.
+		workCtx, cancel := context.WithTimeout(s.log.shutdownCtx, signingTimeout)
+		defer cancel()
+		if stored, err := s.stored(workCtx, rec.LeafIndex); err != nil || stored != nil {
 			return stored, err
 		}
-		return s.mint(ctx, rec)
+		return s.mint(workCtx, rec)
 	})
 	if err != nil {
 		return nil, err
