@@ -1,7 +1,8 @@
 ALTER TABLE issued_certificates ADD COLUMN fingerprint TEXT NOT NULL DEFAULT '';
 ALTER TABLE issued_certificates ADD COLUMN public_key_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE issued_certificates ADD COLUMN external INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE issued_certificates ADD COLUMN shared_key INTEGER NOT NULL DEFAULT 0;
+-- NULL preserves the absence of an admission decision on older credentials.
+ALTER TABLE issued_certificates ADD COLUMN shared_key INTEGER;
 ALTER TABLE issued_certificates ADD COLUMN issuer_revocation_status TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_identity_key ON issued_certificates(public_key_hash) WHERE status = 'VALID';
 CREATE INDEX idx_identity_leaf ON issued_certificates(fingerprint) WHERE status = 'VALID';

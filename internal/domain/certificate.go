@@ -105,7 +105,7 @@ type StoredCertificate struct {
 	Fingerprint            string            `json:"-"`
 	PublicKeyHash          string            `json:"-"`
 	External               bool              `json:"-"`
-	SharedKey              bool              `json:"-"`
+	SharedKey              *bool             `json:"-"`
 	IssuerRevocationStatus string            `json:"-"`
 	Status                 CertificateStatus `json:"status"`
 	ExpirationTimestamp    time.Time         `json:"expirationTimestamp"`

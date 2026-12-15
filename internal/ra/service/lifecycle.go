@@ -973,14 +973,12 @@ func (s *RegistrationService) buildAgentSnapshot(
 		info := event.CertificateInfo{
 			Fingerprint: fp,
 			CertType:    "X509-OV-CLIENT",
+			SharedKey:   c.SharedKey,
 			NotAfter:    c.ExpirationTimestamp.UTC().Format(time.RFC3339),
 		}
 		if c.External {
 			info.CertType = "X509-EXTERNAL"
 			info.IssuerRevocationStatus = c.IssuerRevocationStatus
-			info.SharedKey = &c.SharedKey
-		} else if c.SharedKey {
-			info.SharedKey = &c.SharedKey
 		}
 		idCertInfos = append(idCertInfos, info)
 	}

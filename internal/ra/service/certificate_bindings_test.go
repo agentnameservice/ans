@@ -205,7 +205,10 @@ func TestFirstV3RetirementWithLegacyEvidence(t *testing.T) {
 	id := registerAndActivate(t, fx, fx.svc)
 	legacy := latestBindingEvent(t, fx, id)
 	a := legacy.Attestations
+	require.NotNil(t, a.IdentityCerts[0].SharedKey)
+	require.False(t, *a.IdentityCerts[0].SharedKey)
 	a.DomainValidation = ""
+	a.IdentityCerts[0].SharedKey = nil
 	a.IdentityCerts[0].CertType = "X509-DV-CLIENT"
 	a.MetadataHashes = map[string]string{"MCP": "SHA256:" + strings.Repeat("ab", 32)}
 	a.DNSRecordsProvisioned = append(a.DNSRecordsProvisioned, event.DNSRecord{

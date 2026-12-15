@@ -84,6 +84,7 @@ func TestRegistrationUpgradeFromV021(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, certs, 1)
 		require.Equal(t, certPEM, certs[0].CertificatePEM)
+		require.Nil(t, certs[0].SharedKey)
 		require.Equal(t, keyHash, certs[0].PublicKeyHash)
 		require.Equal(t, anscrypto.CertificateFingerprint(leaf), certs[0].Fingerprint)
 		shared, err := store.IdentityKeyShared(ctx, "other", "alice", keyHash)

@@ -34,7 +34,7 @@ type certRow struct {
 	Fingerprint            string         `db:"fingerprint"`
 	PublicKeyHash          string         `db:"public_key_hash"`
 	External               bool           `db:"external"`
-	SharedKey              bool           `db:"shared_key"`
+	SharedKey              *bool          `db:"shared_key"`
 	IssuerRevocationStatus string         `db:"issuer_revocation_status"`
 	Status                 string         `db:"status"`
 	IssueTimestampMs       int64          `db:"issue_timestamp_ms"`

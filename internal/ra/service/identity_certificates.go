@@ -113,7 +113,7 @@ func (s *RegistrationService) authorizeIdentity(ctx context.Context, reg *domain
 	if err != nil {
 		return err
 	}
-	cert.SharedKey = shared
+	cert.SharedKey = &shared
 	cert.Status = domain.CertStatusValid
 	if cert.InternalID != 0 {
 		return s.certs.UpdateCertificateStatus(ctx, cert)
