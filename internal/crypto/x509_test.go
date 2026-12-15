@@ -388,43 +388,56 @@ func TestVerifyChain(t *testing.T) {
 	})
 }
 
-// ----- MatchCertificateToFQDN -----
+// ----- MatchServerCertificateToFQDN -----
 
-func TestMatchCertificateToFQDN(t *testing.T) {
+// RFC 9525 §6.3 DNS-ID matching for server certificates.
+func TestMatchServerCertificateToFQDN(t *testing.T) {
 	t.Parallel()
-	_, cert := issueSelfSigned(t, "primary.example.com", []string{"alt.example.com", "alt2.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
-
-	t.Run("cn match", func(t *testing.T) {
-		if err := anscrypto.MatchCertificateToFQDN(cert, "primary.example.com"); err != nil {
-			t.Errorf("want nil, got %v", err)
-		}
-	})
-
-	t.Run("san match", func(t *testing.T) {
-		if err := anscrypto.MatchCertificateToFQDN(cert, "alt.example.com"); err != nil {
-			t.Errorf("want nil, got %v", err)
-		}
-	})
-
-	t.Run("case insensitive", func(t *testing.T) {
-		if err := anscrypto.MatchCertificateToFQDN(cert, "ALT.example.com"); err != nil {
-			t.Errorf("want nil, got %v", err)
-		}
-	})
-
-	t.Run("mismatch", func(t *testing.T) {
-		err := anscrypto.MatchCertificateToFQDN(cert, "nope.example.com")
-		if !errors.Is(err, anscrypto.ErrFQDNMismatch) {
-			t.Errorf("want ErrFQDNMismatch, got %v", err)
-		}
-	})
-
-	t.Run("empty expected", func(t *testing.T) {
-		err := anscrypto.MatchCertificateToFQDN(cert, "   ")
-		if !errors.Is(err, anscrypto.ErrFQDNMismatch) {
-			t.Errorf("want ErrFQDNMismatch, got %v", err)
-		}
-	})
+	nb, na := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	cases := []struct {
+		name  string
+		cn    string
+		sans  []string
+		fqdn  string
+		match bool
+	}{
+		{"exact SAN", "", []string{"alt.example.com", "alt2.example.com"}, "alt2.example.com", true},
+		{"exact SAN case-insensitive", "", []string{"alt.example.com"}, "ALT.Example.com", true},
+		{"trailing root dot", "", []string{"alt.example.com."}, "alt.example.com.", true},
+		{"no matching SAN", "", []string{"alt.example.com"}, "nope.example.com", false},
+		{"wildcard matches one label", "", []string{"youko.dev", "*.youko.dev"}, "yan.youko.dev", true},
+		{"wildcard SAN case-insensitive", "", []string{"*.Youko.DEV"}, "yan.youko.dev", true},
+		{"wildcard does not match two labels", "", []string{"*.youko.dev"}, "a.b.youko.dev", false},
+		{"wildcard does not match its own base", "", []string{"*.youko.dev"}, "youko.dev", false},
+		{"partial-label wildcard", "", []string{"f*.youko.dev"}, "foo.youko.dev", false},
+		{"wildcard outside the left-most label", "", []string{"yan.*.dev"}, "yan.youko.dev", false},
+		{"second wildcard label", "", []string{"*.*.dev"}, "yan.youko.dev", false},
+		{"wildcard under a TLD", "", []string{"*.com"}, "example.com", false},
+		{"wildcard under a multi-label public suffix", "", []string{"*.co.uk"}, "example.co.uk", false},
+		{"wildcard under a private public suffix", "", []string{"*.pages.dev"}, "site.pages.dev", false},
+		{"wildcard with an empty label", "", []string{"*..youko.dev"}, "yan..youko.dev", false},
+		{"bare wildcard label", "", []string{"*."}, "yan", false},
+		{"lone asterisk", "", []string{"*"}, "yan", false},
+		{"empty left-most label in fqdn", "", []string{"*.youko.dev"}, ".youko.dev", false},
+		{"wildcard reference identifier", "", []string{"*.youko.dev"}, "*.youko.dev", false},
+		{"CN ignored when SANs exist", "primary.example.com", []string{"alt.example.com"}, "primary.example.com", false},
+		{"CN exact when no SANs", "primary.example.com", nil, "Primary.Example.com", true},
+		{"CN never wildcard-matches", "*.youko.dev", nil, "yan.youko.dev", false},
+		{"CN mismatch when no SANs", "primary.example.com", nil, "other.example.com", false},
+		{"empty expected", "", []string{"alt.example.com"}, "   ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cert := issueSelfSigned(t, tc.cn, tc.sans, nb, na)
+			err := anscrypto.MatchServerCertificateToFQDN(cert, tc.fqdn)
+			if tc.match && err != nil {
+				t.Fatalf("want match, got %v", err)
+			}
+			if !tc.match && !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+				t.Fatalf("want ErrFQDNMismatch, got %v", err)
+			}
+		})
+	}
 }
 
 // ----- CheckCertificateValidity -----

@@ -16,8 +16,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
+
+	"github.com/agentnameservice/ans/internal/domain"
 )
 
 // Minimum key strengths enforced on submitted CSRs and certificates.
@@ -168,23 +169,19 @@ func VerifyChain(leaf *x509.Certificate, chain []*x509.Certificate, roots *x509.
 	return nil
 }
 
-// MatchCertificateToFQDN returns nil if the certificate's CN or one of
-// its DNS SANs exactly matches (case-insensitive) the expected FQDN.
-func MatchCertificateToFQDN(cert *x509.Certificate, expectedFQDN string) error {
-	expected := strings.ToLower(strings.TrimSpace(expectedFQDN))
-	if expected == "" {
-		return fmt.Errorf("%w: expected FQDN is empty", ErrFQDNMismatch)
-	}
-
-	if strings.EqualFold(cert.Subject.CommonName, expected) {
+// MatchServerCertificateToFQDN returns nil if a TLS server certificate is
+// valid for the expected FQDN under RFC 9525 DNS-ID matching (§6.3). The
+// rule itself lives in domain.ServerCertificateMatchesFQDN so the domain
+// registration invariant and this validator can never disagree; this
+// wrapper adds the error detail. Use it for server certificates only.
+func MatchServerCertificateToFQDN(cert *x509.Certificate, expectedFQDN string) error {
+	if domain.ServerCertificateMatchesFQDN(cert.Subject.CommonName, cert.DNSNames, expectedFQDN) {
 		return nil
 	}
-	for _, san := range cert.DNSNames {
-		if strings.EqualFold(san, expected) {
-			return nil
-		}
+	if len(cert.DNSNames) == 0 {
+		return fmt.Errorf("%w: certificate has no DNS SANs and its CN does not equal %q", ErrFQDNMismatch, expectedFQDN)
 	}
-	return fmt.Errorf("%w: %q not in CN or SANs", ErrFQDNMismatch, expected)
+	return fmt.Errorf("%w: no DNS SAN matches %q under RFC 9525 (SANs=%v)", ErrFQDNMismatch, expectedFQDN, cert.DNSNames)
 }
 
 // CheckCertificateValidity returns nil if the certificate is currently

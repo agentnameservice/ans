@@ -473,3 +473,116 @@ func TestX509Validator_ValidateServerCSR_HappyAndBad(t *testing.T) {
 		t.Error("mismatch should fail")
 	}
 }
+
+// ----- Wildcard server certificates (RFC 9525 §6.3) -----
+
+// buildServerLeaf returns a self-signed server-auth leaf PEM with the given
+// subject CN and DNS SANs.
+func buildServerLeaf(t *testing.T, cn string, dnsNames []string) string {
+	t.Helper()
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(90 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              dnsNames,
+		BasicConstraintsValid: true,
+		SignatureAlgorithm:    x509.ECDSAWithSHA256,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// A static-hosting provider commonly serves one certificate with SANs
+// {apex, *.apex}. BYOC registration and renewal of an agent at a single
+// label under the apex must accept it; deeper names must not.
+func TestX509Validator_WildcardServerCertificate(t *testing.T) {
+	v := NewX509Validator(WithSkipChainVerify())
+	leaf := buildServerLeaf(t, "youko.dev", []string{"youko.dev", "*.youko.dev"})
+
+	for _, tc := range []struct {
+		fqdn string
+		ok   bool
+	}{
+		{"yan.youko.dev", true},
+		{"YAN.youko.dev.", true},
+		{"youko.dev", true}, // exact apex SAN, not the wildcard
+		{"a.b.youko.dev", false},
+		{"yan.youko.dev.evil.com", false},
+		{"yanyouko.dev", false},
+	} {
+		vc, err := v.ValidateServerCertificate(context.Background(), leaf, "", tc.fqdn)
+		if tc.ok {
+			if err != nil {
+				t.Errorf("%s: want accept, got %v", tc.fqdn, err)
+				continue
+			}
+			if len(vc.SANs) != 2 || vc.SANs[1] != "*.youko.dev" {
+				t.Errorf("%s: SANs not surfaced verbatim: %v", tc.fqdn, vc.SANs)
+			}
+			continue
+		}
+		if !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+			t.Errorf("%s: want ErrFQDNMismatch, got %v", tc.fqdn, err)
+		}
+	}
+
+	// Without the apex SAN the wildcard alone must not cover the apex.
+	wildOnly := buildServerLeaf(t, "", []string{"*.youko.dev"})
+	if _, err := v.ValidateServerCertificate(context.Background(), wildOnly, "", "youko.dev"); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Errorf("apex under wildcard-only cert: want ErrFQDNMismatch, got %v", err)
+	}
+	// A wildcard directly under a public suffix is never honoured.
+	tld := buildServerLeaf(t, "", []string{"*.com"})
+	if _, err := v.ValidateServerCertificate(context.Background(), tld, "", "example.com"); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Errorf("*.com: want ErrFQDNMismatch, got %v", err)
+	}
+}
+
+// Identity certificates stay exact: ANS-2 forbids a wildcard in the
+// identity binding. The identity CSR path binds on an exact URI SAN, so
+// neither a wildcard DNS SAN nor a wildcard ANS-name URI can stand in for
+// the agent, and the identity CA never copies CSR DNS SANs into the cert.
+func TestIdentityCertificate_WildcardNeverBinds(t *testing.T) {
+	v := NewX509Validator()
+	want, _ := url.Parse("ans://v1.0.0.yan.youko.dev")
+
+	dnsOnly := buildCSR(t, "*.youko.dev", nil, []string{"*.youko.dev"})
+	if err := v.ValidateIdentityCSR(context.Background(), dnsOnly, want.String()); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Errorf("wildcard DNS SAN identity CSR: want ErrFQDNMismatch, got %v", err)
+	}
+
+	wildURI, _ := url.Parse("ans://v1.0.0.*.youko.dev")
+	wild := buildCSR(t, "", wildURI, nil)
+	if err := v.ValidateIdentityCSR(context.Background(), wild, want.String()); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Errorf("wildcard URI SAN identity CSR: want ErrFQDNMismatch, got %v", err)
+	}
+
+	ca, err := NewSelfCA(t.TempDir(), "TestOrg", 365)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	mixed := buildCSR(t, "", want, []string{"*.youko.dev"})
+	issued, err := ca.IssueIdentityCertificate(context.Background(), mixed, want.String())
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	block, _ := pem.Decode([]byte(issued.CertPEM))
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse issued: %v", err)
+	}
+	if len(cert.DNSNames) != 0 {
+		t.Errorf("identity cert must carry no DNS SANs, got %v", cert.DNSNames)
+	}
+	if err := anscrypto.MatchServerCertificateToFQDN(cert, "yan.youko.dev"); err == nil {
+		t.Error("identity cert must not satisfy server DNS-ID matching")
+	}
+}
