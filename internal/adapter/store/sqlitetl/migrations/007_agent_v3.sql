@@ -24,6 +24,8 @@ SELECT id, leaf_index, leaf_hash, event_hash, log_id, agent_id, ans_name,
        agent_fqdn, event_type, raw_event, created_at_ms, schema_version, identity_id
 FROM tl_events;
 
+UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'tl_events')
+WHERE name = 'tl_events_v3' AND seq < (SELECT seq FROM sqlite_sequence WHERE name = 'tl_events');
 DROP TABLE tl_events;
 ALTER TABLE tl_events_v3 RENAME TO tl_events;
 

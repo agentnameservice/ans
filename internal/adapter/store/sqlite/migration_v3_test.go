@@ -196,3 +196,40 @@ func TestVersionlessReservationRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityIndexUpgradeCanResumeAfterInvalidPEM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ra.db")
+	old := openV021(t, path)
+	_, err := old.Exec(`
+		INSERT INTO agent_registrations (agent_id,owner_id,ans_name,agent_host,version,status,registration_timestamp_ms,created_at_ms,updated_at_ms)
+			VALUES('legacy','owner','ans://v1.0.0.agent.example.com','agent.example.com','1.0.0','ACTIVE',100,100,100);
+		INSERT INTO issued_certificates(id,agent_id,csr_id,certificate_type,certificate_pem,status,issue_timestamp_ms,expiration_timestamp_ms)
+			VALUES(73,'legacy','csr','IDENTITY','invalid PEM','VALID',100,200);`)
+	require.NoError(t, err)
+	require.NoError(t, old.Close())
+	_, err = Open(t.Context(), path)
+	require.ErrorContains(t, err, "identity certificate 73")
+	raw, err := sqlx.Connect("sqlite", path)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, raw.Get(&n, `SELECT count(*) FROM schema_migrations WHERE version LIKE '018%'`))
+	require.Zero(t, n)
+	require.NoError(t, raw.Get(&n, `SELECT count(*) FROM pragma_table_info('issued_certificates') WHERE name='public_key_hash'`))
+	require.Zero(t, n)
+	server := httptest.NewTLSServer(nil)
+	leaf := server.Certificate()
+	server.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
+	result, err := raw.Exec(`UPDATE issued_certificates SET certificate_pem=? WHERE id=73 AND certificate_pem='invalid PEM'`, string(certPEM))
+	require.NoError(t, err)
+	rows, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), rows)
+	require.NoError(t, raw.Close())
+	db, err := Open(t.Context(), path)
+	require.NoError(t, err)
+	var fingerprint string
+	require.NoError(t, db.db.Get(&fingerprint, "SELECT fingerprint FROM issued_certificates WHERE id=73"))
+	require.Equal(t, anscrypto.CertificateFingerprint(leaf), fingerprint)
+	require.NoError(t, db.Close())
+}
