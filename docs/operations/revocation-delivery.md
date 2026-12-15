@@ -29,7 +29,9 @@ request already in flight may reach the TL after cancellation, so TL terminal
 state remains the final safety boundary. If it arrives first, revocation follows;
 if revocation arrives first, the modification is rejected.
 
-Revocation bypasses earlier pending events and never automatically dead-letters.
+A parked change holds later modifications for that registration until delivery
+resumes. Other registrations continue normally. Revocation bypasses pending
+and parked changes and never automatically dead-letters.
 Malformed modifications are parked immediately; other modifications are parked
 after five consecutive permanent rejections. Transient errors reset that count.
 ERROR logs identify parked rows; backlog WARN logs report pending/dead counts

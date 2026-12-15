@@ -56,6 +56,10 @@ ALTER TABLE outbox_events ADD COLUMN schema_version TEXT NOT NULL DEFAULT 'V2'
 UPDATE outbox_events SET schema_version = original_version WHERE original_version <> 'V2';
 ALTER TABLE outbox_events DROP COLUMN original_version;
 
+DROP INDEX idx_outbox_pending_agent_order;
+CREATE INDEX idx_outbox_pending_agent_order ON outbox_events(agent_id, id)
+    WHERE sent_at_ms IS NULL AND cancelled_at_ms IS NULL;
+
 ALTER TABLE activation_seals RENAME COLUMN schema_version TO original_version;
 ALTER TABLE activation_seals ADD COLUMN schema_version TEXT NOT NULL DEFAULT 'V2'
     CHECK (schema_version IN ('V1', 'V2', 'V3'));
