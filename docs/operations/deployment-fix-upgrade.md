@@ -13,6 +13,9 @@ certificate reissue, DNS rewrite or log replay is required.
    need to accept text fingerprints and historical 32-byte digests.
    Treat `410` with `Cache-Control: no-store` as a current result.
    Replacement certificates can restore an expired registration.
+   Set `-url` on remote [`ans-verify`](../../README.md#verification-workflow)
+   calls. A DNS badge locates a registration within the configured log.
+   Without `-url` the verifier contacts the local demo log.
 2. Check the [owner-scoped ACME configuration](acme-owner-upgrade.md).
    Keep existing ACME accounts, issuer keys, trust bundles and KMS mappings.
    Inventory outstanding orders, prepared activations, pending and parked

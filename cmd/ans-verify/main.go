@@ -10,13 +10,11 @@
 // The agent can also be named by its FQDN, which is resolved through
 // the `_ans-badge.<fqdn>` TXT record the RA provisions:
 //
-//	ans-verify -fqdn agent.example.com
+//	ans-verify -url https://tl.example.com -fqdn agent.example.com
+//	ans-verify -url https://tl.example.com -ans-name ans://agent.example.com
 //
-// That step only locates the registration: it reads the agentId (and,
-// unless -url says otherwise, the log) out of the badge and then runs
-// exactly the checks below. It does not fall back to SVCB endpoint
-// discovery or to fetching an agent card, and there is no outcome for a
-// name that is reachable but not registered in ANS.
+// Both DNS modes use the configured log and bind the verified event
+// to the exact ID, host and version selected by the badge.
 //
 // With either invocation the tool:
 //
@@ -32,8 +30,8 @@
 //     SHA-256(0x00 || event_bytes)) to the stored root.
 //  5. Verifies the ES256 signature against one of the fetched
 //     verification keys.
-//  6. Fetches the badge (/v1/agents/{agentId}) and cross-checks
-//     that the badge's merkleProof matches the receipt's proof.
+//  6. Binds any returned status token to the receipt and displays
+//     the current badge and inclusion proof.
 //  7. For every metadata hash the leaf attests, fetches the
 //     descriptor at the URL the attested SVCB row carries (key65400)
 //     and compares its SHA-256 with the attested value. A mismatch
@@ -42,8 +40,7 @@
 //     Disable with -check-metadata=false.
 //
 // If -pubkey <path> is given, the tool loads that PEM public key
-// instead of fetching /root-keys. This is useful for
-// air-gapped verification against a receipt saved to disk.
+// instead of fetching /root-keys.
 package main
 
 import (
@@ -82,6 +79,7 @@ func main() {
 		baseURL         string
 		agentID         string
 		fqdn            string
+		ansName         domain.AnsName
 		dnsServer       string
 		dnsTimeout      time.Duration
 		pubKeyPEM       string
@@ -91,15 +89,20 @@ func main() {
 	)
 
 	flag.StringVar(&baseURL, "url", "http://localhost:18081",
-		"Base URL of the transparency log")
+		"Base URL of the trusted transparency log")
 	flag.StringVar(&agentID, "agent", "",
 		"Agent ID (UUID) to verify")
 	flag.StringVar(&fqdn, "fqdn", "",
 		"Agent FQDN to verify; resolves _ans-badge.<fqdn> for the agent ID (alternative to -agent)")
+	flag.Func("ans-name", "Exact ANS name to locate by DNS, e.g. ans://agent.example.com or ans://v1.0.0.agent.example.com", func(raw string) error {
+		var err error
+		ansName, err = domain.ParseAnsName(raw)
+		return err
+	})
 	flag.StringVar(&dnsServer, "dns", "",
-		"Resolver host:port for the -fqdn badge lookup (default: system resolver)")
+		"Resolver host:port for the badge lookup (default: system resolver)")
 	flag.DurationVar(&dnsTimeout, "dns-timeout", 5*time.Second,
-		"Timeout for the -fqdn badge lookup")
+		"Timeout for the badge lookup")
 	flag.StringVar(&pubKeyPEM, "pubkey", "",
 		"Path to a PEM public key file (optional; default fetches /root-keys)")
 	flag.BoolVar(&verbose, "v", false,
@@ -110,32 +113,32 @@ func main() {
 		"Per-request timeout for step 7 descriptor fetches")
 	flag.Parse()
 
-	if fqdn != "" && (agentID != "" || flag.NArg() > 0) {
-		fatalf("-fqdn and -agent name the agent two ways: pass one, not both")
+	if flag.NArg() == 1 && agentID == "" {
+		agentID = flag.Arg(0)
+	} else if flag.NArg() != 0 {
+		fatalf("expected a single agent ID")
 	}
-	if fqdn == "" && agentID == "" {
-		if flag.NArg() > 0 {
-			agentID = flag.Arg(0)
-		} else {
-			fmt.Fprintln(os.Stderr, "usage: ans-verify [flags] <agent-id> | -fqdn <fqdn>")
-			flag.PrintDefaults()
-			os.Exit(1)
-		}
-	}
-
-	urlExplicit := flagWasSet(flag.CommandLine, "url")
 	baseURL = strings.TrimRight(baseURL, "/")
-
 	fmt.Println("=== ANS SCITT Receipt Verifier ===")
+	if fqdn == "" && ansName.IsZero() && agentID == "" {
+		fmt.Fprintln(os.Stderr, "usage: ans-verify [flags] <agent-id> | -fqdn <fqdn> | -ans-name <name>")
+		flag.PrintDefaults()
+		os.Exit(1)
+	}
+	if !ansName.IsZero() {
+		if fqdn != "" {
+			fatalf("choose either -fqdn or -ans-name")
+		}
+		fqdn = ansName.FQDN()
+	}
+	locator := badge{AgentID: agentID}
 	if fqdn != "" {
-		agentID, baseURL = badgeStep(context.Background(), badgeStepInput{
-			FQDN:          fqdn,
-			Resolver:      dnsServer,
-			Timeout:       dnsTimeout,
-			ConfiguredURL: baseURL,
-			URLExplicit:   urlExplicit,
-			Out:           os.Stdout,
-		})
+		if agentID != "" {
+			fatalf("choose either an agent ID or a name")
+		}
+		q := badgeQuery{FQDN: fqdn, Exact: ansName, LogURL: baseURL}
+		locator = q.lookup(dnsServer, dnsTimeout)
+		agentID = locator.AgentID
 	}
 	fmt.Printf("TL Base URL: %s\n", baseURL)
 	fmt.Printf("Agent ID:    %s\n", agentID)
@@ -184,42 +187,37 @@ func main() {
 	// --- Step 4: Cryptographic verification ------------------------
 	fmt.Println("── Step 4: Cryptographic verification ──")
 	verifyReceiptStep(receiptBytes, keys, keysByHash)
-	// In -fqdn mode the signature alone does not answer the question
-	// that was asked: bind the verified registration back to the
-	// hostname the caller named before anything reports success.
-	if fqdn != "" {
-		signedPayload, err := receipt.ExtractPayload(receiptBytes)
-		if err != nil {
-			// Cannot read what was signed, so cannot say it belongs to
-			// the requested host. In -fqdn mode that is a failure, not
-			// a skipped check.
-			fatalf("extract the signed event to bind %s: %v", normalizeHost(fqdn), err)
-		}
-		if err := bindRequestedFQDN(fqdn, signedPayload); err != nil {
-			fatalf("%v", err)
-		}
-		fmt.Printf("  ✓ signed registration names the requested host (%s)\n",
-			normalizeHost(fqdn))
+	payload, err := receipt.ExtractPayload(receiptBytes)
+	if err != nil {
+		fatalf("extract signed event: %v", err)
 	}
-	fmt.Println()
+	signed, err := locator.bind(fqdn, payload)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	fmt.Printf("  ✓ signed registration matches %s (%s)\n\n", signed.AnsName, signed.AgentID)
 
-	// --- Step 5: Status token (COSE_Sign1 OCSP-style stapled token) --
 	fmt.Println("── Step 5: Status token ──")
-	statusBytes, statusCT, err := fetchBinary(context.Background(), baseURL+"/v1/agents/"+agentID+"/status-token")
-	switch err {
-	case nil:
-		fmt.Printf("  ✓ %d bytes (Content-Type: %s)\n", len(statusBytes), statusCT)
-		verifyStatusToken(statusBytes, keys, keysByHash)
-	default:
-		// A disabled or terminal-state endpoint is not a failure of
-		// the verify step — report and move on.
+	statusBytes, statusCT, err := fetchBinary(context.Background(), baseURL+badgeAgentsPath+agentID+"/status-token")
+	if err != nil {
+		// Historical receipts remain verifiable after token issuance ends.
 		fmt.Printf("  ⚠ %v\n", err)
+	} else {
+		fmt.Printf("  ✓ %d bytes (Content-Type: %s)\n", len(statusBytes), statusCT)
+		if err := verifyStatusToken(statusBytes, keys, keysByHash, signed); err != nil {
+			fatalf("status token: %v", err)
+		}
 	}
 	fmt.Println()
 
 	// --- Step 6: Cross-check against badge ---------------------------
 	fmt.Println("── Step 6: Cross-check against badge ──")
-	compareBadge(context.Background(), baseURL, agentID, receiptBytes)
+	if err := locator.compareBadge(context.Background(), baseURL, fqdn, receiptBytes); err != nil {
+		if fqdn != "" {
+			fatalf("%v", err)
+		}
+		fmt.Printf("  ⚠ %v\n", err)
+	}
 	fmt.Println()
 
 	// --- Step 7: Attested metadata hashes ---------------------------
@@ -229,18 +227,14 @@ func main() {
 	}
 }
 
-// verifyReceiptStep extracts the receipt-verify nested logic out of
-// main() so the linter doesn't flag the cyclomatic complexity.
-// Tries the kid-direct fast path first, then falls back to trying
-// each key.
+// Try the key identified by the receipt first, then the remaining trusted keys.
 func verifyReceiptStep(
 	receiptBytes []byte,
 	keys []*ecdsa.PublicKey,
 	keysByHash map[string]*ecdsa.PublicKey,
 ) {
 	if len(keys) == 0 {
-		fmt.Println("  ⚠ No keys available — skipping")
-		return
+		fatalf("no trusted verification keys")
 	}
 	if kidVerified(receiptBytes, keysByHash) {
 		return
@@ -278,59 +272,34 @@ func kidVerified(receiptBytes []byte, keysByHash map[string]*ecdsa.PublicKey) bo
 	return true
 }
 
-// verifyStatusToken verifies an ANS status token (COSE_Sign1) and
-// prints its decoded payload. Mirrors the receipt-verify step but
-// carries distinct fields (agent state, expiry, cert fingerprints).
-func verifyStatusToken(
-	tokenBytes []byte,
-	keys []*ecdsa.PublicKey,
-	keysByHash map[string]*ecdsa.PublicKey,
-) {
-	if len(tokenBytes) == 0 {
-		fmt.Println("  ⚠ empty token body")
-		return
-	}
-	// Fast path: look up the signing key by kid, same as receipts.
-	kidHex, _ := statusTokenKid(tokenBytes)
+// The receipt and token may use different keys from the same trusted log.
+// Both artifacts must identify the same registration, including its version.
+func verifyStatusToken(tokenBytes []byte, keys []*ecdsa.PublicKey, keysByHash map[string]*ecdsa.PublicKey, signed agentIdentity) error {
 	var payload *receipt.StatusTokenPayload
-	var lastErr error
-	if kidHex != "" && keysByHash != nil {
-		if k, ok := keysByHash[kidHex]; ok {
-			if p, err := receipt.VerifyStatusToken(tokenBytes, k); err == nil {
-				payload = p
-				fmt.Printf("  ✓ VERIFIED (kid %s matched key directly)\n", kidHex)
-			} else {
-				lastErr = err
-			}
-		}
+	if key := keysByHash[kidFromReceipt(tokenBytes)]; key != nil {
+		payload, _ = receipt.VerifyStatusToken(tokenBytes, key)
 	}
-	if payload == nil {
-		for i, k := range keys {
-			p, err := receipt.VerifyStatusToken(tokenBytes, k)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			payload = p
-			fmt.Printf("  ✓ VERIFIED (key %d/%d)\n", i+1, len(keys))
+	for _, key := range keys {
+		if payload != nil {
 			break
 		}
+		payload, _ = receipt.VerifyStatusToken(tokenBytes, key)
 	}
 	if payload == nil {
-		fmt.Printf("  ✗ FAILED: no key verified the status token (last err: %v)\n", lastErr)
-		return
+		return errors.New("no trusted key verified the signature")
 	}
-	now := time.Now().UTC().Unix()
+	if payload.AgentID != signed.AgentID || signed.AnsName == "" || !strings.EqualFold(payload.ANSName, signed.AnsName) {
+		return fmt.Errorf("registration %s (%s) differs from receipt %s (%s)", payload.ANSName, payload.AgentID, signed.AnsName, signed.AgentID)
+	}
+	if now := time.Now().Unix(); now < payload.IAT || now >= payload.EXP {
+		return errors.New("token is outside its validity interval")
+	}
+	fmt.Println("  ✓ VERIFIED (same registration as receipt)")
 	fmt.Printf("    agentId:   %s\n", payload.AgentID)
 	fmt.Printf("    status:    %s\n", payload.Status)
 	fmt.Printf("    ansName:   %s\n", payload.ANSName)
 	fmt.Printf("    iat:       %s\n", time.Unix(payload.IAT, 0).UTC().Format(time.RFC3339))
-	fmt.Printf("    exp:       %s", time.Unix(payload.EXP, 0).UTC().Format(time.RFC3339))
-	if payload.EXP < now {
-		fmt.Printf(" (EXPIRED %s ago)\n", time.Duration(now-payload.EXP)*time.Second)
-	} else {
-		fmt.Printf(" (valid for another %s)\n", time.Duration(payload.EXP-now)*time.Second)
-	}
+	fmt.Printf("    exp:       %s\n", time.Unix(payload.EXP, 0).UTC().Format(time.RFC3339))
 	if len(payload.ValidIdentityCerts) > 0 {
 		fmt.Printf("    identityCerts: %d\n", len(payload.ValidIdentityCerts))
 		for _, c := range payload.ValidIdentityCerts {
@@ -346,17 +315,7 @@ func verifyStatusToken(
 			fmt.Printf("      %s: %s\n", proto, hash)
 		}
 	}
-}
-
-// statusTokenKid extracts the kid hex from a status token's
-// protected header — same shape as the receipt's kid, so we reuse
-// receipt.ExtractKID.
-func statusTokenKid(tokenBytes []byte) (string, error) {
-	kid, err := receipt.ExtractKID(tokenBytes)
-	if err != nil || len(kid) != 4 {
-		return "", err
-	}
-	return hex.EncodeToString(kid), nil
+	return nil
 }
 
 // printReceiptSummary decodes the receipt and prints a human-friendly
@@ -412,31 +371,26 @@ func printEventSummary(payload []byte) {
 	}
 }
 
-// compareBadge fetches /v1/agents/{id} and cross-checks the
-// merkleProof fields against the receipt — mirrors the reference
-// verifier's badge cross-check. This catches the class of bugs where
-// the receipt and badge come from different trees (shouldn't happen
-// but worth asserting).
-func compareBadge(ctx context.Context, baseURL, agentID string, receiptBytes []byte) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/agents/"+agentID, nil)
+// The current badge can refer to an earlier eligible snapshot than
+// the latest sealed leaf. Both must identify the same registration.
+func (locator badge) compareBadge(ctx context.Context, baseURL, host string, receiptBytes []byte) error {
+	raw, _, err := fetchBinary(ctx, baseURL+badgeAgentsPath+locator.AgentID)
 	if err != nil {
-		fmt.Printf("  ⚠ build badge request: %v\n", err)
-		return
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Printf("  ⚠ fetch badge: %v\n", err)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Printf("  ⚠ badge returned HTTP %d\n", resp.StatusCode)
-		return
+		return fmt.Errorf("fetch badge: %w", err)
 	}
 	var badge map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&badge); err != nil {
-		fmt.Printf("  ⚠ parse badge JSON: %v\n", err)
-		return
+	if err := json.Unmarshal(raw, &badge); err != nil {
+		return fmt.Errorf("parse badge JSON: %w", err)
+	}
+	if host != "" {
+		if _, err := locator.bind(host, raw); err != nil {
+			return err
+		}
+		switch badge["status"] {
+		case "ACTIVE", "WARNING", "DEPRECATED":
+		default:
+			return fmt.Errorf("registration %s has no eligible badge (status %v)", locator.AgentID, badge["status"])
+		}
 	}
 	fmt.Printf("  ✓ badge status:    %v\n", badge["status"])
 	if proof, ok := badge["merkleProof"].(map[string]any); ok {
@@ -448,21 +402,15 @@ func compareBadge(ctx context.Context, baseURL, agentID string, receiptBytes []b
 			fmt.Printf("    rootHash (hex):  %s\n", hex.EncodeToString(raw))
 		}
 	}
-	// Prove the receipt and badge describe the same leaf by
-	// comparing the RFC 6962 leaf hash both claim.
 	payload, err := receipt.ExtractPayload(receiptBytes)
 	if err == nil {
 		receiptLeaf := receipt.ComputeLeafHash(payload)
 		fmt.Printf("  ✓ receipt leafHash: %s (derived from attached event bytes)\n",
 			hex.EncodeToString(receiptLeaf))
 	}
+	return nil
 }
 
-// signedEvent walks a decoded receipt envelope down to the producer
-// event object — `payload.producer.event` — the part of the receipt the
-// TL's signature actually covers. Shared by the readout and by the
-// requested-host binding so both read the same field from the same
-// place.
 func signedEvent(env map[string]any) (map[string]any, bool) {
 	p, ok := env["payload"].(map[string]any)
 	if !ok {
@@ -476,72 +424,11 @@ func signedEvent(env map[string]any) (map[string]any, bool) {
 	return evt, ok
 }
 
-// hostFromEventPayload returns the FQDN the signed event names,
-// preferring `agent.host` and falling back to the host segment of
-// `ansName` (parsed with the registry's own parser rather than a
-// hand-rolled split, so a versioned name is never mis-sliced). The
-// second result is false when the event names no host at all.
-func hostFromEventPayload(payload []byte) (string, bool) {
-	var env map[string]any
-	if err := json.Unmarshal(payload, &env); err != nil {
-		return "", false
-	}
-	evt, ok := signedEvent(env)
-	if !ok {
-		return "", false
-	}
-	if agent, ok := evt["agent"].(map[string]any); ok {
-		if host, ok := agent["host"].(string); ok && strings.TrimSpace(host) != "" {
-			return host, true
-		}
-	}
-	if raw, ok := evt["ansName"].(string); ok {
-		if parsed, err := domain.ParseAnsName(raw); err == nil {
-			return parsed.FQDN(), true
-		}
-	}
-	return "", false
-}
-
 // normalizeHost puts a hostname in the one form host comparisons are
 // made in: no trailing root dot, lowercased. DNS names are
 // case-insensitive, and the requested name may or may not be rooted.
 func normalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-}
-
-// bindRequestedFQDN asserts that the registration just verified is the
-// registration for the hostname the caller asked about.
-//
-// Without this the signature checks prove only that SOME registration
-// was signed by the log — not that it is this host's. `_ans-badge` is
-// a TXT record under the queried name, and nothing stops a name that
-// holds no registration from publishing a badge pointing at another
-// host's agentId: the receipt and status token then verify perfectly,
-// name that other host throughout, and the tool would print VERIFIED
-// and exit 0 for a hostname with no registration of its own. An
-// unregistered name could borrow a valid proof without breaking a
-// single signature. Pinning -url and -pubkey does not help, because
-// the forged link is the badge, not the log.
-//
-// A mismatch is fatal, not a warning. The question this tool answers
-// in -fqdn mode is "is this host registered in ANS", and a receipt for
-// a different host is a no, not a qualified yes.
-// Returns the error rather than exiting so the rejection is testable;
-// main turns a non-nil result into the fatal exit.
-func bindRequestedFQDN(requested string, payload []byte) error {
-	want := normalizeHost(requested)
-	host, ok := hostFromEventPayload(payload)
-	if !ok {
-		return fmt.Errorf("signed event names no host (neither agent.host nor a parsable "+
-			"ansName), so the registration cannot be bound to the requested %s", want)
-	}
-	if got := normalizeHost(host); got != want {
-		return fmt.Errorf("requested host %s but the signed registration names %s — "+
-			"the badge at %s%s points at another host's registration",
-			want, got, badgeOwnerPrefix, want)
-	}
-	return nil
 }
 
 // kidFromReceipt best-effort extracts the 4-byte key ID from the
@@ -555,9 +442,7 @@ func kidFromReceipt(receiptBytes []byte) string {
 	return hex.EncodeToString(kid)
 }
 
-// loadPublicKeyFromFile reads and parses a single PEM-encoded
-// ECDSA public key. Used for air-gapped verification when the CLI
-// shouldn't hit the network.
+// loadPublicKeyFromFile pins a PEM key independently of the log.
 func loadPublicKeyFromFile(path string) (*ecdsa.PublicKey, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -625,7 +510,15 @@ func fetchRootKeys(baseURL string) ([]*ecdsa.PublicKey, map[string]*ecdsa.Public
 // returns raw bytes + the response Content-Type. 4xx / 5xx statuses
 // become errors so the CLI's message quality stays decent.
 func fetchBinary(ctx context.Context, url string) ([]byte, string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || !strings.EqualFold(req.URL.Host, via[0].URL.Host) || req.URL.Scheme != via[0].URL.Scheme {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", err
@@ -635,9 +528,12 @@ func fetchBinary(ctx context.Context, url string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(b) > maxResponseBytes {
+		return nil, "", errors.New("TL response exceeds size limit")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))

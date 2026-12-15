@@ -207,38 +207,31 @@ advertises exactly one line.
 
 ## Verification workflow
 
-Any third party can verify an agent's state cryptographically without
-trusting the TL operator beyond the advertised verifier keys:
+Pass the trusted TL base URL with `-url`. The default is
+`http://localhost:18081` for the local demo. Use `-pubkey` to pin the
+verification key instead of fetching `/root-keys`. Evidence requests
+stay on the configured origin.
 
 ```bash
-# Fetch receipt + keys + verify
 ans-verify -url https://tl.example.com -agent <agentId>
-
-# Or by name — resolves _ans-badge.<fqdn> for the agentId:
-ans-verify -fqdn agent.example.com
-
-# Or, air-gapped (receipt already on disk, key pinned in CI):
-ans-verify -pubkey ./trusted-tl.pub -agent <agentId> \
-  -url file://./receipt.cbor
+ans-verify -url https://tl.example.com -fqdn agent.example.com
+ans-verify -url https://tl.example.com -ans-name ans://agent.example.com
+ans-verify -url https://tl.example.com -ans-name ans://v0.0.0.agent.example.com
 ```
 
-`-fqdn` locates the registration and binds the result back to it. It
-resolves the `_ans-badge.<fqdn>` TXT record the RA provisions, reads the
-`agentId` out of its `url=`, runs the steps below unchanged, and then
-requires the signed registration to name the host that was asked about.
-A name with no resolvable badge exits nonzero: there is no fallback to
-SVCB endpoint discovery, no agent-card fetch, and no verdict for a name
-that is reachable but not registered in ANS. The badge also names a log,
-but it is published by the same operator as the agent, so an explicit
-`-url` wins and a badge that disagrees is reported; the badge's log is
-adopted only when `-url` was left at its default. Adopting it is a
-convenience, not a trust decision: the keys are fetched from the same log
-the badge names, so a pass proves the receipt is internally consistent
-with that log, not that the log is one you trust. Pass `-url` to select
-the log yourself, or `-pubkey` to pin the keys, when the verification
-authority has to be yours rather than the badge's. `-dns host:port` aims
-the lookup at a specific resolver, which is how the local `ans-dns` dev
-server is reached.
+`-fqdn` and `-ans-name` look up `_ans-badge` TXT records. The CLI
+reports any difference between the advertised and configured log. For a
+shared host, `-ans-name` selects the exact version, including an omitted
+version. A revoked locator left in DNS cannot supersede a replacement.
+Unresolved or ambiguous matches fail. Both the signed receipt and the
+current eligible badge must identify the selected host, version and
+registration ID. When the TL returns a status token, the CLI checks its
+signature, validity interval and agreement with the receipt's ID and
+full ANS name. Use `-dns host:port` to select a resolver.
+
+Use `-agent` to inspect a specific registration's signed history even
+when its current badge has expired or been revoked. Receipt verification
+alone does not establish current eligibility or authenticate a live peer.
 
 The verifier:
 
@@ -249,8 +242,8 @@ The verifier:
 5. Walks the Merkle path from `SHA-256(0x00 || payload)` to
    `rootHash`; rejects any mismatch.
 6. ES256-verifies the signature over Sig_structure.
-7. Cross-checks that the receipt's computed leaf hash matches the
-   badge's `merkleProof.leafHash` (same leaf in the same tree).
+7. Displays the receipt and badge leaf hashes. The latest sealed event
+   and the current eligible certificate snapshot can differ.
 8. For every metadata hash the leaf attests, fetches the descriptor at
    the URL the attested SVCB row carries (`key65400`) and compares its
    SHA-256 with the attested value. A mismatch fails verification; an

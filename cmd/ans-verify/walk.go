@@ -89,14 +89,7 @@ type agentIdentity struct {
 	EventType string
 }
 
-// extractAgentIdentity pulls the identity fields needed for provider
-// filtering out of a leaf's JCS-canonical envelope JSON. V1 and V2
-// envelopes share the `payload.producer.event.{ansName, eventType,
-// agent.host}` path, so a single decoder serves both lanes.
-//
-// Returns ok=false when the bytes don't parse as JSON or neither
-// ansName nor agent.host is populated (which lets the caller skip
-// non-event leaves without surfacing an error).
+// All agent envelope versions share the same registration identity fields.
 func extractAgentIdentity(envelope []byte) (agentIdentity, bool) {
 	var env struct {
 		Payload struct {
