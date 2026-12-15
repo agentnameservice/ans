@@ -334,7 +334,7 @@ func newRegFixture(t *testing.T) *regFixture {
 		t.Fatal(err)
 	}
 
-	discoveryReg, err := service.NewDefaultProfileRegistry("")
+	discoveryReg, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	if err != nil {
 		t.Fatal(err)
 	}

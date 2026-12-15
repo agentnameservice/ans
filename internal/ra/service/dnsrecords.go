@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"slices"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -103,6 +106,43 @@ func (s *RegistrationService) ComputeRequiredDNSRecords(reg *domain.AgentRegistr
 	}
 
 	return result
+}
+
+// A host can have multiple owners preparing DNS and multiple live versions.
+// Compare individual values across all of them, without exposing their details.
+func (s *RegistrationService) dnsRecordsToRemove(ctx context.Context, reg *domain.AgentRegistration) ([]domain.ExpectedDNSRecord, error) {
+	regs, err := s.agents.FindAllByAgentHost(ctx, reg.FQDN())
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{reg.AgentID}
+	var others []*domain.AgentRegistration
+	for _, r := range regs {
+		if r.AgentID != reg.AgentID && (r.Status.IsActivated() || r.Status == domain.StatusPendingDNS) {
+			ids = append(ids, r.AgentID)
+			others = append(others, r)
+		}
+	}
+	eps, err := s.endpoints.FindByAgentIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if eps[id] == nil {
+			return nil, domain.NewNotFoundError("ENDPOINTS_NOT_FOUND", "missing registration endpoints")
+		}
+	}
+	shared := make(map[string]bool)
+	for _, r := range others {
+		r.Endpoints = eps[r.AgentID].Endpoints
+		for _, value := range s.ComputeRequiredDNSRecords(r) {
+			shared[recordKey(value)] = true
+		}
+	}
+	reg.Endpoints = eps[reg.AgentID].Endpoints
+	return slices.DeleteFunc(s.ComputeRequiredDNSRecords(reg), func(r domain.ExpectedDNSRecord) bool {
+		return shared[recordKey(r)]
+	}), nil
 }
 
 // Compare individual values because several registrations can share an RRset.

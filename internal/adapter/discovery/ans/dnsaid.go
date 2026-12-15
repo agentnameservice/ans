@@ -74,10 +74,6 @@ import (
 //   - ipv4hint/ipv6hint: the RA knows endpoint URLs, not addresses;
 //     registry-sourced address hints go stale and are out of scope.
 type DNSAIDProfile struct {
-	// tlPublicBaseURL feeds the family `_ans-badge` url= via BadgeRecord
-	// (empty falls the badge back to the agent's own endpoint URL). Set
-	// once by NewDNSAIDProfile; profiles are immutable after wiring, so
-	// Records stays a pure function of reg.
 	tlPublicBaseURL string
 }
 
@@ -104,9 +100,7 @@ const (
 // "x-http", a distinct value — see protocolToDNSAIDValue.)
 const schemeHTTP = "http"
 
-// NewDNSAIDProfile builds an ANS_DNSAID profile whose family `_ans-badge`
-// record points at the transparency log at tlPublicBaseURL. Empty
-// tlPublicBaseURL falls the badge back to the agent's own endpoint URL.
+// NewDNSAIDProfile uses the configured log for badge records.
 func NewDNSAIDProfile(tlPublicBaseURL string) DNSAIDProfile {
 	return DNSAIDProfile{tlPublicBaseURL: tlPublicBaseURL}
 }

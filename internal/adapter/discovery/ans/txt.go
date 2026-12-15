@@ -17,16 +17,10 @@ import (
 // publish this record at the same name (CNAME at @ blocks HTTPS RR
 // per RFC 1034 §3.6.2); the spec does not block them on its absence.
 type TXTProfile struct {
-	// tlPublicBaseURL feeds the family `_ans-badge` url= via BadgeRecord
-	// (empty falls the badge back to the agent's own endpoint URL). Set
-	// once by NewTXTProfile; profiles are immutable after wiring, so Records
-	// stays a pure function of reg.
 	tlPublicBaseURL string
 }
 
-// NewTXTProfile builds an ANS_TXT profile whose family `_ans-badge` record
-// points at the transparency log at tlPublicBaseURL. Empty tlPublicBaseURL
-// falls the badge back to the agent's own endpoint URL.
+// NewTXTProfile uses the configured log for badge records.
 func NewTXTProfile(tlPublicBaseURL string) TXTProfile {
 	return TXTProfile{tlPublicBaseURL: tlPublicBaseURL}
 }

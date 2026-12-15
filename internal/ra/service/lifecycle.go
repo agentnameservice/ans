@@ -111,21 +111,8 @@ func (s *RegistrationService) GetByAgentID(ctx context.Context, agentID string) 
 	}, nil
 }
 
-// HostRegistrations returns the registrations on agentHost owned by
-// ownerID (any version, any status), each with its Endpoints populated,
-// for AI Catalog per-host document composition. Endpoints are bulk-loaded
-// in one roundtrip to avoid N+1.
-//
-// Scoping to ownerID is a security boundary, not a convenience. The
-// per-host document is meant to be host-complete (catalog §4) under the
-// ANS-1 §12.1 one-host-one-owner invariant — but this RA does not enforce
-// that invariant (registration uniqueness is keyed on the full versioned
-// ANS name, not the host), so two owners can hold different versions on
-// the same host. An owner-unscoped read would then disclose one owner's
-// registration metadata to another via this route. Filtering by owner
-// keeps the document host-complete for the requester (identical output in
-// the intended single-owner model) while never leaking a sibling owner's
-// agents.
+// HostRegistrations limits the owner's catalog to its own registrations.
+// Other owners can still have pending registrations for the same host.
 func (s *RegistrationService) HostRegistrations(ctx context.Context, ownerID, agentHost string) ([]*domain.AgentRegistration, error) {
 	all, err := s.agents.FindAllByAgentHost(ctx, agentHost)
 	if err != nil {
@@ -1068,11 +1055,12 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 	if err != nil {
 		return nil, err
 	}
-	if eps, err := s.endpoints.FindByAgentID(ctx, agentID); err == nil && eps != nil {
-		reg.Endpoints = eps.Endpoints
+	remove, err := s.dnsRecordsToRemove(ctx, reg)
+	if err != nil {
+		// Revocation is committed. Return no deletion advice on incomplete reads.
+		s.logger.Warn().Err(err).Str("agentId", agentID).Msg("could not establish which DNS values are shared")
 	}
-	s.hydrateServerCert(ctx, reg)
-	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg)}, nil
+	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: remove}, nil
 }
 
 func (s *RegistrationService) revokeRegistration(ctx context.Context, reg *domain.AgentRegistration, reason domain.RevocationReason, now time.Time) (*domain.AgentRegistration, error) {
@@ -1159,16 +1147,6 @@ func (s *RegistrationService) enqueueRevocation(ctx context.Context, reg *domain
 	inner.RevokedAt = inner.Timestamp
 	inner.RevocationReasonCode = string(reason)
 	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
-}
-
-// Revocation can still identify a certificate after expiry.
-func (s *RegistrationService) hydrateServerCert(ctx context.Context, reg *domain.AgentRegistration) {
-	if reg.ServerCert != nil {
-		return
-	}
-	if all, err := s.byoc.FindByAgentID(ctx, reg.AgentID); err == nil && len(all) > 0 {
-		reg.ServerCert = all[0]
-	}
 }
 
 // sweepRevokedAgentCerts flips any still-VALID identity certificate of

@@ -206,20 +206,8 @@ type EventSigner struct {
 	RaID       string
 }
 
-// NewRegistrationService constructs a RegistrationService. Dependencies
-// are injected per SOLID; tests substitute fakes.
-//
-// discoveryRegistry is required at construction and the constructor
-// panics on nil — a missing registry would silently emit zero
-// `dnsRecordsProvisioned[]` and accept any DNS state at verify-dns
-// (trust-root corruption masquerading as graceful degradation), so
-// fail-loud at construction is the only correct policy. Construction
-// runs at process start, never on a request path, so the no-panics-in-
-// request-paths rule (CLAUDE.md) is upheld. Production builds wire the
-// bundled ANS-family registry in cmd/ans-ra/main.go via
-// registry.New(ans.TXTProfile{}, ans.DNSAIDProfile{}); tests build the same
-// registry through service.NewDefaultProfileRegistry. There is no
-// optional builder.
+// NewRegistrationService requires a discovery registry so verification cannot
+// accidentally succeed against an empty set of records.
 func NewRegistrationService(
 	agents RegistrationStore,
 	endpoints port.EndpointStore,

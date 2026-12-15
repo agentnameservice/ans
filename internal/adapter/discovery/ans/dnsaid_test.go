@@ -16,6 +16,7 @@ func mustReg(t *testing.T, host string, eps []domain.AgentEndpoint, cert *domain
 	ansName, err := domain.NewAnsName(v, host)
 	require.NoError(t, err)
 	return &domain.AgentRegistration{
+		AgentID:    "test-agent-id",
 		AnsName:    ansName,
 		Endpoints:  eps,
 		ServerCert: cert,
@@ -176,7 +177,7 @@ func TestDNSAIDProfile_Records(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := mustReg(t, "agent.example.com", tc.eps, nil)
-			records := DNSAIDProfile{}.Records(reg)
+			records := NewDNSAIDProfile("https://tl.example.org").Records(reg)
 
 			var svcbRows []domain.ExpectedDNSRecord
 			for _, r := range records {
@@ -231,7 +232,7 @@ func TestDNSAIDProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 		[]domain.AgentEndpoint{{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com"}},
 		&domain.ByocServerCertificate{Fingerprint: "deadbeef"})
 
-	records := DNSAIDProfile{}.Records(reg)
+	records := NewDNSAIDProfile("https://tl.example.org").Records(reg)
 
 	var sawBadge bool
 	for _, r := range records {

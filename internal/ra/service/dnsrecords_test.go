@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ import (
 // emission order in tests matches production.
 func newTestRegistry(t *testing.T) port.ProfileRegistry {
 	t.Helper()
-	r, err := service.NewDefaultProfileRegistry("")
+	r, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	require.NoError(t, err)
 	return r
 }
@@ -47,6 +48,7 @@ func mustReg(t *testing.T, host string, version string, eps []domain.AgentEndpoi
 	ansName, err := domain.NewAnsName(v, host)
 	require.NoError(t, err)
 	return &domain.AgentRegistration{
+		AgentID:           "test-agent-id",
 		AnsName:           ansName,
 		Endpoints:         eps,
 		ServerCert:        cert,
@@ -391,7 +393,7 @@ func TestComputeRequiredDNSRecords_UnknownStyleSkipped(t *testing.T) {
 
 // JCS preserves the order of records in the combined discovery profiles.
 func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
-	const wantSHA256Hex = "a6b0ca402ddd97fa33accd926a41a478b4e54ba151c286e505213053b76972c8"
+	const wantSHA256Hex = "6399fff0705b48f3b0d7be580bb25f2950b67adbd5359088e1269b1ce225a141"
 
 	svc := newComputeOnlyService(t)
 	reg := mustReg(t, "agent.example.com", "1.2.3",
@@ -433,6 +435,7 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	assert.Equal(t, "agent.example.com", records[4].Name)
 	assert.Equal(t, domain.DNSRecordSVCB, records[4].Type)
 	assert.Equal(t, "_ans-badge.agent.example.com", records[5].Name)
+	assert.Equal(t, "v=ans-badge1; version=v1.2.3; url=https://tl.example.org/v1/agents/test-agent-id", records[5].Value)
 
 	// The two SVCB rows carry the draft-02 keyNNNNN params at the
 	// service-composition layer: cap (key65400) + bap (key65402) + the
@@ -445,8 +448,7 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	assert.Contains(t, records[4].Value, "key65402=mcp")
 	assert.Contains(t, records[4].Value, "key65409=mcp.json")
 
-	// SHA-256 over JCS-canonical bytes — pins the exact wire bytes
-	// the V2 TL leaf will canonicalize.
+	// Pin both the values and their order in the DNS instructions.
 	jsonBytes, err := json.Marshal(records)
 	require.NoError(t, err)
 	canonical, err := anscrypto.Canonicalize(jsonBytes)
@@ -454,14 +456,17 @@ func TestComputeRequiredDNSRecords_UnionCanonicalBytesRegression(t *testing.T) {
 	sum := sha256.Sum256(canonical)
 	gotHex := hex.EncodeToString(sum[:])
 	assert.Equal(t, wantSHA256Hex, gotHex,
-		"V2 union canonical-bytes SHA-256 drifted; investigate before changing the constant")
+		"combined DNS profile bytes changed")
 }
 
 // TestNewDefaultProfileRegistry pins the default-wiring contract:
 // returns a registry containing both ANS-family styles in TXT-then-SVCB
 // insertion order. The order is the V2 canonical-bytes input.
 func TestNewDefaultProfileRegistry(t *testing.T) {
-	r, err := service.NewDefaultProfileRegistry("")
+	_, err := service.NewDefaultProfileRegistry("")
+	require.Error(t, err)
+
+	r, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	require.NoError(t, err)
 
 	got := r.IDs()
@@ -554,4 +559,46 @@ func TestComputeRequiredDNSRecords_RegistryGetMissDoesNotPanic(t *testing.T) {
 	// since the walker has nothing to emit. No panic.
 	records := svc.ComputeRequiredDNSRecords(reg)
 	assert.Empty(t, records)
+}
+
+func TestRevokeProtectsSharedDNSValues(t *testing.T) {
+	for _, status := range []domain.RegistrationStatus{domain.StatusPendingDNS, domain.StatusActive, domain.StatusDeprecated} {
+		t.Run(status.String(), func(t *testing.T) {
+			fx := newRegFixture(t)
+			ctx := t.Context()
+			fx.req.DiscoveryProfiles = []domain.DiscoveryProfile{domain.DiscoveryProfileANSDNSAID, domain.DiscoveryProfileANSTXT}
+			id := registerAndActivate(t, fx, fx.svc)
+			sibling := pendingVersionless(t, fx)
+			if status.IsActivated() {
+				_, err := fx.svc.VerifyDNS(ctx, sibling)
+				require.NoError(t, err)
+			}
+			if status == domain.StatusDeprecated {
+				reg, err := fx.agents.FindByAgentID(ctx, sibling)
+				require.NoError(t, err)
+				require.NoError(t, reg.Deprecate(id, time.Now()))
+				require.NoError(t, fx.agents.Save(ctx, reg))
+			}
+			in := service.RevokeInput{Reason: domain.RevocationSuperseded}
+			for range 2 {
+				res, err := fx.svc.Revoke(ctx, id, in)
+				require.NoError(t, err)
+				require.Len(t, res.DNSRecordsToRemove, 2)
+				for _, r := range res.DNSRecordsToRemove {
+					require.Equal(t, domain.DNSRecordTXT, r.Type)
+					require.Contains(t, r.Value, "version=v1.0.0;")
+					if r.Purpose == domain.PurposeBadge {
+						require.Contains(t, r.Value, "/v1/agents/"+id)
+					}
+				}
+			}
+			last, err := fx.svc.Revoke(ctx, sibling, in)
+			require.NoError(t, err)
+			require.Len(t, last.DNSRecordsToRemove, 4)
+			for _, r := range last.DNSRecordsToRemove {
+				require.NotEqual(t, domain.DNSRecordTLSA, r.Type)
+				require.NotContains(t, r.Value, "version=")
+			}
+		})
+	}
 }

@@ -81,7 +81,7 @@ func newIdentityHTTPFixture(t *testing.T) *identityHTTPFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	discoveryReg, err := service.NewDefaultProfileRegistry("")
+	discoveryReg, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	if err != nil {
 		t.Fatal(err)
 	}

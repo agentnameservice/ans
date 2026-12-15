@@ -1108,7 +1108,7 @@ func newHandlerFixture(t *testing.T) *handlerFixture {
 		t.Fatal(err)
 	}
 
-	discoveryReg, err := service.NewDefaultProfileRegistry("")
+	discoveryReg, err := service.NewDefaultProfileRegistry("https://tl.example.org")
 	if err != nil {
 		t.Fatal(err)
 	}

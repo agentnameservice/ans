@@ -17,10 +17,10 @@ func TestVersionlessTXT(t *testing.T) {
 	name, err := domain.NewVersionlessAnsName(reg.FQDN())
 	require.NoError(t, err)
 	reg.AnsName = name
-	records := TXTProfile{}.Records(reg)
+	records := NewTXTProfile("https://tl.example.org").Records(reg)
 	require.Len(t, records, 3)
 	assert.Equal(t, "v=ans1; p=a2a; mode=direct; url=https://agent.example.com/a2a", records[0].Value)
-	assert.Equal(t, "v=ans-badge1; url=https://agent.example.com/a2a", records[2].Value)
+	assert.Equal(t, "v=ans-badge1; url=https://tl.example.org/v1/agents/test-agent-id", records[2].Value)
 }
 
 func TestTXTProfile_ID(t *testing.T) {
@@ -80,7 +80,7 @@ func TestTXTProfile_Records(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := mustReg(t, "agent.example.com", tc.eps, nil)
-			records := TXTProfile{}.Records(reg)
+			records := NewTXTProfile("https://tl.example.org").Records(reg)
 
 			var txtRows int
 			var httpsRows int
@@ -124,7 +124,7 @@ func TestTXTProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 		[]domain.AgentEndpoint{{Protocol: domain.ProtocolA2A, AgentURL: "https://agent.example.com"}},
 		&domain.ByocServerCertificate{Fingerprint: "deadbeef"})
 
-	records := TXTProfile{}.Records(reg)
+	records := NewTXTProfile("https://tl.example.org").Records(reg)
 
 	var sawBadge bool
 	for _, r := range records {
@@ -142,11 +142,11 @@ func TestTXTProfile_RecordsIncludesFamilyTrustRecords(t *testing.T) {
 // cert means there's nothing meaningful to publish.
 func TestTXTProfile_NoEndpointsSkipsAllFamilyAndDiscoveryRecords(t *testing.T) {
 	reg := mustReg(t, "agent.example.com", nil, nil)
-	records := TXTProfile{}.Records(reg)
+	records := NewTXTProfile("https://tl.example.org").Records(reg)
 	require.Empty(t, records)
 }
 
 func TestTXTProfile_NoRecordsForCertificateAlone(t *testing.T) {
 	reg := mustReg(t, "agent.example.com", nil, &domain.ByocServerCertificate{Fingerprint: "abcd"})
-	require.Empty(t, TXTProfile{}.Records(reg))
+	require.Empty(t, NewTXTProfile("https://tl.example.org").Records(reg))
 }
