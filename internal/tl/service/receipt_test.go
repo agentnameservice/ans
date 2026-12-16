@@ -130,6 +130,10 @@ type receiptTestbed struct {
 	producerKM  *testKM
 	tlKM        port.KeyManager // exposed via testKMHandle for ad-hoc tests that need to spin up extra services
 	inner       event.Event
+	// receiptStore and receiptGen let tests build extra ReceiptServices
+	// (e.g. with reuse options) over the same log and cache.
+	receiptStore *sqlitetl.ReceiptStore
+	receiptGen   receiptpkg.Generator
 }
 
 // testKMHandle exposes the testbed's TL KeyManager so sibling tests
@@ -255,16 +259,18 @@ func newReceiptTestbed(t *testing.T, opts ...receiptTestbedOpt) *receiptTestbed 
 	svc := service.NewReceiptService(logSvc, receiptStore, gen)
 
 	return &receiptTestbed{
-		db:          db,
-		log:         lg,
-		producerSig: producerSig,
-		svc:         svc,
-		logSvc:      logSvc,
-		receiptPub:  receiptPub,
-		raID:        "ra-test-1",
-		producerID:  "prod-1",
-		producerKM:  prodKM,
-		tlKM:        tlKM,
+		db:           db,
+		log:          lg,
+		producerSig:  producerSig,
+		svc:          svc,
+		logSvc:       logSvc,
+		receiptPub:   receiptPub,
+		raID:         "ra-test-1",
+		producerID:   "prod-1",
+		producerKM:   prodKM,
+		tlKM:         tlKM,
+		receiptStore: receiptStore,
+		receiptGen:   gen,
 		inner: event.Event{
 			AnsID:     "10000000-0000-4000-8000-000000000010",
 			AnsName:   "ans://v1.0.0.rcpt.example.com",

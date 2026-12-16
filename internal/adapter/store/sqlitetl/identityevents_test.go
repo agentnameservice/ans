@@ -312,3 +312,29 @@ func TestReceiptStore_FindByLeafIndex(t *testing.T) {
 		t.Fatalf("expected cache miss, got %+v", miss)
 	}
 }
+
+func TestReceiptStore_FindLatestByLeafIndex(t *testing.T) {
+	db := newDB(t)
+	receipts := NewReceiptStore(db)
+	ctx := context.Background()
+
+	got, err := receipts.FindLatestByLeafIndex(ctx, 7)
+	if err != nil || got != nil {
+		t.Fatalf("empty store: got %v, %v; want nil, nil", got, err)
+	}
+	for _, size := range []uint64{10, 30, 20} {
+		if err := receipts.Store(ctx, 7, "id-A", size, []byte{byte(size)}); err != nil {
+			t.Fatalf("store receipt at size %d: %v", size, err)
+		}
+	}
+	if err := receipts.Store(ctx, 8, "id-B", 99, []byte{0x63}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = receipts.FindLatestByLeafIndex(ctx, 7)
+	if err != nil || got == nil {
+		t.Fatalf("FindLatestByLeafIndex: %v, %v", got, err)
+	}
+	if got.TreeSize != 30 || got.ReceiptBlob[0] != 30 || got.LeafIndex != 7 || got.CreatedAtMs == 0 {
+		t.Errorf("want leaf 7's receipt at the largest tree size (30), got %+v", got)
+	}
+}

@@ -583,11 +583,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: Validation failed
+          description: |
+            Validation failed. If `code` is `INVALID_IDENTITY_CSR`, register a
+            new version with a conforming identity CSR. See `detail` for the reason.
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/Problem'
         '500':
           description: Internal server error
           content:
