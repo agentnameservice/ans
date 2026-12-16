@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"crypto/x509"
+	"net"
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
@@ -9,64 +11,50 @@ import (
 // ServerCertificateMatchesFQDN reports whether a TLS server certificate
 // with the given subject CN and DNS SANs is valid for fqdn under RFC 9525
 // DNS-ID matching (§6.3), the rule ANS-6 §5.1 applies to the certificate
-// an agent serves:
+// an agent serves.
 //
-//   - a DNS SAN equal to the FQDN (case-insensitive, ignoring one trailing
-//     dot) matches;
-//   - a DNS SAN "*.<rest>" matches when the wildcard is the entire
-//     left-most label and stands for exactly one label of the FQDN, so
-//     "*.example.com" matches "a.example.com" but not "example.com" or
-//     "a.b.example.com";
-//   - partial-label wildcards ("f*.example.com"), wildcards outside the
-//     left-most label, and wildcards whose <rest> is a single label or a
-//     public suffix ("*.com", "*.co.uk", "*.pages.dev") never match.
+// DNS SAN matching is delegated to crypto/x509's VerifyHostname, so the
+// RA accepts exactly the names a Go TLS client would accept when it
+// connects to the agent: case-insensitive comparison, a wildcard only as
+// the entire left-most label standing for exactly one label, and no SAN
+// with a trailing dot. On top of that, a wildcard SAN never matches when
+// the name under it is a single label or a public suffix ("*.com",
+// "*.co.uk", "*.pages.dev").
 //
-// The subject CN is ignored whenever DNS SANs are present (RFC 9525 §6.3).
-// A certificate with no DNS SANs falls back to an exact, case-insensitive
-// CN match, never a wildcard match, for older certificates.
+// The subject CN is ignored whenever DNS SANs are present (RFC 9525 §6.3),
+// as VerifyHostname does. VerifyHostname never consults the CN, so a
+// certificate with no DNS SANs gets an explicit legacy fallback here: an
+// exact, case-insensitive CN match, never a wildcard match.
 //
 // This rule is for server certificates only. Identity certificates are
-// bound by their exact URI SAN, and ANS-2 forbids wildcards there.
+// bound by their exact URI and DNS SANs, and ANS-2 forbids wildcards there.
 func ServerCertificateMatchesFQDN(commonName string, dnsSANs []string, fqdn string) bool {
-	expected := normalizeDNSName(fqdn)
-	if expected == "" || strings.Contains(expected, "*") {
+	host := strings.TrimSuffix(fqdn, ".")
+	if host == "" || strings.Contains(host, "*") || net.ParseIP(host) != nil {
 		return false
 	}
 	if len(dnsSANs) == 0 {
-		return normalizeDNSName(commonName) == expected
+		return strings.EqualFold(commonName, host)
 	}
+	permitted := make([]string, 0, len(dnsSANs))
 	for _, san := range dnsSANs {
-		if dnsIDMatches(normalizeDNSName(san), expected) {
-			return true
+		if base, isWildcard := strings.CutPrefix(san, "*."); isWildcard && !wildcardBasePermitted(base) {
+			continue
 		}
+		permitted = append(permitted, san)
 	}
-	return false
+	cert := &x509.Certificate{DNSNames: permitted}
+	return cert.VerifyHostname(host) == nil
 }
 
-func normalizeDNSName(name string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
-}
-
-// dnsIDMatches applies RFC 9525 §6.3 to one normalized DNS SAN against a
-// normalized, wildcard-free FQDN.
-func dnsIDMatches(san, fqdn string) bool {
-	rest, isWildcard := strings.CutPrefix(san, "*.")
-	if !isWildcard {
-		return san == fqdn // fqdn never contains "*", so neither can a match
-	}
-	// The wildcard is the whole left-most label; it may not appear again,
-	// and it must sit under a registrable name, not a bare label or a
-	// public suffix (ICANN or private section of the PSL).
-	if strings.Contains(rest, "*") || !strings.Contains(rest, ".") {
+// wildcardBasePermitted reports whether a wildcard SAN "*.<base>" may
+// match at all: base must have at least two labels and must not itself
+// be a public suffix (ICANN or private section of the list).
+func wildcardBasePermitted(base string) bool {
+	base = strings.ToLower(base)
+	if !strings.Contains(base, ".") {
 		return false
 	}
-	if strings.HasPrefix(rest, ".") || strings.Contains(rest, "..") {
-		return false
-	}
-	if suffix, _ := publicsuffix.PublicSuffix(rest); suffix == rest {
-		return false
-	}
-	// The wildcard stands for exactly one non-empty label of fqdn.
-	label, fqdnRest, ok := strings.Cut(fqdn, ".")
-	return ok && label != "" && fqdnRest == rest
+	suffix, _ := publicsuffix.PublicSuffix(base)
+	return suffix != base
 }

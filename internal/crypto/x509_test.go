@@ -403,7 +403,9 @@ func TestMatchServerCertificateToFQDN(t *testing.T) {
 	}{
 		{"exact SAN", "", []string{"alt.example.com", "alt2.example.com"}, "alt2.example.com", true},
 		{"exact SAN case-insensitive", "", []string{"alt.example.com"}, "ALT.Example.com", true},
-		{"trailing root dot", "", []string{"alt.example.com."}, "alt.example.com.", true},
+		{"trailing dot on the fqdn", "", []string{"alt.example.com"}, "alt.example.com.", true},
+		{"SAN with a trailing dot", "", []string{"alt.example.com."}, "alt.example.com", false},
+		{"wildcard SAN with a trailing dot", "", []string{"*.example.com."}, "agent.example.com", false},
 		{"no matching SAN", "", []string{"alt.example.com"}, "nope.example.com", false},
 		{"wildcard matches one label", "", []string{"youko.dev", "*.youko.dev"}, "yan.youko.dev", true},
 		{"wildcard SAN case-insensitive", "", []string{"*.Youko.DEV"}, "yan.youko.dev", true},
@@ -413,6 +415,7 @@ func TestMatchServerCertificateToFQDN(t *testing.T) {
 		{"wildcard outside the left-most label", "", []string{"yan.*.dev"}, "yan.youko.dev", false},
 		{"second wildcard label", "", []string{"*.*.dev"}, "yan.youko.dev", false},
 		{"wildcard under a TLD", "", []string{"*.com"}, "example.com", false},
+		{"exact SAN still matches beside a rejected wildcard", "", []string{"*.com", "example.com"}, "example.com", true},
 		{"wildcard under a multi-label public suffix", "", []string{"*.co.uk"}, "example.co.uk", false},
 		{"wildcard under a private public suffix", "", []string{"*.pages.dev"}, "site.pages.dev", false},
 		{"wildcard with an empty label", "", []string{"*..youko.dev"}, "yan..youko.dev", false},
@@ -437,6 +440,39 @@ func TestMatchServerCertificateToFQDN(t *testing.T) {
 				t.Fatalf("want ErrFQDNMismatch, got %v", err)
 			}
 		})
+	}
+}
+
+// Outside the public-suffix guard and the no-SAN CN fallback, the RA must
+// accept exactly the DNS SANs a Go TLS client accepts for the agent's host.
+func TestMatchServerCertificateToFQDN_AgreesWithVerifyHostname(t *testing.T) {
+	t.Parallel()
+	nb, na := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	cases := []struct {
+		sans []string
+		fqdn string
+	}{
+		{[]string{"agent.example.com"}, "agent.example.com"},
+		{[]string{"agent.example.com"}, "Agent.Example.COM."},
+		{[]string{"agent.example.com."}, "agent.example.com"},
+		{[]string{"*.example.com"}, "agent.example.com"},
+		{[]string{"*.example.com."}, "agent.example.com"},
+		{[]string{"*.Example.com"}, "agent.example.com."},
+		{[]string{"*.example.com"}, "a.b.example.com"},
+		{[]string{"*.example.com"}, "example.com"},
+		{[]string{"f*.example.com"}, "foo.example.com"},
+		{[]string{"a.*.example.com"}, "a.b.example.com"},
+		{[]string{"*.*.example.com"}, "a.b.example.com"},
+		{[]string{"*"}, "agent"},
+		{[]string{"other.example.com", "*.example.com"}, "agent.example.com"},
+	}
+	for _, tc := range cases {
+		_, cert := issueSelfSigned(t, "", tc.sans, nb, na)
+		got := anscrypto.MatchServerCertificateToFQDN(cert, tc.fqdn) == nil
+		want := cert.VerifyHostname(tc.fqdn) == nil
+		if got != want {
+			t.Errorf("SANs %v, host %q: RA match = %v, VerifyHostname = %v", tc.sans, tc.fqdn, got, want)
+		}
 	}
 }
 
