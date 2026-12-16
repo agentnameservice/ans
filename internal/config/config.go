@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
@@ -589,8 +591,13 @@ func (c *TLConfig) Validate() error {
 	if err := validateStore(&c.Store); err != nil {
 		return err
 	}
-	if c.Merkle.Origin == "" {
+	// The origin is also the signer name in golang.org/x/mod/sumdb/note.
+	origin := c.Merkle.Origin
+	if origin == "" {
 		return errors.New("merkle.origin is required")
+	}
+	if !utf8.ValidString(origin) || strings.Contains(origin, "+") || strings.IndexFunc(origin, unicode.IsSpace) >= 0 {
+		return errors.New("merkle.origin must be valid UTF-8 without whitespace or '+'")
 	}
 	if c.Merkle.TileStorage.Type != "filesystem" {
 		return fmt.Errorf("merkle.tile-storage.type %q not supported", c.Merkle.TileStorage.Type)

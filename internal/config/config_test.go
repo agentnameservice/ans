@@ -532,6 +532,8 @@ func TestTLConfig_Validate_Errors(t *testing.T) {
 	}{
 		{"bad port", func(c *TLConfig) { c.Server.Port = -1 }, "server.port"},
 		{"missing merkle.origin", func(c *TLConfig) { c.Merkle.Origin = "" }, "merkle.origin"},
+		{"Unicode space in origin", func(c *TLConfig) { c.Merkle.Origin = "ans\u00a0test" }, "merkle.origin"},
+		{"invalid UTF-8 in origin", func(c *TLConfig) { c.Merkle.Origin = "ans\xfftest" }, "merkle.origin"},
 		{"bad tile-storage.type", func(c *TLConfig) { c.Merkle.TileStorage.Type = "s3" }, "tile-storage.type"},
 		{"missing tile-storage path", func(c *TLConfig) {
 			c.Merkle.TileStorage.Filesystem = nil

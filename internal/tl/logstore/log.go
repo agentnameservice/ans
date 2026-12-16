@@ -109,6 +109,11 @@ func Open(ctx context.Context, cfg Config, signer note.Signer, opts ...Option) (
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("logstore: open posix storage %q: %w", cfg.DataDir, err), releaseWriterLock(writerLock))
 	}
+	if o.registerKey != nil {
+		if err := o.registerKey(); err != nil {
+			return nil, errors.Join(err, releaseWriterLock(writerLock))
+		}
+	}
 
 	// BatchSize is validated above to be > 0 and is set from operator
 	// config; the int → uint conversion is bounded by Tessera's own

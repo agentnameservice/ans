@@ -2,12 +2,110 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/agentnameservice/ans/internal/adapter/keymanager"
+	"github.com/agentnameservice/ans/internal/adapter/store/sqlitetl"
 	"github.com/agentnameservice/ans/internal/config"
+	anscrypto "github.com/agentnameservice/ans/internal/crypto"
+	"github.com/agentnameservice/ans/internal/tl/service"
 )
+
+func TestRun_RootKeyPublication(t *testing.T) {
+	// LoadTL applies environment overrides, including paths to live storage.
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "ANS_TL_") {
+			t.Setenv(name, "")
+			require.NoError(t, os.Unsetenv(name))
+		}
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tl.db")
+	keyDir := filepath.Join(dir, "keys")
+	db, err := sqlitetl.Open(t.Context(), dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+	store := sqlitetl.NewRootKeyStore(db)
+	records := func() []sqlitetl.RootKeyRecord {
+		t.Helper()
+		rows, err := store.List(t.Context())
+		require.NoError(t, err)
+		return rows
+	}
+	configPath := func(origin, key string) string {
+		t.Helper()
+		path := filepath.Join(dir, key+".yaml")
+		cfg := fmt.Sprintf(`auth: {static: {api-key: test}}
+keys: {file: {path: %q}}
+store: {sqlite: {path: %q}}
+merkle:
+  origin: %q
+  tile-storage: {filesystem: {path: %q}}
+attestation: {keyId: %q}
+`, keyDir, dbPath, origin, filepath.Join(dir, "tiles"), key)
+		require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+		return path
+	}
+	unexpectedStart := func(context.Context, *http.Server) error {
+		t.Fatal("TL unexpectedly reached HTTP startup")
+		return nil
+	}
+	for _, origin := range []string{"ans+test", "ans test"} {
+		require.ErrorContains(t, run(configPath(origin, "a"), unexpectedStart), "merkle.origin")
+		require.Empty(t, records())
+	}
+
+	const origin = "ans-test"
+	km, err := keymanager.NewFileKeyManager(keyDir)
+	require.NoError(t, err)
+	line := func(key string) string {
+		t.Helper()
+		pub, err := km.GetPublicKey(t.Context(), key)
+		require.NoError(t, err)
+		signingKey, ok := pub.(*ecdsa.PublicKey)
+		require.True(t, ok)
+		value, err := anscrypto.PublicKeyToVerificationLine(origin, signingKey)
+		require.NoError(t, err)
+		return value + "\n"
+	}
+	get := func(srv *http.Server) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/root-keys", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec.Body.String()
+	}
+
+	a, b := configPath(origin, "a"), configPath(origin, "b")
+	err = run(a, func(_ context.Context, srv *http.Server) error {
+		before := records()
+		require.Len(t, before, 1)
+		require.Equal(t, line("a"), get(srv))
+		require.ErrorContains(t, run(b, unexpectedStart), "another writer owns")
+		require.Equal(t, before, records())
+		require.Equal(t, line("a"), get(srv))
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, run(configPath("other-log", "c"), unexpectedStart), service.ErrRootKeyRecord)
+	err = run(b, func(_ context.Context, srv *http.Server) error {
+		require.Equal(t, line("a")+line("b"), get(srv))
+		return nil
+	})
+	require.NoError(t, err)
+}
 
 // TestBuildAuth_PublicReadAnonymousPaths pins the TL's anonymous-path
 // wiring through the REAL provider construction (buildAuth), not a
