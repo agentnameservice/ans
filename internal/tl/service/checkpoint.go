@@ -21,15 +21,20 @@ import (
 // into origin/size/root + signature metadata) out of the handler layer
 // so HTTP concerns stay minimal.
 //
-// Optional verifier material (signingKey, publicKeyPEMBase64) is
-// used to populate the `valid` flag on every signature and the
-// `publicKeyPem` field on CheckpointView. When unset, `valid` stays
-// false — the handler still returns the checkpoint, but without a
-// verifier attestation.
+// Optional verification keys populate the `valid` flag on every
+// signature and the `publicKeyPem` field on CheckpointView. `valid`
+// stays false for a signature whose keyhash has no registered key, and
+// `publicKeyPem` is empty when the primary signature's keyhash has none.
+// The handler still returns the checkpoint, but without a verifier
+// attestation.
 type CheckpointService struct {
-	store               *sqlitetl.CheckpointStore
-	signingKey          *ecdsa.PublicKey // verifies both C2SP and JWS signature lines
-	primaryPublicKeyPEM string           // base64-encoded PEM of the signing key's SPKI
+	store *sqlitetl.CheckpointStore
+	// keys maps an 8-char hex keyhash to the key that verifies both the
+	// C2SP and JWS signature lines carrying that keyhash.
+	keys map[string]*ecdsa.PublicKey
+	// pems maps the same keyhashes to each key's base64-encoded PEM,
+	// returned as publicKeyPem.
+	pems map[string]string
 }
 
 // NewCheckpointService constructs a CheckpointService without
@@ -39,20 +44,60 @@ func NewCheckpointService(store *sqlitetl.CheckpointStore) *CheckpointService {
 	return &CheckpointService{store: store}
 }
 
-// WithVerifiers registers the single ECDSA P-256 key used to verify
-// both C2SP and JWS checkpoint signatures at read time, and records
-// the base64-encoded PEM surfaced on CheckpointView.PublicKeyPEM.
-//
-// Matches the reference TL's single-key topology: one ECDSA key
-// drives every outbound signature, so one public key verifies every
-// stored signature line.
-func (s *CheckpointService) WithVerifiers(
-	signingKey *ecdsa.PublicKey,
-	publicKeyPEMBase64 string,
-) *CheckpointService {
-	s.signingKey = signingKey
-	s.primaryPublicKeyPEM = publicKeyPEMBase64
+// WithVerifiers registers the current ECDSA P-256 signing key for
+// verifying C2SP and JWS checkpoint signatures at read time.
+// Checkpoints signed by earlier keys verify once those keys are added
+// with WithVerificationKeys.
+func (s *CheckpointService) WithVerifiers(signingKey *ecdsa.PublicKey) *CheckpointService {
+	if signingKey != nil {
+		if hash, err := anscrypto.SPKIKeyIDHex4(signingKey); err == nil {
+			s.addKey(hash, signingKey)
+		}
+	}
 	return s
+}
+
+// WithVerificationKeys adds keys, by 8-char hex keyhash, for verifying
+// checkpoint signatures. The TL passes every key it has published on
+// /root-keys, so checkpoints signed before a key change still verify.
+func (s *CheckpointService) WithVerificationKeys(keys map[string]*ecdsa.PublicKey) *CheckpointService {
+	for hash, key := range keys {
+		s.addKey(hash, key)
+	}
+	return s
+}
+
+func (s *CheckpointService) addKey(hash string, key *ecdsa.PublicKey) {
+	if s.keys == nil {
+		s.keys = make(map[string]*ecdsa.PublicKey)
+		s.pems = make(map[string]string)
+	}
+	s.keys[hash] = key
+	if p, err := anscrypto.PublicKeyPEM(key); err == nil {
+		s.pems[hash] = base64.StdEncoding.EncodeToString([]byte(p))
+	}
+}
+
+// primaryPEM returns the base64-encoded PEM for the keyhash of the first
+// C2SP signature under the checkpoint's origin, or "" when there is no
+// such signature or the keyhash is unknown.
+func (s *CheckpointService) primaryPEM(cv *CheckpointView) string {
+	for _, sig := range cv.Signatures {
+		if sig.SignatureType != lognote.SigTypeC2SP.String() || sig.SignerName != cv.OriginName {
+			continue
+		}
+		return s.pems[strings.TrimPrefix(sig.KeyHash, "0x")]
+	}
+	return ""
+}
+
+// keyFor returns the verification key for a signature blob's 4-byte
+// keyhash prefix, or nil when the keyhash is unknown.
+func (s *CheckpointService) keyFor(blob []byte) *ecdsa.PublicKey {
+	if len(blob) < 4 {
+		return nil
+	}
+	return s.keys[hex.EncodeToString(blob[:4])]
 }
 
 // CheckpointView is the service-layer projection of a stored
@@ -68,7 +113,7 @@ type CheckpointView struct {
 	CheckpointFormat string
 	CheckpointText   string // the note body minus signatures, for independent verification
 	CreatedAt        time.Time
-	PublicKeyPEM     string // base64-encoded PEM of the primary signer's SPKI
+	PublicKeyPEM     string // base64-encoded PEM of the key behind the primary signature
 	Signatures       []CheckpointSignatureView
 }
 
@@ -186,7 +231,6 @@ func (s *CheckpointService) viewFromRecord(rec *sqlitetl.CheckpointRecord) *Chec
 		OriginName:       rec.Origin,
 		CheckpointFormat: "c2sp-tlog/v1", // same value the reference emits
 		CreatedAt:        rec.CreatedAt(),
-		PublicKeyPEM:     s.primaryPublicKeyPEM,
 	}
 	// rootHash on the wire is base64; we stored hex. Re-encode.
 	if raw, err := hex.DecodeString(rec.TreeHashHex); err == nil {
@@ -194,6 +238,7 @@ func (s *CheckpointService) viewFromRecord(rec *sqlitetl.CheckpointRecord) *Chec
 	}
 	cv.CheckpointText, cv.Signatures = checkpointSignatureViews(rec.CheckpointRaw, rec.Origin)
 	s.enrichSignatures(cv.CheckpointText, cv.Signatures)
+	cv.PublicKeyPEM = s.primaryPEM(cv)
 	return cv
 }
 
@@ -262,20 +307,21 @@ func (s *CheckpointService) enrichSignatures(body string, sigs []CheckpointSigna
 }
 
 // enrichC2SPSignature verifies a raw C2SP ECDSA signature against the
-// configured signing key. The signature line's base64 body is
+// key registered for its keyhash. The signature line's base64 body is
 // `<keyhash:4><ecdsa-der-sig>` for current checkpoints; legacy local
 // dev checkpoints may still carry P1363 bytes. We hand the signature
 // bytes to lognote.VerifyC2SPECDSA which re-hashes the checkpoint body
 // and handles both encodings.
 func (s *CheckpointService) enrichC2SPSignature(body string, sv *CheckpointSignatureView) {
-	if s.signingKey == nil {
-		return
-	}
 	raw, err := base64.StdEncoding.DecodeString(sv.RawSignature)
-	if err != nil || len(raw) < 4 {
+	if err != nil {
 		return
 	}
-	sv.Valid = lognote.VerifyC2SPECDSA(s.signingKey, []byte(body), raw[4:])
+	key := s.keyFor(raw)
+	if key == nil {
+		return
+	}
+	sv.Valid = lognote.VerifyC2SPECDSA(key, []byte(body), raw[4:])
 }
 
 // enrichJWSSignature decodes the additional-signer's compact JWS —
@@ -319,12 +365,12 @@ func (s *CheckpointService) enrichJWSSignature(sv *CheckpointSignatureView) {
 		}
 	}
 
-	// Verify against the configured ECDSA public key. Standard JWS
+	// Verify against the key registered for the keyhash. Standard JWS
 	// (non-detached) signs the bytes `<b64url(header)>.<b64url(payload)>`
 	// — verify those exact bytes without re-canonicalizing the payload,
 	// because in standard JWS the embedded payload IS the signed bytes.
-	if s.signingKey != nil {
-		_, verr := anscrypto.VerifyStandardJWSWithPublicKey(s.signingKey, jwsCompact)
+	if key := s.keyFor(raw); key != nil {
+		_, verr := anscrypto.VerifyStandardJWSWithPublicKey(key, jwsCompact)
 		sv.Valid = verr == nil
 	}
 }

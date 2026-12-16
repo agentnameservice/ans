@@ -151,11 +151,14 @@ One ECDSA P-256 key drives **every** outbound TL signature:
 - SCITT COSE receipts.
 - Status tokens.
 
-`/root-keys` advertises exactly one verification line. Verifiers map
-the 4-byte `kid` in a receipt's protected header to that key in
-O(1). The single-key topology is intentional — multiple signing
-keys would force verifiers to maintain a key-rotation strategy that
-adds no security but doubles the implementation burden.
+`/root-keys` advertises that key's verification line plus the line
+of every key the TL signed with before: the line set is append-only
+(ANS-4 §5.1), recorded in `tl_root_keys` by `service.EnsureRootKeys`
+at startup. Verifiers map the 4-byte `kid` in a receipt's protected
+header to its key in O(1). Signing with one key at a time is
+intentional — several concurrently active signing keys would force
+verifiers to maintain a key-selection strategy that adds no security
+but doubles the implementation burden.
 
 ## Default adapters and extension points
 
