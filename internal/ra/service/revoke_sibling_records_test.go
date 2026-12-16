@@ -2,9 +2,11 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/agentnameservice/ans/internal/adapter/dns"
 	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
@@ -155,4 +157,143 @@ func mustAgent(t *testing.T, fx *regFixture, agentID string) *domain.AgentRegist
 		reg.ServerCert = certs[0]
 	}
 	return reg
+}
+
+// A sibling version that verified against the same SVCB row must keep it
+// off the removal list even when the revoked version's own expected row
+// carries extra SvcParams: v1.1.0 adds metadataUrl (key65400), v1.0.0
+// does not, and one published row with key65400 satisfies both, exactly
+// as the verifier's RFC 9460 §8 subset match decided at activation.
+func TestRevoke_DNSRecordsToRemoveKeepsSVCBRowASiblingStillMatches(t *testing.T) {
+	ctx := context.Background()
+	fx := newRegFixture(t)
+	certPEM, chainPEM := byocCert(t, fx, fx.req.AnsName.FQDN())
+	withCap := append([]domain.AgentEndpoint(nil), fx.req.Endpoints...)
+	withCap[0].MetadataURL = "https://" + fx.req.AnsName.FQDN() + "/.well-known/mcp/cap.json"
+
+	activateVersion(t, fx, "1.0.0", certPEM, chainPEM, nil)
+	v2 := activateVersion(t, fx, "1.1.0", certPEM, chainPEM, withCap)
+
+	own := recordsByType(fx.svc.ComputeRequiredDNSRecords(mustAgent(t, fx, v2)))[domain.DNSRecordSVCB]
+	if len(own) != 1 || !strings.Contains(own[0].Value, "key65400=") {
+		t.Fatalf("precondition: v1.1.0's SVCB row should carry key65400, got %+v", own)
+	}
+
+	res, err := fx.svc.Revoke(ctx, v2, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svcb := recordsByType(res.DNSRecordsToRemove)[domain.DNSRecordSVCB]; len(svcb) != 0 {
+		t.Errorf("v1.0.0 still verifies against v1.1.0's SVCB row (subset match) but it was listed for removal: %+v", svcb)
+	}
+
+	// The match is directional: the sibling's expected row is checked
+	// against the removal candidate. Revoking the version without
+	// metadataUrl lists its row, because that row lacks the key65400 the
+	// remaining version requires and so would not satisfy it.
+	t.Run("reverse", func(t *testing.T) {
+		fx := newRegFixture(t)
+		certPEM, chainPEM := byocCert(t, fx, fx.req.AnsName.FQDN())
+		v1 := activateVersion(t, fx, "1.0.0", certPEM, chainPEM, nil)
+		activateVersion(t, fx, "1.1.0", certPEM, chainPEM, withCap)
+
+		res, err := fx.svc.Revoke(ctx, v1, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svcb := recordsByType(res.DNSRecordsToRemove)[domain.DNSRecordSVCB]
+		if len(svcb) != 1 || strings.Contains(svcb[0].Value, "key65400=") {
+			t.Errorf("want v1.0.0's own SVCB row (without key65400) listed, got %+v", svcb)
+		}
+	})
+}
+
+// siblingFailingStores fails the endpoint or certificate read for one
+// agent, delegating everything else to the real stores.
+type siblingFailingEndpoints struct {
+	port.EndpointStore
+	failFor string
+}
+
+func (s siblingFailingEndpoints) FindByAgentID(ctx context.Context, agentID string) (*domain.AgentEndpoints, error) {
+	if agentID == s.failFor {
+		return nil, errors.New("endpoints: database is locked")
+	}
+	return s.EndpointStore.FindByAgentID(ctx, agentID)
+}
+
+type siblingFailingByoc struct {
+	port.ByocCertificateStore
+	failFor string
+}
+
+func (s siblingFailingByoc) FindByAgentID(ctx context.Context, agentID string) ([]*domain.ByocServerCertificate, error) {
+	if agentID == s.failFor {
+		return nil, errors.New("byoc: database is locked")
+	}
+	return s.ByocCertificateStore.FindByAgentID(ctx, agentID)
+}
+
+// If a sibling's endpoints or certificate cannot be read, the RA cannot
+// tell which records the sibling shares, so it must give no deletion
+// advice rather than advice computed from a partial sibling: a failed
+// endpoint read would otherwise list the shared SVCB and HTTPS rows, and
+// a failed certificate read the shared TLSA row. The revocation itself
+// stays committed, and re-POSTing revoke recomputes the list once the
+// reads succeed.
+func TestRevoke_DNSRecordsToRemoveWithheldWhenSiblingReadFails(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		wrap func(fx *regFixture, sibling string) (port.EndpointStore, port.ByocCertificateStore)
+	}{
+		{"endpoint read fails", func(fx *regFixture, sibling string) (port.EndpointStore, port.ByocCertificateStore) {
+			return siblingFailingEndpoints{EndpointStore: fx.endpoints, failFor: sibling}, fx.byoc
+		}},
+		{"certificate read fails", func(fx *regFixture, sibling string) (port.EndpointStore, port.ByocCertificateStore) {
+			return fx.endpoints, siblingFailingByoc{ByocCertificateStore: fx.byoc, failFor: sibling}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRegFixture(t)
+			certPEM, chainPEM := byocCert(t, fx, fx.req.AnsName.FQDN())
+			v1 := activateVersion(t, fx, "1.0.0", certPEM, chainPEM, nil)
+			v2 := activateVersion(t, fx, "1.1.0", certPEM, chainPEM, nil)
+
+			endpoints, byoc := tc.wrap(fx, v1)
+			svc := service.NewRegistrationService(
+				fx.agents, endpoints, fx.certs, byoc, fx.renewals,
+				fx.validator, fx.identityCA, fx.bus, fx.outboxStore, fx.uow,
+				fx.discoveryReg,
+			).WithSigner(fx.signer).WithServerCertificateIssuer(fx.serverCA).
+				WithDNSVerifier(dns.NewNoopVerifier()).WithAgentSealer(fx.sealer)
+
+			res, err := svc.Revoke(ctx, v2, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
+			if err != nil {
+				t.Fatalf("revocation must still succeed: %v", err)
+			}
+			if len(res.DNSRecordsToRemove) != 0 {
+				t.Errorf("sibling read failed, so no removal advice may be given; got %+v", res.DNSRecordsToRemove)
+			}
+			if got := mustAgent(t, fx, v2).Status; got != domain.StatusRevoked {
+				t.Fatalf("revocation must stay committed; status %s", got)
+			}
+
+			// Once the reads succeed, re-POSTing revoke recomputes the list:
+			// the shared rows stay off it, the revoked version's badge is on it.
+			res, err = fx.svc.Revoke(ctx, v2, service.RevokeInput{Reason: domain.RevocationCessationOfOperation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := recordsByType(res.DNSRecordsToRemove)
+			for _, typ := range []domain.DNSRecordType{domain.DNSRecordSVCB, domain.DNSRecordHTTPS, domain.DNSRecordTLSA} {
+				if len(got[typ]) != 0 {
+					t.Errorf("retry: shared %s rows must not be listed: %+v", typ, got[typ])
+				}
+			}
+			if len(res.DNSRecordsToRemove) == 0 {
+				t.Error("retry: the revoked version's own records must be listed")
+			}
+		})
+	}
 }

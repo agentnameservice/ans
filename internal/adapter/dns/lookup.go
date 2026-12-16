@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"strings"
 	"time"
 
@@ -291,7 +290,7 @@ func (v *LookupVerifier) verifyHTTPS(ctx context.Context, server string, rec dom
 	}
 	r.DNSSECVerified = resp.AuthenticatedData
 
-	expected, err := parseSVCBValue(rec.Value)
+	expected, err := domain.ParseSVCBValue(rec.Value)
 	if err != nil {
 		r.Error = fmt.Sprintf("expected HTTPS value: %v", err)
 		return r
@@ -305,13 +304,13 @@ func (v *LookupVerifier) verifyHTTPS(ctx context.Context, server string, rec dom
 		if r.Actual == "" {
 			r.Actual = gotStr
 		}
-		actual, err := parseSVCBValue(gotStr)
+		actual, err := domain.ParseSVCBValue(gotStr)
 		if err != nil {
 			// Skip records we can't parse — they'll surface as
 			// not-found if no other answer matches.
 			continue
 		}
-		if matchesSVCBSubset(expected, actual, rec.Name) {
+		if expected.SatisfiedBy(actual, rec.Name) {
 			r.Found = true
 			r.Actual = gotStr
 			return r
@@ -361,7 +360,7 @@ func (v *LookupVerifier) verifySVCB(ctx context.Context, server string, rec doma
 	}
 	r.DNSSECVerified = resp.AuthenticatedData
 
-	expected, err := parseSVCBValue(rec.Value)
+	expected, err := domain.ParseSVCBValue(rec.Value)
 	if err != nil {
 		r.Error = fmt.Sprintf("expected SVCB value: %v", err)
 		return r
@@ -375,169 +374,19 @@ func (v *LookupVerifier) verifySVCB(ctx context.Context, server string, rec doma
 		if r.Actual == "" {
 			r.Actual = gotStr
 		}
-		actual, err := parseSVCBValue(gotStr)
+		actual, err := domain.ParseSVCBValue(gotStr)
 		if err != nil {
 			// Skip records we can't parse — they'll surface as
 			// not-found if no other answer matches.
 			continue
 		}
-		if matchesSVCBSubset(expected, actual, rec.Name) {
+		if expected.SatisfiedBy(actual, rec.Name) {
 			r.Found = true
 			r.Actual = gotStr
 			return r
 		}
 	}
 	return r
-}
-
-// parsedSVCB is the structured form of an SVCB or HTTPS record's
-// presentation value: priority, target, and a SvcParam map. Used for
-// RFC 9460 §8-compliant subset matching in verifySVCB so that live
-// records carrying extra SvcParams from coexisting specs aren't
-// treated as mismatches.
-type parsedSVCB struct {
-	priority int
-	target   string
-	params   map[string]string
-}
-
-// parseSVCBValue parses the presentation form
-// "<priority> <target> [k=v] [k=v] ..." that formatHTTPSValue emits
-// (and that ComputeRequiredDNSRecords stores in
-// ExpectedDNSRecord.Value). Whitespace inside SvcParam values is not
-// supported because neither side emits it.
-func parseSVCBValue(s string) (parsedSVCB, error) {
-	fields := strings.Fields(s)
-	if len(fields) < 2 {
-		return parsedSVCB{}, fmt.Errorf("svcb: too few fields in %q", s)
-	}
-	priority, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return parsedSVCB{}, fmt.Errorf("svcb: priority %q: %w", fields[0], err)
-	}
-	out := parsedSVCB{
-		priority: priority,
-		target:   fields[1],
-		params:   make(map[string]string, len(fields)-2),
-	}
-	for _, f := range fields[2:] {
-		eq := strings.IndexByte(f, '=')
-		if eq < 0 {
-			// Valueless SvcParamKey (e.g. `no-default-alpn`); store
-			// with empty value so an expected entry can still match.
-			out.params[f] = ""
-			continue
-		}
-		out.params[f[:eq]] = f[eq+1:]
-	}
-	return out, nil
-}
-
-// matchesSVCBSubset reports whether `actual` carries all SvcParams
-// in `expected` (with equal values), tolerating any additional
-// SvcParams in `actual`. Priority must match exactly; targets are
-// compared as effective TargetNames (see effectiveSVCBTarget), so a
-// ServiceMode "." and the explicit owner FQDN — the same target per
-// RFC 9460 §2.5.2 — match regardless of which presentation form a
-// publishing tool emitted.
-//
-// This is the verifier-side embodiment of RFC 9460 §8 unknown-key
-// ignore semantics: the RA only verifies the SvcParams it committed
-// to write; SvcParams from other agentic specs sharing the same
-// SVCB row pass through unexamined.
-func matchesSVCBSubset(expected, actual parsedSVCB, owner string) bool {
-	if expected.priority != actual.priority {
-		return false
-	}
-	serviceMode := expected.priority != 0
-	if effectiveSVCBTarget(expected.target, owner, serviceMode) !=
-		effectiveSVCBTarget(actual.target, owner, serviceMode) {
-		return false
-	}
-	for k, want := range expected.params {
-		got, ok := actual.params[k]
-		if !ok || !svcParamMatches(k, want, got) {
-			return false
-		}
-	}
-	return true
-}
-
-// svcParamMatches reports whether a live SvcParam value satisfies the
-// expected one. Every key compares by equality except `alpn`, which
-// RFC 9460 §7.1.1 defines as a *list* of protocol ids rather than a
-// scalar: the expected ids must all be advertised, and the server may
-// advertise more. An edge that speaks HTTP/3 as well as HTTP/2 serves
-// `alpn=h3,h2`, which satisfies an expected `alpn=h2` — the binding
-// the RA committed to is there, alongside another. An alpn that does
-// not carry the expected protocol still fails, so a record swapped for
-// one advertising a different service is caught.
-func svcParamMatches(key, want, got string) bool {
-	if key != "alpn" {
-		return want == got
-	}
-	advertised := make(map[string]struct{})
-	for _, id := range splitAlpn(got) {
-		advertised[id] = struct{}{}
-	}
-	for _, id := range splitAlpn(want) {
-		if _, ok := advertised[id]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-// splitAlpn splits an alpn SvcParam's presentation value on its
-// separators, returning each id exactly as it was written.
-//
-// A comma inside a protocol id does not reach here as a comma. RFC 9460
-// §A.1 has the value escaped once for the alpn list and again for the
-// zone file, and miekg/dns emits that double form from SVCBAlpn.String()
-// — the id `f,oo` renders as `f\\\044oo`, with no comma byte in it. So
-// every comma in this string is a separator, and the escape handling
-// below only matters for an expected value someone wrote by hand in the
-// single-escaped `\,` form.
-//
-// Segments are returned verbatim rather than unescaped: both sides of the
-// comparison arrive as presentation text, and unescaping one convention
-// but not the other would make a served value differ from an identically
-// written expected one.
-func splitAlpn(s string) []string {
-	out := []string{}
-	start, i := 0, 0
-	for i < len(s) {
-		switch {
-		case s[i] == '\\' && i+1 < len(s):
-			// Skip the escape and the byte it escapes, so a comma that is
-			// part of an escape sequence is not read as a separator.
-			i += 2
-		case s[i] == ',':
-			out = append(out, s[start:i])
-			i++
-			start = i
-		default:
-			i++
-		}
-	}
-	return append(out, s[start:])
-}
-
-// effectiveSVCBTarget returns the canonical effective TargetName of
-// an SVCB record for comparison purposes. RFC 9460 §2.5.2: "For
-// ServiceMode SVCB RRs, if TargetName has the value '.', then the
-// owner name of this record MUST be used as the effective
-// TargetName." So at owner `agent.example.com`, a target of "." and
-// an explicit `agent.example.com.` designate the same target; which
-// form appears is a choice of the publishing tool, not an identity.
-// In AliasMode (priority 0) "." means "service not available" and is
-// left as-is. Canonicalization (lowercase, trailing dot) also makes
-// the comparison case- and FQDN-dot-insensitive, as DNS names are.
-func effectiveSVCBTarget(target, owner string, serviceMode bool) string {
-	if serviceMode && target == "." {
-		return dns.CanonicalName(owner)
-	}
-	return dns.CanonicalName(target)
 }
 
 // normalizeTLSA collapses whitespace and lowercases the hex so

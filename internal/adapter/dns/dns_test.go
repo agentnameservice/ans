@@ -384,42 +384,6 @@ func TestLookupVerifier_HTTPSBadExpectedValue(t *testing.T) {
 	}
 }
 
-// TestSVCParamMatches covers the per-key comparison rule directly,
-// including the escaped-comma alpn form that no live record in the
-// suite produces.
-func TestSVCParamMatches(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		key        string
-		want, got  string
-		shouldPass bool
-	}{
-		{"scalar_param_equal", "port", "443", "443", true},
-		{"scalar_param_differs", "port", "443", "8443", false},
-		{"alpn_single_in_list", "alpn", "h2", "h3,h2", true},
-		{"alpn_list_in_longer_list", "alpn", "h2,h3", "h3,h2,http/1.1", true},
-		{"alpn_absent_from_list", "alpn", "h2", "h3,http/1.1", false},
-		{"alpn_exact", "alpn", "h2", "h2", true},
-		// A protocol id may itself contain a comma. These two carry the
-		// single-escaped form a person might write by hand; the form that
-		// actually arrives from the wire is exercised in
-		// TestSplitAlpnAgainstEmittedForm below.
-		{"alpn_escaped_comma_is_one_id", "alpn", `f\,oo`, `h2,f\,oo`, true},
-		{"alpn_escaped_comma_not_two_ids", "alpn", "oo", `h2,f\,oo`, false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if got := svcParamMatches(tc.key, tc.want, tc.got); got != tc.shouldPass {
-				t.Errorf("svcParamMatches(%q, %q, %q) = %v, want %v",
-					tc.key, tc.want, tc.got, got, tc.shouldPass)
-			}
-		})
-	}
-}
-
 // TestSplitAlpnAgainstEmittedForm pins the split against the presentation
 // form the verifier is actually handed, rather than the one a person would
 // write. RFC 9460 §A.1 escapes an alpn value once for the list and again
@@ -438,28 +402,48 @@ func TestSplitAlpnAgainstEmittedForm(t *testing.T) {
 		t.Fatalf("miekg no longer emits the double-escaped form; got %q", served)
 	}
 
-	parsed, err := parseSVCBValue(served)
+	actual, err := domain.ParseSVCBValue(served)
 	if err != nil {
-		t.Fatalf("parseSVCBValue: %v", err)
+		t.Fatalf("ParseSVCBValue: %v", err)
 	}
-	ids := splitAlpn(parsed.params["alpn"])
-	if len(ids) != 2 {
-		t.Fatalf("comma-bearing id must stay one segment; got %q", ids)
-	}
-	if ids[0] != `f\\\044oo` {
-		t.Errorf("segment must be returned verbatim; got %q", ids[0])
+	satisfies := func(alpn string) bool {
+		expected := domain.SVCBValue{Priority: 1, Target: ".", Params: map[string]string{"alpn": alpn}}
+		return expected.SatisfiedBy(actual, "agent.example.com")
 	}
 
 	// The served value satisfies an expected one written the same way, and
 	// the escaped id is not readable as the separate ids it looks like.
-	if !svcParamMatches("alpn", `f\\\044oo`, parsed.params["alpn"]) {
+	if !satisfies(`f\\\044oo`) {
 		t.Error("an identically written expected id must match")
 	}
-	if svcParamMatches("alpn", "oo", parsed.params["alpn"]) {
+	if satisfies("oo") {
 		t.Error(`"oo" is part of one escaped id, not an id of its own`)
 	}
-	if !svcParamMatches("alpn", "h2", parsed.params["alpn"]) {
+	if !satisfies("h2") {
 		t.Error("h2 sits after the separator and must still match")
+	}
+}
+
+// TestSVCBTargetCanonicalizationMatchesMiekg pins that the domain-side
+// target comparison canonicalizes names exactly as miekg/dns
+// CanonicalName does, which is what this verifier used before the SVCB
+// comparison moved into the domain package.
+func TestSVCBTargetCanonicalizationMatchesMiekg(t *testing.T) {
+	t.Parallel()
+	names := []string{
+		"agent.example.com", "agent.example.com.", "AGENT.Example.COM",
+		"Agent.Example.Com.", "other.example.com", `agent.example.com\.`,
+		`agent.example.com\\.`, `agent.example.com\\`, "", ".",
+	}
+	for _, x := range names {
+		for _, y := range names {
+			want := miekg.CanonicalName(x) == miekg.CanonicalName(y)
+			e := domain.SVCBValue{Priority: 0, Target: x}
+			a := domain.SVCBValue{Priority: 0, Target: y}
+			if got := e.SatisfiedBy(a, "owner.example.com"); got != want {
+				t.Errorf("targets %q vs %q: SatisfiedBy=%v, miekg CanonicalName equal=%v", x, y, got, want)
+			}
+		}
 	}
 }
 
