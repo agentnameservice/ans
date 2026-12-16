@@ -511,7 +511,13 @@ func (s *RegistrationService) commitCertificateRenewal(
 	if err := r.MarkCompleted(now); err != nil {
 		return err
 	}
-	err := s.uow.Run(ctx, func(txCtx context.Context) error {
+	eventTime := s.clock()
+	payload, err := s.signCertificateRenewal(ctx, reg, evidence, nil, cert, schemaVersion, eventTime)
+	if err != nil {
+		s.logCertificateFailure(err, reg.AgentID, r.ID, schemaVersion, "could not prepare server certificate renewal event")
+		return err
+	}
+	err = s.uow.Run(ctx, func(txCtx context.Context) error {
 		current, err := s.agents.FindByAgentID(txCtx, reg.AgentID)
 		if err != nil {
 			return err
@@ -525,6 +531,9 @@ func (s *RegistrationService) commitCertificateRenewal(
 		}
 		if pending.ID != r.ID {
 			return domain.NewValidationError("RENEWAL_NOT_PENDING", "renewal was replaced during issuance")
+		}
+		if err := s.checkCertificateEventInputs(txCtx, current, evidence.inputs); err != nil {
+			return err
 		}
 		if err := s.byoc.Save(txCtx, reg.AgentID, cert); err != nil {
 			return err
@@ -541,7 +550,8 @@ func (s *RegistrationService) commitCertificateRenewal(
 		if err := s.renewals.Save(txCtx, r); err != nil {
 			return err
 		}
-		return s.enqueueCertificateRenewal(txCtx, reg, evidence, schemaVersion)
+		_, err = s.outbox.Enqueue(txCtx, string(event.TypeAgentRenewed), reg.AgentID, schemaVersion, payload, eventTime)
+		return err
 	})
 	if err != nil {
 		s.logCertificateFailure(err, reg.AgentID, r.ID, schemaVersion, "certificate renewal transaction failed")

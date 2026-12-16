@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -11,27 +12,86 @@ import (
 	eventv1 "github.com/agentnameservice/ans/internal/tl/event/v1"
 )
 
+type certificateSet struct {
+	identity []*domain.StoredCertificate
+	server   []*domain.ByocServerCertificate
+}
+
+func (s *RegistrationService) loadCertificates(ctx context.Context, agentID string) (certificateSet, error) {
+	identity, err := s.certs.FindIdentityCertificatesByAgent(ctx, agentID)
+	if err != nil {
+		return certificateSet{}, err
+	}
+	server, err := s.byoc.FindByAgentID(ctx, agentID)
+	return certificateSet{identity: identity, server: server}, err
+}
+
+// certificateEventInputs binds the signature and DNS evidence to the same
+// registration and certificate rows that the write transaction will update.
+type certificateEventInputs struct {
+	certs             certificateSet
+	name              domain.AnsName
+	status            domain.RegistrationStatus
+	displayName       string
+	verifiedChallenge domain.ChallengeType
+	profiles          []domain.DiscoveryProfile
+	endpoints         []domain.AgentEndpoint
+}
+
+func (s *RegistrationService) certificateEventInputs(ctx context.Context, reg *domain.AgentRegistration) (certificateEventInputs, error) {
+	inputs := certificateEventInputs{
+		name: reg.AnsName, status: reg.Status, displayName: reg.Details.DisplayName,
+		verifiedChallenge: reg.CertOrder.VerifiedChallenge, profiles: reg.DiscoveryProfiles,
+	}
+	eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID)
+	if err != nil {
+		return inputs, err
+	}
+	if eps != nil {
+		inputs.endpoints = eps.Endpoints
+	}
+	inputs.certs, err = s.loadCertificates(ctx, reg.AgentID)
+	return inputs, err
+}
+
+func (s *RegistrationService) checkCertificateEventInputs(ctx context.Context, current *domain.AgentRegistration, signed certificateEventInputs) error {
+	inputs, err := s.certificateEventInputs(ctx, current)
+	if err != nil {
+		return err
+	}
+	if reflect.DeepEqual(inputs, signed) {
+		return nil
+	}
+	if !reflect.DeepEqual(inputs.certs, signed.certs) {
+		return domain.NewConflictError("CERTIFICATES_CHANGED", "certificates changed during publication; retry the operation")
+	}
+	return domain.NewConflictError("AGENT_STATE_CONFLICT", "registration changed during publication; retry the operation")
+}
+
 // renewalEvidence is captured before the certificate transaction. A renewal
 // must not attest that a replacement TLSA record is already published merely
 // because a certificate was issued; only observed DNS enters its event.
 type renewalEvidence struct {
+	inputs  certificateEventInputs
 	records []domain.ExpectedDNSRecord
 	results []port.RecordVerification
 }
 
 func (s *RegistrationService) observeRenewalDNS(ctx context.Context, reg *domain.AgentRegistration) (*renewalEvidence, error) {
-	eps, err := s.endpoints.FindByAgentID(ctx, reg.AgentID)
+	inputs, err := s.certificateEventInputs(ctx, reg)
 	if err != nil {
 		return nil, err
 	}
-	if eps != nil {
-		reg.Endpoints = eps.Endpoints
+	reg.Endpoints = inputs.endpoints
+	reg.ServerCert = nil
+	now := s.clock()
+	for _, cert := range inputs.certs.server {
+		if cert.IsValid(now) {
+			reg.ServerCert = cert
+			break
+		}
 	}
-	reg.ServerCert, err = s.loadServerCert(ctx, reg.AgentID)
-	if err != nil {
-		return nil, err
-	}
-	evidence := &renewalEvidence{}
+	evidence := &renewalEvidence{inputs: inputs}
 	if s.dnsVerifier == nil {
 		return evidence, nil
 	}
@@ -73,37 +133,41 @@ func (s *RegistrationService) observeRenewalDNS(ctx context.Context, reg *domain
 	return evidence, nil
 }
 
-// enqueueCertificateRenewal runs inside the same transaction that stores the
-// new certificate. Reading both certificate families here includes concurrent
-// rotations committed before this transaction and preserves valid overlap.
-func (s *RegistrationService) enqueueCertificateRenewal(
+// Both certificate stores return newest first. Prepend the issued certificate
+// to build the same overlap snapshot that a successful commit will expose.
+func (s *RegistrationService) signCertificateRenewal(
 	ctx context.Context, reg *domain.AgentRegistration,
-	evidence *renewalEvidence, schemaVersion string,
-) error {
+	evidence *renewalEvidence, identity *domain.StoredCertificate, server *domain.ByocServerCertificate,
+	schemaVersion string, now time.Time,
+) ([]byte, error) {
 	if s.outbox == nil || s.signer == nil {
-		return domain.NewInternalError("RENEWAL_PUBLICATION_UNAVAILABLE",
+		return nil, domain.NewInternalError("RENEWAL_PUBLICATION_UNAVAILABLE",
 			"certificate renewal requires a signer and durable event outbox",
 			errors.New("renewal publication is not configured"))
 	}
-	// Issuance can finish out of order. Timestamp the committed snapshot,
-	// not the earlier CA request, so later snapshots cannot look stale.
-	now := s.clock()
+	certs := evidence.inputs.certs
+	if identity != nil {
+		certs.identity = append([]*domain.StoredCertificate{identity}, certs.identity...)
+	}
+	if server != nil {
+		certs.server = append([]*domain.ByocServerCertificate{server}, certs.server...)
+	}
 	if isV1Lane(schemaVersion) {
-		inner, err := s.buildAgentRegisteredV1Event(ctx, reg, evidence.records, now)
+		inner, err := s.buildAgentRegisteredV1Event(reg, certs, evidence.records, now)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		inner.EventType = eventv1.TypeAgentRenewed
 		inner.RenewalStatus = "SUCCESS"
-		return s.enqueueTLEventV1(ctx, string(inner.EventType), reg, inner, now)
+		return s.signAndMarshalPayloadV1(ctx, inner, now)
 	}
-	inner, err := s.buildAgentRegisteredEvent(ctx, reg, evidence.records, evidence.results, now)
+	inner, err := s.buildAgentRegisteredEvent(reg, certs, evidence.records, evidence.results, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	inner.EventType = event.TypeAgentRenewed
 	inner.RenewalStatus = "SUCCESS"
-	return s.enqueueTLEvent(ctx, string(inner.EventType), reg, inner, now)
+	return s.signAndMarshalPayload(ctx, inner, now)
 }
 
 // attestedIdentityCerts keeps every usable overlap certificate. If the family
@@ -126,14 +190,6 @@ func attestedIdentityCerts(certs []*domain.StoredCertificate, now time.Time) []*
 		return []*domain.StoredCertificate{lastExpired}
 	}
 	return valid
-}
-
-func (s *RegistrationService) attestedServerCerts(ctx context.Context, agentID string, now time.Time) ([]*domain.ByocServerCertificate, error) {
-	certs, err := s.byoc.FindByAgentID(ctx, agentID)
-	if err != nil {
-		return nil, err
-	}
-	return serverCertsForAttestation(certs, now), nil
 }
 
 // serverCertsForAttestation applies the same lapse-evidence rule as the identity

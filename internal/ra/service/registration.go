@@ -782,17 +782,22 @@ func errHostTaken(agentHost string) error {
 	)
 }
 
-// signCanonical produces the producer's detached JWS over the canonical
-// inner-event bytes. Returns "" when no signer is configured (tests only).
-func (s *RegistrationService) signCanonical(ctx context.Context, innerCanonical []byte, now time.Time) (string, error) {
-	if s.signer == nil {
-		return "", nil
+// signedOutboxPayload keeps the exact canonical event and detached signature
+// together so the outbox worker can replay them byte for byte.
+func (s *RegistrationService) signedOutboxPayload(ctx context.Context, canonical []byte, now time.Time) ([]byte, error) {
+	payload := OutboxPayload{InnerEventCanonical: json.RawMessage(canonical)}
+	if s.signer != nil {
+		signature, err := anscrypto.SignDetachedJWS(
+			ctx, s.signer.KeyManager, s.signer.KeyID,
+			anscrypto.JWSProtectedHeader{Typ: "JWT", Timestamp: now.Unix(), RAID: s.signer.RaID},
+			canonical,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("sign agent event: %w", err)
+		}
+		payload.ProducerSignature = signature
 	}
-	return anscrypto.SignDetachedJWS(
-		ctx, s.signer.KeyManager, s.signer.KeyID,
-		anscrypto.JWSProtectedHeader{Typ: "JWT", Timestamp: now.Unix(), RAID: s.signer.RaID},
-		innerCanonical,
-	)
+	return json.Marshal(payload)
 }
 
 // sealedActivation is what a successful inline activation seal leaves
@@ -842,13 +847,9 @@ func (s *RegistrationService) sealActivationEvent(
 		if err != nil {
 			return nil, err
 		}
-		signature, err := s.signCanonical(ctx, canonical, now)
+		candidate, err := s.signedOutboxPayload(ctx, canonical, now)
 		if err != nil {
-			return nil, fmt.Errorf("sign agent event: %w", err)
-		}
-		candidate, err := json.Marshal(OutboxPayload{InnerEventCanonical: json.RawMessage(canonical), ProducerSignature: signature})
-		if err != nil {
-			return nil, fmt.Errorf("marshal activation evidence: %w", err)
+			return nil, err
 		}
 		schemaVer, payload, err = s.outbox.PrepareActivationSeal(ctx, reg.AgentID, lane, candidate)
 		if err != nil {
@@ -918,8 +919,12 @@ func (s *RegistrationService) buildActivationLeaf(
 	expected []domain.ExpectedDNSRecord, perRecord []port.RecordVerification,
 	schemaVersion string, now time.Time,
 ) (string, []byte, error) {
+	certs, err := s.loadCertificates(ctx, reg.AgentID)
+	if err != nil {
+		return "", nil, err
+	}
 	if isV1Lane(schemaVersion) {
-		inner, err := s.buildAgentRegisteredV1Event(ctx, reg, expected, now)
+		inner, err := s.buildAgentRegisteredV1Event(reg, certs, expected, now)
 		if err != nil {
 			return "", nil, err
 		}
@@ -930,7 +935,7 @@ func (s *RegistrationService) buildActivationLeaf(
 		return eventv1.SchemaVersion, canonical, nil
 	}
 
-	inner, err := s.buildAgentRegisteredEvent(ctx, reg, expected, perRecord, now)
+	inner, err := s.buildAgentRegisteredEvent(reg, certs, expected, perRecord, now)
 	if err != nil {
 		return "", nil, err
 	}
@@ -968,59 +973,10 @@ func (s *RegistrationService) baseInnerEvent(reg *domain.AgentRegistration, et e
 	}
 }
 
-// signAndMarshalPayload JCS-canonicalizes the inner event, produces
-// the producer's detached JWS over the canonical bytes, and returns
-// the {innerEventCanonical, producerSignature} pair as the outbox
-// row's payload_json.
-//
-// Same invariant as buildOutboxPayload: bytes are computed once here
-// and must be replayed verbatim by the (future) outbox worker on
-// retries — the TL deduplicates on SHA-256(innerEventCanonical).
 func (s *RegistrationService) signAndMarshalPayload(ctx context.Context, inner *event.Event, now time.Time) ([]byte, error) {
 	innerCanonical, err := event.CanonicalizeEvent(inner)
 	if err != nil {
 		return nil, fmt.Errorf("canonicalize inner event: %w", err)
 	}
-	var producerSig string
-	if s.signer != nil {
-		producerSig, err = anscrypto.SignDetachedJWS(
-			ctx, s.signer.KeyManager, s.signer.KeyID,
-			anscrypto.JWSProtectedHeader{
-				Typ:       "JWT",
-				Timestamp: now.Unix(),
-				RAID:      s.signer.RaID,
-			},
-			innerCanonical,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("sign outbox event: %w", err)
-		}
-	}
-	return json.Marshal(OutboxPayload{
-		InnerEventCanonical: json.RawMessage(innerCanonical),
-		ProducerSignature:   producerSig,
-	})
-}
-
-// enqueueTLEvent is the single chokepoint for writing a signed event
-// to the outbox. Every lifecycle-transition method calls this; if
-// future work needs to add a new event type, it goes through the same
-// path so retry semantics stay invariant.
-func (s *RegistrationService) enqueueTLEvent(ctx context.Context, eventTypeTag string, reg *domain.AgentRegistration, inner *event.Event, now time.Time) error {
-	if s.outbox == nil {
-		return nil
-	}
-	payload, err := s.signAndMarshalPayload(ctx, inner, now)
-	if err != nil {
-		return err
-	}
-	// V2 callers route through this path; the schema_version column
-	// is stamped with `event.SchemaVersion` ("V2"). V1 callers route
-	// through `enqueueTLEventV1` in v1event.go, which stamps
-	// `eventv1.SchemaVersion` ("V1"). The outbox worker reads that
-	// column to pick which TL ingest URL each row POSTs to.
-	if _, err := s.outbox.Enqueue(ctx, eventTypeTag, reg.AgentID, event.SchemaVersion, payload, now); err != nil {
-		return err
-	}
-	return nil
+	return s.signedOutboxPayload(ctx, innerCanonical, now)
 }
