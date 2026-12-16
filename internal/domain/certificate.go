@@ -2,7 +2,6 @@ package domain
 
 import (
 	"fmt"
-	"slices"
 	"time"
 )
 
@@ -166,10 +165,8 @@ func (c ByocServerCertificate) GetFullChain() string {
 	return c.LeafCertificatePEM + "\n" + c.ChainCertificatesPEM
 }
 
-// MatchesFQDN returns true if the certificate CN or SANs include the expected FQDN.
+// MatchesFQDN reports whether the certificate is valid for fqdn under RFC
+// 9525 DNS-ID matching; see ServerCertificateMatchesFQDN.
 func (c ByocServerCertificate) MatchesFQDN(fqdn string) bool {
-	if c.SubjectCommonName == fqdn {
-		return true
-	}
-	return slices.Contains(c.SubjectAlternativeNames, fqdn)
+	return ServerCertificateMatchesFQDN(c.SubjectCommonName, c.SubjectAlternativeNames, fqdn)
 }

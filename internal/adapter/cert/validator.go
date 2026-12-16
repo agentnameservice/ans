@@ -69,7 +69,7 @@ func (v *X509Validator) ValidateServerCertificate(
 	if err := anscrypto.CheckCertificateValidity(leaf, time.Now()); err != nil {
 		return nil, err
 	}
-	if err := anscrypto.MatchCertificateToFQDN(leaf, expectedFQDN); err != nil {
+	if err := anscrypto.MatchServerCertificateToFQDN(leaf, expectedFQDN); err != nil {
 		return nil, err
 	}
 

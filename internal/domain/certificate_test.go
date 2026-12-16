@@ -93,6 +93,20 @@ func TestByocServerCertificate_MatchesFQDN(t *testing.T) {
 	assert.True(t, c.MatchesFQDN("agent.example.com"))
 	assert.True(t, c.MatchesFQDN("other.example.com"))
 	assert.False(t, c.MatchesFQDN("nope.example.com"))
+
+	wild := ByocServerCertificate{
+		SubjectCommonName:       "youko.dev",
+		SubjectAlternativeNames: []string{"youko.dev", "*.youko.dev"},
+	}
+	assert.True(t, wild.MatchesFQDN("yan.youko.dev"))
+	assert.False(t, wild.MatchesFQDN("a.b.youko.dev"))
+
+	// RFC 9525 §6.3: the CN is not consulted once DNS SANs are present.
+	cnOnly := ByocServerCertificate{
+		SubjectCommonName:       "agent.example.com",
+		SubjectAlternativeNames: []string{"other.example.com"},
+	}
+	assert.False(t, cnOnly.MatchesFQDN("agent.example.com"))
 }
 
 func TestNewServerCSR(t *testing.T) {
