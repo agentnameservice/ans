@@ -9,6 +9,15 @@ type Option func(*options)
 
 type options struct {
 	additionalSigners []note.Signer
+	registerKey       func() error
+}
+
+// WithKeyRegistration runs register under the writer lock before Tessera
+// can sign its first checkpoint. A registration error aborts Open.
+func WithKeyRegistration(register func() error) Option {
+	return func(o *options) {
+		o.registerKey = register
+	}
 }
 
 // WithAdditionalSigner registers an extra `note.Signer` Tessera will

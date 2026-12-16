@@ -2,6 +2,7 @@ package logstore_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,15 @@ import (
 	"github.com/agentnameservice/ans/internal/tl/event"
 	"github.com/agentnameservice/ans/internal/tl/logstore"
 )
+
+func TestOpen_RegistrationFailurePreventsInitialCheckpoint(t *testing.T) {
+	cfg := logstore.Config{DataDir: t.TempDir(), Origin: "ans-test"}
+	failed := errors.New("registration failed")
+	_, err := logstore.Open(t.Context(), cfg, realSigner(t),
+		logstore.WithKeyRegistration(func() error { return failed }))
+	require.ErrorIs(t, err, failed)
+	require.NoFileExists(t, filepath.Join(cfg.DataDir, "checkpoint"))
+}
 
 // TestLog_AppendAndCheckpoint exercises the full Tessera integration:
 // open a log, append one event, wait for a checkpoint to be signed,

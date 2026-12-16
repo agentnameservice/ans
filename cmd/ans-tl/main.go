@@ -11,7 +11,6 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"errors"
 	"flag"
 	"fmt"
@@ -55,13 +54,13 @@ func main() {
 		fmt.Printf("ans-tl %s (%s) built %s\n", version, commit, date)
 		return
 	}
-	if err := run(*cfgPath); err != nil {
+	if err := run(*cfgPath, serveHTTP); err != nil {
 		log.Error().Err(err).Msg("server exited with error")
 		os.Exit(1)
 	}
 }
 
-func run(cfgPath string) error {
+func run(cfgPath string, serve func(context.Context, *http.Server) error) error {
 	cfg, err := config.LoadTL(cfgPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -101,33 +100,6 @@ func run(cfgPath string) error {
 	if _, err := km.EnsureKey(ctx, signingKeyID, port.AlgorithmECDSAP256); err != nil {
 		return fmt.Errorf("ensure signing key: %w", err)
 	}
-	signingPub, err := km.GetPublicKey(ctx, signingKeyID)
-	if err != nil {
-		return fmt.Errorf("signing pubkey: %w", err)
-	}
-	signingPubECDSA, ok := signingPub.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("signing key is not ECDSA (type %T)", signingPub)
-	}
-	logger.Info().
-		Str("keyId", signingKeyID).
-		Str("fingerprint", keymanager.KeyFingerprint(signingPub)).
-		Msg("TL signing key ready")
-
-	// Record the signing key's /root-keys line before anything is
-	// signed with it. The latest checkpoint is read from SQLite or, when
-	// SQLite has no row, from the checkpoint file in tile storage. The TL
-	// does not start when any check in EnsureRootKeys fails.
-	cpStore := sqlitetl.NewCheckpointStore(db)
-	rootKeyStore := sqlitetl.NewRootKeyStore(db)
-	rootKeys, err := service.EnsureRootKeys(
-		ctx, rootKeyStore,
-		service.NewPublishedCheckpointReader(cpStore, cfg.Merkle.TileStorage.Filesystem.Path),
-		cfg.Merkle.Origin, signingPubECDSA, logger,
-	)
-	if err != nil {
-		return fmt.Errorf("root keys: %w", err)
-	}
 
 	// Primary C2SP checkpoint signer — produces the `— <origin> <base64>`
 	// line every checkpoint carries. Raw ECDSA signature over the note
@@ -136,6 +108,10 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("c2sp signer: %w", err)
 	}
+	logger.Info().
+		Str("keyId", signingKeyID).
+		Str("fingerprint", keymanager.KeyFingerprint(c2spSigner.PublicKey())).
+		Msg("TL signing key ready")
 
 	// JWS additional signer — same key, different envelope shape
 	// (standard compact JWS). Tessera appends a second signature line
@@ -147,15 +123,29 @@ func run(cfgPath string) error {
 	}
 	jwsCPSigner.WithClock(func() int64 { return time.Now().Unix() })
 
-	// Tessera-backed log over POSIX storage.
+	dataDir := cfg.Merkle.TileStorage.Filesystem.Path
+	cpStore := sqlitetl.NewCheckpointStore(db)
+	rootKeyStore := sqlitetl.NewRootKeyStore(db)
+	checkpointSvc := service.NewCheckpointService(cpStore)
+	registerKey := func() error {
+		keys, err := service.EnsureRootKeys(ctx, rootKeyStore,
+			service.NewPublishedCheckpointReader(cpStore, dataDir),
+			cfg.Merkle.Origin, c2spSigner.PublicKey(), logger)
+		if err != nil {
+			return fmt.Errorf("root keys: %w", err)
+		}
+		checkpointSvc.WithVerificationKeys(keys.Keys)
+		return nil
+	}
+
 	lg, err := logstore.Open(ctx, logstore.Config{
-		DataDir:            cfg.Merkle.TileStorage.Filesystem.Path,
+		DataDir:            dataDir,
 		Origin:             cfg.Merkle.Origin,
 		CheckpointInterval: cfg.Merkle.CheckpointInterval,
 		// Ingest serializes check/append/index. Flush each accepted leaf
 		// immediately instead of waiting for a batch that cannot fill.
 		BatchSize: 1,
-	}, c2spSigner, logstore.WithAdditionalSigner(jwsCPSigner))
+	}, c2spSigner, logstore.WithAdditionalSigner(jwsCPSigner), logstore.WithKeyRegistration(registerKey))
 	if err != nil {
 		return fmt.Errorf("open log: %w", err)
 	}
@@ -264,9 +254,6 @@ func run(cfgPath string) error {
 		_, _ = w.Write([]byte(`{"status":"ready"}`))
 	})
 
-	checkpointSvc := service.NewCheckpointService(cpStore).
-		WithVerifiers(signingPubECDSA).
-		WithVerificationKeys(rootKeys.Keys)
 	schemaSvc, err := service.NewSchemaService()
 	if err != nil {
 		return fmt.Errorf("schema service: %w", err)
@@ -295,7 +282,6 @@ func run(cfgPath string) error {
 	})
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
-	logger.Info().Str("addr", addr).Msg("listening")
 	// Hardened timeouts — see the matching block in cmd/ans-ra/main.go
 	// for the full rationale. WriteTimeout sits above the 30s chi
 	// middleware.Timeout wired on the router above so chi can write a
@@ -311,6 +297,11 @@ func run(cfgPath string) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	return serve(ctx, srv)
+}
+
+func serveHTTP(ctx context.Context, srv *http.Server) error {
+	log.Info().Str("addr", srv.Addr).Msg("listening")
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -321,7 +312,7 @@ func run(cfgPath string) error {
 
 	select {
 	case <-ctx.Done():
-		logger.Info().Msg("shutting down")
+		log.Info().Msg("shutting down")
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		return srv.Shutdown(shutdownCtx)
