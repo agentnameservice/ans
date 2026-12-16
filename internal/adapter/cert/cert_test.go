@@ -564,7 +564,7 @@ func TestIdentityCertificate_WildcardNeverBinds(t *testing.T) {
 	}
 
 	wildURI, _ := url.Parse("ans://v1.0.0.*.youko.dev")
-	wild := buildCSR(t, "", wildURI, nil)
+	wild := buildCSR(t, "", wildURI, []string{"yan.youko.dev"})
 	if err := v.ValidateIdentityCSR(context.Background(), wild, want.String()); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
 		t.Errorf("wildcard URI SAN identity CSR: want ErrFQDNMismatch, got %v", err)
 	}
@@ -574,19 +574,7 @@ func TestIdentityCertificate_WildcardNeverBinds(t *testing.T) {
 		t.Fatalf("new: %v", err)
 	}
 	mixed := buildCSR(t, "", want, []string{"*.youko.dev"})
-	issued, err := ca.IssueIdentityCertificate(context.Background(), mixed, want.String())
-	if err != nil {
-		t.Fatalf("issue: %v", err)
-	}
-	block, _ := pem.Decode([]byte(issued.CertPEM))
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatalf("parse issued: %v", err)
-	}
-	if len(cert.DNSNames) != 0 {
-		t.Errorf("identity cert must carry no DNS SANs, got %v", cert.DNSNames)
-	}
-	if err := anscrypto.MatchServerCertificateToFQDN(cert, "yan.youko.dev"); err == nil {
-		t.Error("identity cert must not satisfy server DNS-ID matching")
+	if _, err := ca.IssueIdentityCertificate(context.Background(), mixed, want.String()); !errors.Is(err, anscrypto.ErrFQDNMismatch) {
+		t.Errorf("identity CSR with wildcard DNS SAN: want ErrFQDNMismatch, got %v", err)
 	}
 }
