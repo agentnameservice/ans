@@ -2,7 +2,12 @@ package service_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"strings"
 	"testing"
@@ -175,6 +180,73 @@ func rebuildWithIssuer(fx *regFixture, issuer port.ServerCertificateIssuer, dnsV
 		svc = svc.WithHTTPChallengeVerifier(httpV)
 	}
 	return svc
+}
+
+func TestVerifyACME_PreUpgradeIdentityCSR_RejectsBeforeServerIssuance(t *testing.T) {
+	t.Parallel()
+	fx := newRegFixture(t)
+	ctx := context.Background()
+	issuer := &refOnlyIssuer{real: fx.serverCA}
+	svc := rebuildWithIssuer(fx, issuer, dns.NewNoopVerifier(), nil)
+
+	// Seed the pending URI-only CSR accepted before the profile upgrade.
+	req := fx.req
+	req.IdentityCSRPEM = ""
+	resp, err := svc.RegisterAgent(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentID := resp.Registration.AgentID
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		URIs: parseTestURI(t, req.AnsName.String()),
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+	csr := domain.NewIdentityCSR("pre-upgrade-csr", csrPEM, time.Now())
+	if err := fx.certs.SaveCSR(ctx, agentID, &csr); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		_, err := svc.VerifyACME(ctx, agentID, service.VerifyInput{})
+		mustErrCode(t, err, "INVALID_IDENTITY_CSR")
+		if !errors.Is(err, domain.ErrValidation) {
+			t.Fatalf("want validation error (HTTP 422), got %v", err)
+		}
+		if !strings.Contains(err.Error(), "register a new version with a conforming identity CSR") {
+			t.Fatalf("missing recovery instructions: %v", err)
+		}
+	}
+	if issuer.finalizeCalls != 0 {
+		t.Fatalf("server issuer called %d times for an invalid identity CSR", issuer.finalizeCalls)
+	}
+	stored, err := fx.agents.FindByAgentID(ctx, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.StatusPendingValidation || stored.CertOrder.State != domain.OrderStatePending {
+		t.Fatalf("registration changed: status=%s order=%s", stored.Status, stored.CertOrder.State)
+	}
+	pending, err := fx.certs.FindLatestPendingCSRByType(ctx, agentID, domain.CSRTypeIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending == nil || pending.CSRContent != csrPEM {
+		t.Fatal("pending identity CSR changed")
+	}
+	certs, err := fx.certs.FindIdentityCertificatesByAgent(ctx, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(certs) != 0 {
+		t.Fatal("identity certificate issued for a pre-upgrade CSR")
+	}
 }
 
 // TestVerifyACME_AsyncIssuer_PendingThenCompletes drives the full
