@@ -1412,7 +1412,7 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 		return &RevokeResult{
 			Registration:       reg,
 			RevokedAt:          now,
-			DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg),
+			DNSRecordsToRemove: s.dnsRecordsToRemove(ctx, reg),
 		}, nil
 	}
 
@@ -1526,7 +1526,7 @@ func (s *RegistrationService) Revoke(ctx context.Context, agentID string, in Rev
 
 	s.logger.Info().Str("agentId", reg.AgentID).Str("schemaVersion", in.SchemaVersion).
 		Msg("revocation and pending-work cancellation committed; TL publication queued")
-	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg)}, nil
+	return &RevokeResult{Registration: reg, RevokedAt: now, DNSRecordsToRemove: s.dnsRecordsToRemove(ctx, reg)}, nil
 }
 
 // buildAgentRevokedV2Event assembles the V2 AGENT_REVOKED inner
@@ -1626,7 +1626,7 @@ func (s *RegistrationService) cancelPending(
 	return &RevokeResult{
 		Registration:       reg,
 		RevokedAt:          now,
-		DNSRecordsToRemove: s.ComputeRequiredDNSRecords(reg),
+		DNSRecordsToRemove: s.dnsRecordsToRemove(ctx, reg),
 	}, nil
 }
 

@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/agentnameservice/ans/internal/domain"
@@ -328,4 +331,118 @@ func setToSlice(set map[domain.DiscoveryProfile]bool) []domain.DiscoveryProfile 
 		}
 	}
 	return out
+}
+
+// dnsRecordsToRemove returns the records the operator may delete once reg
+// stops serving: reg's required records minus every record that another
+// ACTIVE or DEPRECATED registration on the same agentHost still requires
+// (ANS-3 §3: records are removed only when the last active version on the
+// host goes). A record is still required when a sibling expects the same
+// owner name, type and value, or — for SVCB and HTTPS rows — when the
+// record would still satisfy a sibling's expected row under the same
+// RFC 9460 §8 subset match the DNS verifier applied at activation
+// (domain.SVCBValue.SatisfiedBy). So a row carrying extra SvcParams that a
+// sibling verified against is kept, while a row at the same owner name
+// with different SvcParams the sibling needs (for example a different
+// port) is still listed.
+//
+// If the sibling lookup, or a sibling's endpoint or certificate read,
+// fails the list is empty rather than computed from partial data:
+// telling an operator to delete a record a live version depends on is
+// worse than leaving a stale one behind. The revocation is unaffected,
+// and re-POSTing revoke recomputes the list.
+func (s *RegistrationService) dnsRecordsToRemove(ctx context.Context, reg *domain.AgentRegistration) []domain.ExpectedDNSRecord {
+	own := s.ComputeRequiredDNSRecords(reg)
+	if len(own) == 0 {
+		return own
+	}
+	siblings, err := s.agents.FindAllByAgentHost(ctx, reg.FQDN())
+	if err != nil {
+		s.logger.Error().Err(err).Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).
+			Msg("sibling lookup failed; returning no DNS records to remove")
+		return []domain.ExpectedDNSRecord{}
+	}
+	var needed []domain.ExpectedDNSRecord
+	for _, sib := range siblings {
+		if sib.AgentID == reg.AgentID ||
+			(sib.Status != domain.StatusActive && sib.Status != domain.StatusDeprecated) {
+			continue
+		}
+		if err := s.loadSiblingDNSInputs(ctx, sib); err != nil {
+			s.logger.Error().Err(err).Str("agentId", reg.AgentID).
+				Str("siblingId", sib.AgentID).Str("fqdn", reg.FQDN()).
+				Msg("could not determine which DNS records are shared; returning no DNS records to remove")
+			return []domain.ExpectedDNSRecord{}
+		}
+		needed = append(needed, s.ComputeRequiredDNSRecords(sib)...)
+	}
+	removable := make([]domain.ExpectedDNSRecord, 0, len(own))
+	for _, r := range own {
+		if !stillRequired(r, needed) {
+			removable = append(removable, r)
+		}
+	}
+	if kept := len(own) - len(removable); kept > 0 {
+		s.logger.Info().Str("agentId", reg.AgentID).Str("fqdn", reg.FQDN()).Int("kept", kept).
+			Msg("DNS records still required by another active version on the host omitted from removal list")
+	}
+	return removable
+}
+
+// loadSiblingDNSInputs fills in the endpoints and server certificate a
+// sibling's required DNS records are computed from, returning any read
+// error instead of dropping it: records computed without them would omit
+// the sibling's SVCB/HTTPS rows or its TLSA binding and so mark those
+// rows removable. An ACTIVE or DEPRECATED registration always has an
+// endpoint row, so a missing one is an error too; having no server
+// certificate on file is not.
+func (s *RegistrationService) loadSiblingDNSInputs(ctx context.Context, sib *domain.AgentRegistration) error {
+	if len(sib.Endpoints) == 0 {
+		eps, err := s.endpoints.FindByAgentID(ctx, sib.AgentID)
+		if err != nil {
+			return fmt.Errorf("load sibling endpoints: %w", err)
+		}
+		sib.Endpoints = eps.Endpoints
+	}
+	if sib.ServerCert == nil {
+		certs, err := s.byoc.FindByAgentID(ctx, sib.AgentID)
+		if err != nil {
+			return fmt.Errorf("load sibling server certificate: %w", err)
+		}
+		if len(certs) > 0 {
+			sib.ServerCert = certs[0]
+		}
+	}
+	return nil
+}
+
+// stillRequired reports whether a sibling still needs record r: an exact
+// owner/type/value match, or for SVCB and HTTPS an expected sibling row
+// at the same owner that r satisfies under the verifier's subset match.
+// A value that cannot be parsed is treated as still required, so an
+// unexpected format errs toward keeping the record.
+func stillRequired(r domain.ExpectedDNSRecord, needed []domain.ExpectedDNSRecord) bool {
+	key := recordKey(r)
+	for _, n := range needed {
+		if recordKey(n) == key {
+			return true
+		}
+	}
+	if r.Type != domain.DNSRecordSVCB && r.Type != domain.DNSRecordHTTPS {
+		return false
+	}
+	candidate, err := domain.ParseSVCBValue(r.Value)
+	if err != nil {
+		return true
+	}
+	for _, n := range needed {
+		if n.Name != r.Name || n.Type != r.Type {
+			continue
+		}
+		expected, err := domain.ParseSVCBValue(n.Value)
+		if err != nil || expected.SatisfiedBy(candidate, r.Name) {
+			return true
+		}
+	}
+	return false
 }
