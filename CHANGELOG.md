@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.2](https://github.com/agentnameservice/ans/compare/v0.2.1...v0.2.2) (2026-12-16)
+
+
+### Features
+
+* **ra:** add ens identity kind (ENSv2 owner proof) ([#175](https://github.com/agentnameservice/ans/issues/175)) ([e11c809](https://github.com/agentnameservice/ans/commit/e11c80949837be0ab923bbd54bcd5125bc45a2ab))
+
+
+### Bug Fixes
+
+* **cert:** bind identity certificates to agent DNS names ([#172](https://github.com/agentnameservice/ans/issues/172)) ([216496f](https://github.com/agentnameservice/ans/commit/216496f8df2acd532099a9e5ac5dcacc6636b5ae))
+* **tl:** keep every published /root-keys line across key changes ([#180](https://github.com/agentnameservice/ans/issues/180)) ([aba39f2](https://github.com/agentnameservice/ans/commit/aba39f259447e2b2d079f36106bbf082de674f12))
+* **tl:** reject checkpoint history sizes above int64 ([#184](https://github.com/agentnameservice/ans/issues/184)) ([a5c0199](https://github.com/agentnameservice/ans/commit/a5c0199fb044b30cb33a73d215138a6c99e0619f))
+
+
+### Performance Improvements
+
+* **tl:** sign receipts once per event and reuse status tokens until exp ([#179](https://github.com/agentnameservice/ans/issues/179)) ([b1dd62e](https://github.com/agentnameservice/ans/commit/b1dd62e8b471ac296a34ad72b32e0ae6f7022242))
+
 ## [0.2.1](https://github.com/agentnameservice/ans/compare/v0.2.0...v0.2.1) (2026-12-03)
 
 
