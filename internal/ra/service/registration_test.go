@@ -422,8 +422,13 @@ func testCSR(t *testing.T, uri string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	name, err := domain.ParseAnsName(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmpl := &x509.CertificateRequest{
-		Subject:            pkix.Name{CommonName: uri},
+		Subject:            pkix.Name{CommonName: name.AgentHost()},
+		DNSNames:           []string{name.AgentHost()},
 		URIs:               parseTestURI(t, uri),
 		SignatureAlgorithm: x509.ECDSAWithSHA256,
 	}

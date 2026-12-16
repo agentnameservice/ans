@@ -29,6 +29,10 @@ func TestGetCheckpointHistory_BadParams(t *testing.T) {
 		{"fromSize-non-integer", "fromSize=zzz"},
 		{"toSize-zero", "toSize=0"},
 		{"toSize-non-integer", "toSize=qq"},
+		// 2^63 and 2^64-1 parse as uint64 but cannot be bound as an
+		// SQLite INTEGER; they must be rejected here, not fail as a 500.
+		{"fromSize-above-int64", "fromSize=9223372036854775808"},
+		{"toSize-above-int64", "toSize=18446744073709551615"},
 		{"since-not-rfc3339", "since=yesterday"},
 		{"order-invalid", "order=SIDEWAYS"},
 	}
