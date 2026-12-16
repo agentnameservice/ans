@@ -433,15 +433,28 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string, in
 		return &VerifyACMEResult{Registration: reg, Now: now}, nil
 	}
 
-	// Hydrate endpoints so the identity CSR's signing subject matches
-	// what was registered (validator already checked at register
-	// time; re-check here would be duplicative).
+	// Hydrate registered endpoints.
 	eps, err := s.endpoints.FindByAgentID(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
 	if eps != nil {
 		reg.Endpoints = eps.Endpoints
+	}
+
+	// Revalidate stored CSRs before issuance: pre-upgrade registrations may not meet the current profile.
+	identityCSR, err := s.certs.FindLatestPendingCSRByType(ctx, agentID, domain.CSRTypeIdentity)
+	if err != nil {
+		s.logger.Error().Err(err).Str("agentId", agentID).Msg("failed to load pending identity CSR")
+		return nil, err
+	}
+	if identityCSR != nil {
+		if err := s.validator.ValidateIdentityCSR(ctx, identityCSR.CSRContent, reg.AnsName.String()); err != nil {
+			s.logger.Warn().Err(err).Str("agentId", agentID).Str("csrId", identityCSR.CSRID).
+				Msg("stored identity CSR does not meet the current certificate profile")
+			return nil, domain.NewValidationError("INVALID_IDENTITY_CSR",
+				"stored identity CSR does not meet the current certificate profile; register a new version with a conforming identity CSR")
+		}
 	}
 
 	// 1. Domain-control challenge gate.
@@ -508,10 +521,6 @@ func (s *RegistrationService) VerifyACME(ctx context.Context, agentID string, in
 	//    which case there is no identity certificate to issue and we
 	//    leave signedID/storedID nil so the tx below skips persisting
 	//    them. The agent still advances to PENDING_DNS / ACTIVE.
-	identityCSR, err := s.certs.FindLatestPendingCSRByType(ctx, agentID, domain.CSRTypeIdentity)
-	if err != nil {
-		return nil, err
-	}
 	var signedID *domain.AgentCSR
 	var storedID *domain.StoredCertificate
 	if identityCSR != nil {

@@ -74,7 +74,7 @@ func NewSelfCA(dataDir, org string, validityDays int, opts ...SelfCAOption) (*Se
 }
 
 // IssueIdentityCertificate signs the given CSR. The resulting certificate
-// has the provided ANS name as a URI SAN and is valid for identityTTL.
+// has the validated ANS name URI SAN and agent-host DNS SAN and is valid for identityTTL.
 func (c *SelfCA) IssueIdentityCertificate(
 	ctx context.Context,
 	csrPEM string,
@@ -108,6 +108,7 @@ func (c *SelfCA) IssueIdentityCertificate(
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:                  []*url.URL{uri},
+		DNSNames:              csr.DNSNames,
 		BasicConstraintsValid: true,
 		IsCA:                  false,
 		SignatureAlgorithm:    x509.ECDSAWithSHA256,
