@@ -173,8 +173,11 @@ zero-padded big-endian hex. Verifiers match this against the `kid`
 in the receipt's protected header for O(1) key lookup.
 
 The TL signs every outbound artifact (checkpoints, attestations,
-receipts, status tokens) with a single ECDSA P-256 key. `/root-keys`
-advertises exactly one line.
+receipts, status tokens) with one ECDSA P-256 key at a time.
+`/root-keys` lists that key's line and the line of every key the TL
+signed with before, oldest first, so artifacts signed with an earlier
+key still verify (ANS-4 §5.1). The TL records each key's line in its
+SQLite database the first time it starts with that key.
 
 ## Verification workflow
 
@@ -324,15 +327,23 @@ keys:
 - Changing the KMS key behind a key ID, by editing the map or by
   re-pointing an alias, takes effect on the next restart: the service
   resolves an alias to its key ARN at startup.
-- Do not change the TL signing key, and never re-point its alias.
-  `/root-keys` publishes only the key the TL loaded at startup, so
-  after a restart on a different key every receipt, checkpoint, and
-  event attestation signed with the old key stops verifying. AWS
-  manual rotation (a new key behind the same alias) is not supported
-  for the TL key. Switching an existing TL from a PEM key to a
-  different KMS key is also a rotation. After restart, `/root-keys`
-  publishes only the new public key, so a verifier fetching keys there
-  can no longer verify receipts signed with the old key.
+- Changing the TL signing key, by re-pointing its alias, by AWS
+  manual rotation (a new key behind the same alias), or by moving from
+  a PEM key to a KMS key, takes effect on the next restart. The TL
+  signs new artifacts with the new key and keeps the old key's line on
+  `/root-keys`, so receipts, checkpoints, and status tokens signed with
+  the old key still verify. The old key no longer signs and can be
+  disabled. A verifier that pins one key (`ans-verify -pubkey`) needs
+  the new key as well. `/root-keys` never drops a line, so it cannot
+  withdraw trust in a compromised key.
+- Upgrade the TL before changing its key. A TL whose latest checkpoint
+  was signed by a key it has no line for refuses to start. A TL that
+  changed its key on an earlier release and has since signed a
+  checkpoint with the new key starts without the old line, and
+  receipts signed with the old key stop verifying.
+- Back up the TL's SQLite database with its tile storage. The old
+  lines exist only there: a TL started on an empty database publishes
+  only its current key.
 - Rotate the RA key under a new key ID. The TL seeds `producerKeys`
   only for key IDs it does not already store, so a new public key under
   an existing ID is skipped and the TL rejects events signed with it.
@@ -378,8 +389,8 @@ revoke, list, detail, identity/server cert GET + POST, CSR status,
 renewal lifecycle with BYOC + CSR paths, renewal expiry sweep) • TL
 ingest, badge, audit, SCITT COSE receipts (tag 18, ES256), SCITT
 status tokens (1h TTL, terminal-state aware), root-keys (sumdb-note
-format), JSON + raw checkpoint, paginated checkpoint history, schema
-lookup, Merkle tiles • Producer-key admin CRUD
+format, kept across TL key changes), JSON + raw checkpoint, paginated
+checkpoint history, schema lookup, Merkle tiles • Producer-key admin CRUD
 (`/internal/v1/producer-keys`) • `ans-verify` CLI that fetches +
 verifies both receipts and status tokens • `ans-dns` dev DNS server
 with `install` / `clear` for verify-dns end-to-end testing.
