@@ -140,18 +140,22 @@ func parseHistoryInput(r *http.Request) (*service.HistoryInput, error) {
 		in.Offset = n
 	}
 	if v := q.Get("fromSize"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 64)
+		// bitSize 63: tree sizes are stored as SQLite INTEGER (int64), and
+		// database/sql rejects uint64 values with the high bit set.
+		n, err := strconv.ParseUint(v, 10, 63)
 		if err != nil || n < 1 {
 			return nil, domain.NewValidationError("INVALID_PARAMETERS",
-				"fromSize must be ≥ 1")
+				"fromSize must be between 1 and 9223372036854775807")
 		}
 		in.FromSize = &n
 	}
 	if v := q.Get("toSize"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 64)
+		// bitSize 63: tree sizes are stored as SQLite INTEGER (int64), and
+		// database/sql rejects uint64 values with the high bit set.
+		n, err := strconv.ParseUint(v, 10, 63)
 		if err != nil || n < 1 {
 			return nil, domain.NewValidationError("INVALID_PARAMETERS",
-				"toSize must be ≥ 1")
+				"toSize must be between 1 and 9223372036854775807")
 		}
 		in.ToSize = &n
 	}
