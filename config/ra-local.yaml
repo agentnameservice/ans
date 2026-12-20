@@ -13,6 +13,16 @@ ca:
     org: "ANS Local Dev CA"
     validity-days: 365
     data-dir: "./data/ra/ca"
+    # aws-kms: optional. When set, the identity CA's root key stays
+    # in AWS KMS and only root.crt is stored in data-dir; the private
+    # key never reaches the host. The key must already exist
+    # (ECC_NIST_P256, SIGN_VERIFY), referenced by its full key ARN —
+    # aliases are rejected, and the region must match the ARN's.
+    # Credentials come from the standard AWS credential chain.
+    # aws-kms:
+    #   region: "us-east-1"
+    #   key-arn: "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+    #   timeout: 10s
   # server: optional server certificate issuer. When omitted the RA
   # accepts only BYOC server certs (serverCertificatePEM). Two
   # adapter types implement the same order lifecycle:
