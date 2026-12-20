@@ -135,7 +135,7 @@ func run(cfgPath string) error {
 		Msg("RA signer ready — register the public key in the TL producer-key store")
 
 	// CA & validators.
-	identityCA, err := cert.NewSelfCA(cfg.CA.Self.DataDir, cfg.CA.Self.Org, cfg.CA.Self.ValidityDays)
+	identityCA, err := buildIdentityCA(ctx, cfg.CA.Self, logger)
 	if err != nil {
 		return fmt.Errorf("init identity ca: %w", err)
 	}
@@ -509,6 +509,30 @@ func run(cfgPath string) error {
 		}
 		return err
 	}
+}
+
+// buildIdentityCA builds the self-signed identity CA. When
+// ca.self.aws-kms is configured, the CA's root key stays in AWS KMS
+// and only root.crt is stored in the data dir.
+func buildIdentityCA(ctx context.Context, cfg *config.CASelf, logger zerolog.Logger) (*cert.SelfCA, error) {
+	var opts []cert.SelfCAOption
+	if cfg.AWSKMS != nil {
+		client, err := keymanager.NewAWSKMSClient(ctx, cfg.AWSKMS.Region)
+		if err != nil {
+			return nil, err
+		}
+		signerOpts := []keymanager.AWSKMSRootSignerOption{keymanager.WithAWSKMSRootSignerLogger(logger)}
+		if cfg.AWSKMS.Timeout > 0 {
+			signerOpts = append(signerOpts, keymanager.WithAWSKMSRootSignerTimeout(cfg.AWSKMS.Timeout))
+		}
+		signer, err := keymanager.NewAWSKMSRootSigner(ctx, client, cfg.AWSKMS.KeyARN, signerOpts...)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, cert.WithRootSigner(signer))
+		logger.Info().Str("kmsKeyArn", cfg.AWSKMS.KeyARN).Msg("identity CA root key held in AWS KMS")
+	}
+	return cert.NewSelfCA(cfg.DataDir, cfg.Org, cfg.ValidityDays, opts...)
 }
 
 // keyManager is the configured key manager, including the EnsureKey

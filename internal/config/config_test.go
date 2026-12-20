@@ -382,6 +382,26 @@ func TestRAConfig_Validate_ACMEServerIssuer(t *testing.T) {
 	}
 }
 
+// TestRAConfig_Validate_CASelfAWSKMS pins the valid arm of the
+// ca.self.aws-kms block: a full key ARN in the configured region
+// passes validation.
+func TestRAConfig_Validate_CASelfAWSKMS(t *testing.T) {
+	dir := t.TempDir()
+	c := defaultRAConfig()
+	c.Auth.Static = &AuthStatic{APIKey: "x"}
+	c.CA.Self.DataDir = dir
+	c.Keys.File.Path = dir
+	c.Store.SQLite.Path = filepath.Join(dir, "db")
+	c.CA.Self.AWSKMS = &CASelfAWSKMS{
+		Region:  "us-east-1",
+		KeyARN:  "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+		Timeout: 5 * time.Second,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid ca.self.aws-kms config rejected: %v", err)
+	}
+}
+
 // ----- RAConfig.Validate error branches -----
 
 func TestRAConfig_Validate_Errors(t *testing.T) {
@@ -442,6 +462,24 @@ func TestRAConfig_Validate_Errors(t *testing.T) {
 		{"aws-kms negative timeout", func(c *RAConfig) {
 			c.Keys = Keys{Type: "aws-kms", AWSKMS: &KeysAWSKMS{Keys: map[string]string{"ans-ra-signer": "alias/ra"}, Timeout: -time.Second}}
 		}, "keys.aws-kms.timeout must not be negative"},
+		{"ca.self aws-kms missing region", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{KeyARN: "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"}
+		}, "ca.self.aws-kms.region"},
+		{"ca.self aws-kms missing key-arn", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{Region: "us-east-1"}
+		}, "ca.self.aws-kms.key-arn"},
+		{"ca.self aws-kms alias arn", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{Region: "us-east-1", KeyARN: "arn:aws:kms:us-east-1:111122223333:alias/root"}
+		}, "aliases are not accepted"},
+		{"ca.self aws-kms bare alias", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{Region: "us-east-1", KeyARN: "alias/root"}
+		}, "ca.self.aws-kms.key-arn"},
+		{"ca.self aws-kms region mismatch", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{Region: "eu-west-1", KeyARN: "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"}
+		}, "not ca.self.aws-kms.region"},
+		{"ca.self aws-kms negative timeout", func(c *RAConfig) {
+			c.CA.Self.AWSKMS = &CASelfAWSKMS{Region: "us-east-1", KeyARN: "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", Timeout: -time.Second}
+		}, "ca.self.aws-kms.timeout must not be negative"},
 		{"unsupported store.type", func(c *RAConfig) { c.Store.Type = "postgres" }, "store.type"},
 		{"missing store.sqlite.path", func(c *RAConfig) { c.Store.SQLite.Path = "" }, "store.sqlite.path"},
 		{"missing tl-client.base-url", func(c *RAConfig) { c.TLClient.BaseURL = "" }, "tl-client.base-url"},
