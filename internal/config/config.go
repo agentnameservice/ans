@@ -88,6 +88,26 @@ type CASelf struct {
 	Org          string `koanf:"org"`
 	ValidityDays int    `koanf:"validity-days"`
 	DataDir      string `koanf:"data-dir"`
+
+	// AWSKMS, when set, keeps the CA's root key in AWS KMS instead of
+	// a root.key file in DataDir; only root.crt is stored there. When
+	// nil, the root key is file-backed, as before.
+	AWSKMS *CASelfAWSKMS `koanf:"aws-kms"`
+}
+
+// CASelfAWSKMS configures the AWS KMS-held root key for the
+// self-signed identity CA. Credentials come from the standard AWS
+// credential chain; the adapter never creates the key.
+type CASelfAWSKMS struct {
+	// Region is the AWS region the key lives in. It must match the
+	// region in KeyARN.
+	Region string `koanf:"region"`
+	// KeyARN is the full ARN of an existing ECC_NIST_P256 key with
+	// SIGN_VERIFY usage. Aliases are rejected: repointing an alias
+	// must not be able to silently change the CA's root.
+	KeyARN string `koanf:"key-arn"`
+	// Timeout bounds each AWS KMS call, retries included (default 10s).
+	Timeout time.Duration `koanf:"timeout"`
 }
 
 // CAServer selects and configures the server certificate issuer
@@ -416,14 +436,6 @@ type AttestationKeyCfg struct {
 // status-token rotation is tied to the log's signing-key lifecycle.
 type StatusTokenCfg struct {
 	TTL time.Duration `koanf:"ttl"`
-	// ReuseWindow: a signed token is reused for an unchanged (agent,
-	// latest event, status) for at most this long, and never at or past
-	// its own exp. Default 30m.
-	ReuseWindow time.Duration `koanf:"reuseWindow"`
-	// CacheEntries bounds the in-memory token cache. Default 10000.
-	CacheEntries int `koanf:"cacheEntries"`
-	// DisableCache restores per-request signing.
-	DisableCache bool `koanf:"disableCache"`
 }
 
 // ProducerKeyCfg is one trusted RA public key as declared in config.
@@ -519,6 +531,9 @@ func (c *RAConfig) Validate() error {
 	if c.CA.Self.ValidityDays <= 0 {
 		return errors.New("ca.self.validity-days must be positive")
 	}
+	if err := validateCASelfAWSKMS(c.CA.Self.AWSKMS); err != nil {
+		return err
+	}
 	// Server issuer is optional but when configured must be valid.
 	if err := validateCAServer(c.CA.Server); err != nil {
 		return err
@@ -600,26 +615,6 @@ func (c *TLConfig) Validate() error {
 	}
 	if c.Merkle.CheckpointInterval <= 0 {
 		c.Merkle.CheckpointInterval = 10 * time.Second
-	}
-	return validateStatusTokenReuse(&c.StatusToken)
-}
-
-// Defaults for status-token reuse (see StatusTokenCfg). Kept here rather
-// than imported from the service package so config stays dependency-free.
-const (
-	defaultStatusTokenReuseWindow  = 30 * time.Minute
-	defaultStatusTokenCacheEntries = 10000
-)
-
-func validateStatusTokenReuse(st *StatusTokenCfg) error {
-	if st.TTL < 0 || st.ReuseWindow < 0 || st.CacheEntries < 0 {
-		return errors.New("statusToken: ttl, reuseWindow and cacheEntries must not be negative")
-	}
-	if st.ReuseWindow == 0 {
-		st.ReuseWindow = defaultStatusTokenReuseWindow
-	}
-	if st.CacheEntries == 0 {
-		st.CacheEntries = defaultStatusTokenCacheEntries
 	}
 	return nil
 }
@@ -771,6 +766,47 @@ func validateAuth(a *Auth) error {
 		return fmt.Errorf("auth.type %q not supported (expected 'static' or 'oidc')", a.Type)
 	}
 	return nil
+}
+
+// validateCASelfAWSKMS checks the optional KMS-held root key block of
+// ca.self: a region, and a full key ARN in that same region. The same
+// validation the key manager applies to its keys — key ARN, not an
+// alias, and a matching region.
+func validateCASelfAWSKMS(k *CASelfAWSKMS) error {
+	if k == nil {
+		return nil
+	}
+	if k.Region == "" {
+		return errors.New("ca.self.aws-kms.region is required")
+	}
+	region, err := kmsKeyARNRegion(k.KeyARN)
+	if err != nil {
+		return fmt.Errorf("ca.self.aws-kms.key-arn: %w", err)
+	}
+	if region != k.Region {
+		return fmt.Errorf("ca.self.aws-kms.key-arn is in region %q, not ca.self.aws-kms.region %q", region, k.Region)
+	}
+	if k.Timeout < 0 {
+		return errors.New("ca.self.aws-kms.timeout must not be negative")
+	}
+	return nil
+}
+
+// kmsKeyARNRegion splits a full KMS key ARN and returns its region.
+// Anything that is not a key ARN — in particular an alias ARN or a
+// bare alias — is rejected.
+func kmsKeyARNRegion(arn string) (string, error) {
+	parts := strings.Split(arn, ":")
+	if len(parts) != 6 || parts[0] != "arn" || parts[2] != "kms" {
+		return "", fmt.Errorf("%q is not an AWS KMS key ARN", arn)
+	}
+	if parts[3] == "" {
+		return "", fmt.Errorf("kms key ARN %q has no region", arn)
+	}
+	if !strings.HasPrefix(parts[5], "key/") || parts[5] == "key/" {
+		return "", fmt.Errorf("%q is not a key ARN (aliases are not accepted)", arn)
+	}
+	return parts[3], nil
 }
 
 func validateKeys(k *Keys) error {
