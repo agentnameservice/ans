@@ -6,8 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/agentnameservice/ans/internal/domain"
 	"github.com/rs/zerolog"
+
+	"github.com/agentnameservice/ans/internal/domain"
 )
 
 func TestProviderThrottlingIsLoggedAsUnavailable(t *testing.T) {

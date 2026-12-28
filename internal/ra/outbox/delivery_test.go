@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+
 	"github.com/agentnameservice/ans/internal/adapter/store/sqlite"
 	"github.com/agentnameservice/ans/internal/adapter/tlclient"
 	"github.com/agentnameservice/ans/internal/ra/service"
-	"github.com/rs/zerolog"
 )
 
 type rejectedSender struct{}
