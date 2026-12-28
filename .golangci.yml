@@ -27,10 +27,9 @@ formatters:
   settings:
     goimports:
       # A list of prefixes — imports starting with these are grouped
-      # after 3rd-party packages. Setting it explicitly (even to the
-      # empty list) keeps the schema validator happy in golangci-lint
-      # v2.10+ which rejects a null/empty `goimports:` value.
-      local-prefixes: []
+      # after 3rd-party packages.
+      local-prefixes:
+        - github.com/agentnameservice/ans
 
     golines:
       # Target maximum line length.

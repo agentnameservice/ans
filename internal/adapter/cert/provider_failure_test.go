@@ -5,8 +5,9 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/agentnameservice/ans/internal/port"
 	"golang.org/x/crypto/acme"
+
+	"github.com/agentnameservice/ans/internal/port"
 )
 
 func TestProviderFailurePreservesRetryHint(t *testing.T) {

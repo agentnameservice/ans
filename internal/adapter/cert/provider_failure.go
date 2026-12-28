@@ -6,8 +6,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agentnameservice/ans/internal/port"
 	"golang.org/x/crypto/acme"
+
+	"github.com/agentnameservice/ans/internal/port"
 )
 
 func providerFailure(err error) error {

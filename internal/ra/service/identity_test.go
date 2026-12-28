@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+
 	"github.com/agentnameservice/ans/internal/adapter/didresolver"
 	"github.com/agentnameservice/ans/internal/adapter/keymanager"
 	"github.com/agentnameservice/ans/internal/adapter/leiverifier"
@@ -33,7 +35,6 @@ import (
 	"github.com/agentnameservice/ans/internal/port"
 	"github.com/agentnameservice/ans/internal/ra/service"
 	identityevent "github.com/agentnameservice/ans/internal/tl/event/identity"
-	"github.com/rs/zerolog"
 )
 
 // fakeResolver returns a canned document — the did:web rule tests
